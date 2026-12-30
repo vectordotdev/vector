@@ -4,12 +4,11 @@ components: sources: prometheus_pushgateway: {
 	title: "Prometheus Pushgateway"
 
 	classes: {
-		commonly_used: false
-		delivery:      "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["daemon", "sidecar"]
-		development:   "beta"
-		egress_method: "batch"
-		stateful:      false
+		development:      "beta"
+		egress_method:    "batch"
+		stateful:         false
 	}
 
 	features: {
@@ -29,7 +28,7 @@ components: sources: prometheus_pushgateway: {
 					direction: "incoming"
 					port:      9091
 					protocols: ["http"]
-					ssl: "optional"
+					ssl:       "optional"
 				}
 			}
 			tls: {
@@ -42,8 +41,7 @@ components: sources: prometheus_pushgateway: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	installation: {

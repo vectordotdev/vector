@@ -5,6 +5,8 @@ pub mod component_events_dropped;
 pub mod component_events_timed_out;
 mod events_received;
 mod events_sent;
+pub mod metric_name;
+mod metric_value;
 mod optional_tag;
 mod prelude;
 pub mod service;
@@ -19,6 +21,8 @@ pub use component_events_dropped::{ComponentEventsDropped, INTENTIONAL, UNINTENT
 pub use component_events_timed_out::ComponentEventsTimedOut;
 pub use events_received::{EventsReceived, EventsReceivedHandle};
 pub use events_sent::{DEFAULT_OUTPUT, EventsSent, TaggedEventsSent};
+pub use metric_name::{CounterName, GaugeName, HistogramName, InternalMetricKind, all_metrics};
+pub use metric_value::LossyF64;
 pub use metrics::SharedString;
 pub use optional_tag::OptionalTag;
 pub use prelude::{error_stage, error_type};
@@ -26,65 +30,38 @@ pub use service::{CallError, PollReadyError};
 
 use crate::json_size::JsonSize;
 
-pub trait InternalEvent: Sized {
-    fn emit(self);
+pub trait NamedInternalEvent {
+    fn name(&self) -> &'static str;
+}
 
-    // Optional for backwards compat until all events implement this
-    fn name(&self) -> Option<&'static str> {
-        None
-    }
+pub trait InternalEvent: NamedInternalEvent + Sized {
+    fn emit(self);
 }
 
 #[allow(clippy::module_name_repetitions)]
-pub trait RegisterInternalEvent: Sized {
+pub trait RegisterInternalEvent: NamedInternalEvent + Sized {
     type Handle: InternalEventHandle;
 
     fn register(self) -> Self::Handle;
-
-    fn name(&self) -> Option<&'static str> {
-        None
-    }
 }
 
 #[allow(clippy::module_name_repetitions)]
 pub trait InternalEventHandle: Sized {
     type Data: Sized;
     fn emit(&self, data: Self::Data);
-}
 
-// Sets the name of an event if it doesn't have one
-pub struct DefaultName<E> {
-    pub name: &'static str,
-    pub event: E,
-}
-
-impl<E: InternalEvent> InternalEvent for DefaultName<E> {
-    fn emit(self) {
-        self.event.emit();
-    }
-
-    fn name(&self) -> Option<&'static str> {
-        Some(self.event.name().unwrap_or(self.name))
-    }
-}
-
-impl<E: RegisterInternalEvent> RegisterInternalEvent for DefaultName<E> {
-    type Handle = E::Handle;
-
-    fn register(self) -> Self::Handle {
-        self.event.register()
-    }
-
-    fn name(&self) -> Option<&'static str> {
-        Some(self.event.name().unwrap_or(self.name))
+    /// Emits `Count(1)` on handles whose data converts from a [`Count`].
+    fn emit_one(&self)
+    where
+        Self::Data: From<Count>,
+    {
+        self.emit(Count(1).into());
     }
 }
 
 #[cfg(any(test, feature = "test"))]
 pub fn emit(event: impl InternalEvent) {
-    if let Some(name) = event.name() {
-        super::event_test_util::record_internal_event(name);
-    }
+    super::event_test_util::record_internal_event(event.name());
     event.emit();
 }
 
@@ -95,9 +72,7 @@ pub fn emit(event: impl InternalEvent) {
 
 #[cfg(any(test, feature = "test"))]
 pub fn register<E: RegisterInternalEvent>(event: E) -> E::Handle {
-    if let Some(name) = event.name() {
-        super::event_test_util::record_internal_event(name);
-    }
+    super::event_test_util::record_internal_event(event.name());
     event.register()
 }
 
@@ -181,13 +156,13 @@ impl From<Protocol> for SharedString {
 ///     }
 /// );
 ///
-/// let handle = register!(Event { event_field: "message" });
+/// let handle = register(Event { event_field: "message" });
 ///
 /// handle.emit(DataType(123));
 /// ```
 ///
 /// In this example, the first set of fields describes the data required to register the event. This
-/// is what would be used by the `register!` macro. For example, `register!(Event { event_field:
+/// is what would be used by the `register` function. For example, `register(Event { event_field:
 /// "something" })`. The second set of fields describes the data required to store the registered
 /// handle, namely the `Counter`s and `Gauge`s that record the handle from `metrics` as well as any
 /// associated data for emitting traces or debug messages, followed by an initialization assignment
@@ -197,7 +172,7 @@ impl From<Protocol> for SharedString {
 macro_rules! registered_event {
     // A registered event struct with no fields (zero-sized type).
     ($event:ident => $($tail:tt)*) => {
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(Debug, Clone, Eq, Hash, $crate::NamedInternalEvent, Ord, PartialEq, PartialOrd)]
         pub struct $event;
 
         $crate::registered_event!(=> $event $($tail)*);
@@ -205,7 +180,7 @@ macro_rules! registered_event {
 
     // A normal registered event struct.
     ($event:ident { $( $field:ident: $type:ty, )* } => $($tail:tt)*) => {
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(Debug, Clone, Eq, Hash, $crate::NamedInternalEvent, Ord, PartialEq, PartialOrd)]
         pub struct $event {
             $( pub $field: $type, )*
         }
@@ -225,7 +200,7 @@ macro_rules! registered_event {
         $(fn register($fixed_name:ident: $fixed_tags:ty, $tags_name:ident: $tags:ty)
             $register_body:block)?
     ) => {
-        paste::paste!{
+        $crate::pastey::paste! {
             #[derive(Clone)]
             pub struct [<$event Handle>] {
                 $( $field: $type, )*
@@ -233,10 +208,6 @@ macro_rules! registered_event {
 
             impl $crate::internal_event::RegisterInternalEvent for $event {
                 type Handle = [<$event Handle>];
-
-                fn name(&self) -> Option<&'static str> {
-                    Some(stringify!($event))
-                }
 
                 fn register($slf) -> Self::Handle {
                     Self::Handle {

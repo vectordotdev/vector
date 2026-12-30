@@ -1,7 +1,6 @@
 use std::{collections::HashMap, fmt, num::NonZeroUsize, sync::Arc};
 
 use bitmask_enum::bitmask;
-use bytes::Bytes;
 use chrono::{DateTime, Utc};
 
 mod global_options;
@@ -27,7 +26,7 @@ pub const MEMORY_BUFFER_DEFAULT_MAX_EVENTS: NonZeroUsize =
     vector_buffers::config::memory_buffer_default_max_events();
 
 // This enum should be kept alphabetically sorted as the bitmask value is used when
-// sorting sources by data type in the GraphQL API.
+// sorting sources by data type in the API.
 #[bitmask(u8)]
 #[bitmask_config(flags_iter)]
 pub enum DataType {
@@ -197,7 +196,7 @@ fn fmt_helper(
     data_type: DataType,
 ) -> fmt::Result {
     match maybe_port {
-        Some(port) => write!(f, "port: \"{port}\",",),
+        Some(port) => write!(f, "port: \"{port}\","),
         None => write!(f, "port: None,"),
     }?;
     write!(f, " types: {data_type}")
@@ -286,64 +285,6 @@ pub fn clone_input_definitions(
         .collect()
 }
 
-/// Source-specific end-to-end acknowledgements configuration.
-///
-/// This type exists solely to provide a source-specific description of the `acknowledgements`
-/// setting, as it is deprecated, and we still need to maintain a way to expose it in the
-/// documentation before it's removed while also making sure people know it shouldn't be used.
-#[configurable_component]
-#[configurable(deprecated)]
-#[configurable(title = "Controls how acknowledgements are handled by this source.")]
-#[configurable(
-    description = "This setting is **deprecated** in favor of enabling `acknowledgements` at the [global][global_acks] or sink level.
-
-Enabling or disabling acknowledgements at the source level has **no effect** on acknowledgement behavior.
-
-See [End-to-end Acknowledgements][e2e_acks] for more information on how event acknowledgement is handled.
-
-[global_acks]: https://vector.dev/docs/reference/configuration/global-options/#acknowledgements
-[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/"
-)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct SourceAcknowledgementsConfig {
-    /// Whether or not end-to-end acknowledgements are enabled for this source.
-    enabled: Option<bool>,
-}
-
-impl SourceAcknowledgementsConfig {
-    pub const DEFAULT: Self = Self { enabled: None };
-
-    #[must_use]
-    pub fn merge_default(&self, other: &Self) -> Self {
-        let enabled = self.enabled.or(other.enabled);
-        Self { enabled }
-    }
-
-    pub fn enabled(&self) -> bool {
-        self.enabled.unwrap_or(false)
-    }
-}
-
-impl From<Option<bool>> for SourceAcknowledgementsConfig {
-    fn from(enabled: Option<bool>) -> Self {
-        Self { enabled }
-    }
-}
-
-impl From<bool> for SourceAcknowledgementsConfig {
-    fn from(enabled: bool) -> Self {
-        Some(enabled).into()
-    }
-}
-
-impl From<SourceAcknowledgementsConfig> for AcknowledgementsConfig {
-    fn from(config: SourceAcknowledgementsConfig) -> Self {
-        Self {
-            enabled: config.enabled,
-        }
-    }
-}
-
 /// End-to-end acknowledgements configuration.
 #[configurable_component]
 #[configurable(title = "Controls how acknowledgements are handled for this sink.")]
@@ -421,6 +362,12 @@ impl From<bool> for LogNamespace {
     }
 }
 
+impl From<LogNamespace> for bool {
+    fn from(x: LogNamespace) -> Self {
+        x == LogNamespace::Vector
+    }
+}
+
 /// A shortcut to specify no `LegacyKey` should be used (since otherwise a turbofish would be required)
 pub const NO_LEGACY_KEY: Option<LegacyKey<&'static str>> = None;
 
@@ -495,7 +442,7 @@ impl LogNamespace {
             log,
             log_schema().source_type_key(),
             path!("source_type"),
-            Bytes::from_static(source_name.as_bytes()),
+            Value::from_static_str(source_name),
         );
         self.insert_vector_metadata(
             log,
@@ -628,7 +575,7 @@ mod test {
     }
 
     #[test]
-    fn test_source_definitons_vector() {
+    fn test_source_definitions_vector() {
         let definition = schema::Definition::default_for_namespace(&[LogNamespace::Vector].into())
             .with_metadata_field(
                 &owned_value_path!("vector", "zork"),
@@ -646,7 +593,7 @@ mod test {
         valid_event
             .metadata_mut()
             .value_mut()
-            .insert(path!("vector").concat("zork"), 32);
+            .insert(path!("vector").concat(path!("zork")), 32);
 
         let valid_event = valid_event.into();
 
@@ -657,7 +604,7 @@ mod test {
         invalid_event
             .metadata_mut()
             .value_mut()
-            .insert(path!("vector").concat("zork"), "noog");
+            .insert(path!("vector").concat(path!("zork")), "noog");
 
         let invalid_event = invalid_event.into();
 

@@ -25,12 +25,11 @@ components: sources: nats: {
 	}
 
 	classes: {
-		commonly_used: true
 		deployment_roles: ["aggregator"]
-		delivery:      "best_effort"
-		development:   "stable"
-		egress_method: "stream"
-		stateful:      false
+		delivery:         "best_effort"
+		development:      "stable"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	support: components._nats.support

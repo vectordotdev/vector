@@ -1,8 +1,7 @@
 package metadata
 
 releases: "0.24.1": {
-	date:     "2022-09-12"
-	codename: ""
+	date: "2022-09-12"
 
 	whats_next: []
 
@@ -14,7 +13,7 @@ releases: "0.24.1": {
 		"""
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["host_metrics source"]
 			description: """
 				The new `host_metrics` metrics for physical and logical CPU counts were moved to
@@ -23,7 +22,7 @@ releases: "0.24.1": {
 			pr_numbers: [14328]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["http sink"]
 			description: """
 				The `http` sink again accepts `metrics` and `traces` as events depending on the
@@ -33,7 +32,7 @@ releases: "0.24.1": {
 			pr_numbers: [14320]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["observability"]
 			description: """
 				The newly added `expire_metrics` option was corrected to be named
@@ -44,7 +43,7 @@ releases: "0.24.1": {
 			pr_numbers: [14247, 14363, 14338]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["observability"]
 			description: """
 				Internal metrics as reported by `vector top` and some sinks, like `file`, was

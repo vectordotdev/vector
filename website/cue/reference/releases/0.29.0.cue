@@ -36,16 +36,16 @@ releases: "0.29.0": {
 
 	changelog: [
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["databend sink"]
 			description: """
 				A new `databend` sink was added to forward logs to [Databend](https://databend.rs/).
 				"""
 			contributors: ["everpcpc"]
-			pr_numbers: [15898, 16829]
+			pr_numbers:   [15898, 16829]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["config"]
 			description: """
 				Vector components can now bind to the same port on different IP addresses including
@@ -53,10 +53,10 @@ releases: "0.29.0": {
 				conflicted.
 				"""
 			contributors: ["ruhi-stripe"]
-			pr_numbers: [14187]
+			pr_numbers:   [14187]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["amqp source", "amqp sink"]
 			description: """
 				The `amqp` source and sink now support TLS connections.
@@ -64,16 +64,16 @@ releases: "0.29.0": {
 			pr_numbers: [16604]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["http_server source"]
 			description: """
 				The `http_server` source now supports receiving requests using `zstd` compression.
 				"""
 			contributors: ["zamazan4ik"]
-			pr_numbers: [16587]
+			pr_numbers:   [16587]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["socket source"]
 			description: """
 				The `socket` source now has a `max_connection_duration_secs` option that will
@@ -81,10 +81,10 @@ releases: "0.29.0": {
 				clients to reconnect when connecting through a load balancer.
 				"""
 			contributors: ["joscha-alisch"]
-			pr_numbers: [16489]
+			pr_numbers:   [16489]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["webhdfs sink"]
 			description: """
 				A new `webhdfs` sink was added to send log data to HDFS via the
@@ -96,10 +96,10 @@ releases: "0.29.0": {
 				storage support.
 				"""
 			contributors: ["Xuanwo"]
-			pr_numbers: [16557]
+			pr_numbers:   [16557]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["aws provider"]
 			description: """
 				Support for AWS credential files was re-added for all AWS components. This was
@@ -107,10 +107,10 @@ releases: "0.29.0": {
 				official Rust SDK.
 				"""
 			contributors: ["protochron"]
-			pr_numbers: [16633]
+			pr_numbers:   [16633]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["loki sink"]
 			description: """
 				The `loki` sink now supports sending a field containing a map as labels with
@@ -124,20 +124,20 @@ releases: "0.29.0": {
 				to send the key/value map stored at `labels` as the set of labels to Loki.
 				"""
 			contributors: ["hargut"]
-			pr_numbers: [16591]
+			pr_numbers:   [16591]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["aws provider"]
 			description: """
 				AWS components can now also assume-role whenever static credentials are provided in the
 				configuration file through the `auth.assume_role` option.
 				"""
 			contributors: ["sbalmos"]
-			pr_numbers: [16715]
+			pr_numbers:   [16715]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["codecs", "sinks"]
 			description: """
 				A new `csv` encoding option was added for sinks. Example configuration:
@@ -157,30 +157,30 @@ releases: "0.29.0": {
 				added in the future.
 				"""
 			contributors: ["everpcpc"]
-			pr_numbers: [16603, 16828]
+			pr_numbers:   [16603, 16828]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["datadog provider"]
 			description: """
 				The deprecated `api_key` option was removed from Datadog sinks. It had been replaced
 				by `default_api_key`.
 				"""
-			breaking: true
+			breaking:   true
 			pr_numbers: [16750]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["aws_s3 source"]
 			description: """
 				The `aws_s3` source no longer deadlocks under low `client_concurrency` when
 				`acknowledgements` are enabled.
 				"""
 			contributors: ["mdeltito"]
-			pr_numbers: [16742]
+			pr_numbers:   [16742]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["socket source"]
 			description: """
 				The `socket` source `max_length` option was deprecated in-lieu of the options
@@ -193,67 +193,67 @@ releases: "0.29.0": {
 			pr_numbers: [16752]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["kubernetes_logs source"]
 			description: """
 				The `kubernetes_logs` source now adds `container_image_id` as metadata to log
 				events.
 				"""
 			contributors: ["nabokihms"]
-			pr_numbers: [16769]
+			pr_numbers:   [16769]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["statsd sink"]
 			description: """
 				The `statsd` sink now supports encoding aggregate histograms. Not supported, yet, is
 				encoding sketches as histograms.
 				"""
 			contributors: ["pedro-stanaka"]
-			pr_numbers: [14762]
+			pr_numbers:   [14762]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["codecs"]
 			description: """
 				Encoding of timestamps by the `gelf` codec was fixed to correctly encode as an
 				integer rather than an RFC3339 string.
 				"""
 			contributors: ["scMarkus"]
-			pr_numbers: [16749]
+			pr_numbers:   [16749]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["releasing"]
 			description: """
 				The distributed SystemD unit file now has `Restart` set to `Always` to match
 				expected user behavior when Vector exits.
 				"""
 			contributors: ["KannarFr"]
-			pr_numbers: [16822]
+			pr_numbers:   [16822]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["observability"]
 			description: """
 				Vector now logs signals that it receives, and handles, at the INFO level. Unhandled
 				signals are ignored.
 				"""
 			contributors: ["zamazan4ik"]
-			pr_numbers: [16835]
+			pr_numbers:   [16835]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl: stdlib"]
 			description: """
 				An `hmac` function was added to VRL to calculate
 				[HMACs](https://en.wikipedia.org/wiki/HMAC).
 				"""
 			contributors: ["sbalmos"]
-			pr_numbers: [15371]
+			pr_numbers:   [15371]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["core"]
 			description: """
 				Comparisons of float fields in Vector was fixed to completely compare the value.
@@ -264,17 +264,17 @@ releases: "0.29.0": {
 			pr_numbers: [16926]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["prometheus_scrape source"]
 			description: """
 				The `prometheus_scrape` source now handles larger counts for summary metrics (up to
 				uint64 instead of uint32).
 				"""
 			contributors: ["uralmetal"]
-			pr_numbers: [16946, 16508]
+			pr_numbers:   [16946, 16508]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["vrl: stdlib"]
 			description: """
 				A few functions to generate random values were added to VRL:
@@ -286,16 +286,16 @@ releases: "0.29.0": {
 			pr_numbers: [16768]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["aws_ecs_metrics source"]
 			description: """
 				The `aws_ecs_metrics` source now collects `precpu_online_cpus` stats.
 				"""
 			contributors: ["asingh072318"]
-			pr_numbers: [16768]
+			pr_numbers:   [16768]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["file source"]
 			description: """
 				The `file` source now handles acknowledgements when Vector is shutting down and
@@ -303,10 +303,10 @@ releases: "0.29.0": {
 				acknowledgements once Vector starts to shut down.
 				"""
 			contributors: ["jches"]
-			pr_numbers: [16928]
+			pr_numbers:   [16928]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["kubernetes_logs source"]
 			description: """
 				The `kubernetes_logs` source now backs-off when retrying failed requests to the
@@ -314,17 +314,17 @@ releases: "0.29.0": {
 				events.
 				"""
 			contributors: ["nabokihms"]
-			pr_numbers: [17009]
+			pr_numbers:   [17009]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["appsignal sink"]
 			description: """
 				A new `appsignal` sink was added to forward logs and metrics to
 				[AppSignal](https://www.appsignal.com/).
 				"""
 			contributors: ["tombruijn"]
-			pr_numbers: [16650]
+			pr_numbers:   [16650]
 		},
 	]
 
@@ -335,7 +335,7 @@ releases: "0.29.0": {
 		{sha: "f4962f9d1f06684880524ac8558b7d406cec5bb2", date: "2023-02-24 08:43:03 UTC", description: "Added tutorials on writing a sink", pr_number: 16070, scopes: [], type: "docs", breaking_change: false, author: "Stephen Wakely", files_count: 2, insertions_count: 926, deletions_count: 0},
 		{sha: "a9ba2cbb6df83c38d5335afb83c1fe7a61ee8f2b", date: "2023-02-24 05:19:52 UTC", description: "add json schema 2019-09 support + reorganize schema module", pr_number: 16569, scopes: ["config"], type: "chore", breaking_change: false, author: "Toby Lawrence", files_count: 25, insertions_count: 81, deletions_count: 46},
 		{sha: "ba8c096976e70eb978088af273c1692e8c6e4626", date: "2023-02-24 05:31:29 UTC", description: "Set up `ConfigurableRef` for schema functions", pr_number: 16568, scopes: ["config"], type: "chore", breaking_change: false, author: "Bruce Guenter", files_count: 15, insertions_count: 211, deletions_count: 166},
-		{sha: "ab459399a7ca58c088dfbd30dd6c08f5799c929e", date: "2023-02-24 14:17:51 UTC", description: "Fix flush not occuring when events arrive in high rate", pr_number: 16146, scopes: ["reduce transform"], type: "fix", breaking_change: false, author: "Tomer Shalev", files_count: 1, insertions_count: 51, deletions_count: 3},
+		{sha: "ab459399a7ca58c088dfbd30dd6c08f5799c929e", date: "2023-02-24 14:17:51 UTC", description: "Fix flush not occurring when events arrive in high rate", pr_number: 16146, scopes: ["reduce transform"], type: "fix", breaking_change: false, author: "Tomer Shalev", files_count: 1, insertions_count: 51, deletions_count: 3},
 		{sha: "367cbcc898aa0f1a14bf8cca74e7ccf954f98d83", date: "2023-02-25 01:53:38 UTC", description: "bump clap_complete from 4.1.2 to 4.1.3", pr_number: 16577, scopes: ["deps"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 2, insertions_count: 3, deletions_count: 3},
 		{sha: "9395ae0c6432f1ca152c03cf192ce5980da21c10", date: "2023-02-25 01:55:09 UTC", description: "bump num_enum from 0.5.10 to 0.5.11", pr_number: 16576, scopes: ["deps"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 2, insertions_count: 5, deletions_count: 5},
 		{sha: "bd01163b704ce50a9199db75827793a034d242e7", date: "2023-02-25 03:31:13 UTC", description: "bump prost from 0.11.6 to 0.11.7", pr_number: 16575, scopes: ["deps"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 6, insertions_count: 9, deletions_count: 9},
@@ -396,7 +396,7 @@ releases: "0.29.0": {
 		{sha: "641e4c0675b7a4a0d15e8137475b3a8566741286", date: "2023-03-07 05:19:12 UTC", description: "Regenerate k8s manifests for 0.20.1 chart", pr_number: 16697, scopes: ["releasing"], type: "chore", breaking_change: false, author: "Jesse Szwedko", files_count: 18, insertions_count: 22, deletions_count: 22},
 		{sha: "2789a41fc48f78dea2da2ec77935ac922b76492c", date: "2023-03-07 05:35:48 UTC", description: "bump async-trait from 0.1.64 to 0.1.66", pr_number: 16690, scopes: ["deps"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 2, insertions_count: 3, deletions_count: 3},
 		{sha: "6a499d9821aa0bef7c2b14e00b871bacb82da683", date: "2023-03-07 06:00:15 UTC", description: "Fix 0.28.0 cue", pr_number: 16700, scopes: ["internal docs", "releasing"], type: "chore", breaking_change: false, author: "Jesse Szwedko", files_count: 1, insertions_count: 0, deletions_count: 4},
-		{sha: "430517756a48726f25faa3882f3daacd50da7685", date: "2023-03-07 20:04:16 UTC", description: "Add webhdfs sink suppport", pr_number: 16557, scopes: ["sinks"], type: "feat", breaking_change: false, author: "Xuanwo", files_count: 16, insertions_count: 1403, deletions_count: 12},
+		{sha: "430517756a48726f25faa3882f3daacd50da7685", date: "2023-03-07 20:04:16 UTC", description: "Add webhdfs sink support", pr_number: 16557, scopes: ["sinks"], type: "feat", breaking_change: false, author: "Xuanwo", files_count: 16, insertions_count: 1403, deletions_count: 12},
 		{sha: "90691c5d949db0ae7a19bd7d695ba668f21200e6", date: "2023-03-07 07:33:41 UTC", description: "bump typetag from 0.2.5 to 0.2.6", pr_number: 16689, scopes: ["deps"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 3, insertions_count: 6, deletions_count: 6},
 		{sha: "ae9c56f88541557361847e862b0d520eeca46105", date: "2023-03-07 07:34:54 UTC", description: "bump paste from 1.0.11 to 1.0.12", pr_number: 16688, scopes: ["deps"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 4, insertions_count: 5, deletions_count: 5},
 		{sha: "246509c5b85d07f1f3d0a76e68f83fe9922f908c", date: "2023-03-07 08:04:23 UTC", description: "Use info logging for smp job submission", pr_number: 16699, scopes: ["ci"], type: "chore", breaking_change: false, author: "Spencer Gilbert", files_count: 1, insertions_count: 1, deletions_count: 1},

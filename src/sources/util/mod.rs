@@ -1,6 +1,7 @@
 #![allow(missing_docs)]
 #[cfg(feature = "sources-http_server")]
 mod body_decoding;
+pub mod decompression;
 #[cfg(feature = "sources-file")]
 mod encoding_config;
 #[cfg(all(unix, feature = "sources-dnstap"))]
@@ -17,7 +18,7 @@ pub mod grpc;
 pub mod http;
 #[cfg(any(
     feature = "sources-http_client",
-    feature = "sources-prometheus-scrape",
+    feature = "sources-prometheus_scrape",
     feature = "sources-okta"
 ))]
 pub mod http_client;
@@ -41,6 +42,7 @@ mod unix_datagram;
 mod unix_stream;
 mod wrappers;
 
+pub use decompression::{max_decompressed_size_bytes, set_max_decompressed_size_bytes};
 #[cfg(feature = "sources-file")]
 pub use encoding_config::EncodingConfig;
 pub use multiline_config::MultilineConfig;
@@ -53,7 +55,7 @@ pub use unix::change_socket_permissions;
 pub use unix_datagram::build_unix_datagram_source;
 #[cfg(all(unix, feature = "sources-utils-net-unix",))]
 pub use unix_stream::build_unix_stream_source;
-pub use wrappers::{AfterRead, AfterReadExt};
+pub use wrappers::{AfterRead, AfterReadExt, LenientFramedRead};
 
 #[cfg(feature = "sources-http_server")]
 pub use self::body_decoding::Encoding;
@@ -64,8 +66,8 @@ pub use self::http::add_headers;
 #[cfg(feature = "sources-utils-http-query")]
 pub use self::http::add_query_parameters;
 #[cfg(any(
-    feature = "sources-prometheus-scrape",
-    feature = "sources-prometheus-remote-write",
+    feature = "sources-prometheus_scrape",
+    feature = "sources-prometheus_remote_write",
     feature = "sources-utils-http-encoding"
 ))]
 pub use self::http::decompress_body;
@@ -80,7 +82,7 @@ pub use self::message_decoding::decode_message;
 ///
 /// Note: the behavior of StatsD if more than one colon is found (which would presumably
 /// be part of the tag value), is to remove any additional colons from the tag value.
-/// Thus Vector expects only one colon character to be present per chunk, so the find()
+/// Thus Vector expects only one colon character to be present per chunk, so the `find()`
 /// operation locating the first position is sufficient.
 #[cfg(any(feature = "sources-statsd", feature = "sources-datadog_agent"))]
 pub fn extract_tag_key_and_value<S: AsRef<str>>(
@@ -97,4 +99,26 @@ pub fn extract_tag_key_and_value<S: AsRef<str>>(
         Some((prefix, suffix)) => (prefix.to_string(), TagValue::Value(suffix.to_string())),
         None => (tag_chunk.to_string(), TagValue::Bare),
     }
+}
+
+/// Resolve the per-source checkpoint directory, warning about a deprecated source-level override.
+#[cfg(any(
+    feature = "sources-file",
+    feature = "sources-kubernetes_logs",
+    all(unix, feature = "sources-journald"),
+    all(windows, feature = "sources-windows_event_log")
+))]
+pub(super) fn resolve_checkpoint_data_dir(
+    globals: &crate::config::GlobalOptions,
+    local: Option<&std::path::PathBuf>,
+    key: &crate::config::ComponentKey,
+) -> crate::Result<std::path::PathBuf> {
+    if local.is_some() {
+        warn!(
+            component_id = %key,
+            message = "DEPRECATED: Source-level `data_dir` will be removed in a future release. Use the global `data_dir`. See https://vector.dev/deprecations/#source-data-dir for checkpoint migration instructions."
+        );
+    }
+
+    globals.resolve_and_make_data_subdir(local, key.id())
 }

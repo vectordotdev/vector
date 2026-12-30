@@ -2,15 +2,13 @@ package metadata
 
 components: sinks: splunk_hec_logs: {
 	title: "Splunk HEC logs"
-	alias: "splunk_hec"
 
 	classes: {
-		commonly_used: true
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "batch"
 		service_providers: ["Splunk"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -20,21 +18,20 @@ components: sinks: splunk_hec_logs: {
 		send: {
 			batch: {
 				enabled:      true
-				common:       false
 				max_bytes:    10_000_000
 				timeout_secs: 1.0
 			}
 			compression: {
-				enabled: true
-				default: "none"
+				enabled:    true
+				default:    "none"
 				algorithms: ["gzip"]
-				levels: ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+				levels:     ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 			}
 			encoding: {
 				enabled: true
 				codec: {
 					enabled: true
-					enum: ["json", "text"]
+					enum:    ["json", "text"]
 				}
 			}
 			proxy: enabled: true
@@ -60,7 +57,7 @@ components: sinks: splunk_hec_logs: {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "optional"
+						ssl:       "optional"
 					}
 				}
 			}
@@ -69,11 +66,12 @@ components: sinks: splunk_hec_logs: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
-	configuration: generated.components.sinks.splunk_hec_logs.configuration
+	configuration: generated.components.sinks.splunk_hec_logs.configuration & {
+		default_token: type: string: examples: ["SECRET[splunk_secrets.token]"]
+	}
 
 	input: {
 		logs:    true

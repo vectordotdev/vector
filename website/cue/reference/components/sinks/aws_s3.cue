@@ -4,12 +4,11 @@ components: sinks: aws_s3: components._aws & {
 	title: "AWS S3"
 
 	classes: {
-		commonly_used: true
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "batch"
 		service_providers: ["AWS"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -19,22 +18,21 @@ components: sinks: aws_s3: components._aws & {
 		send: {
 			batch: {
 				enabled:      true
-				common:       true
 				max_bytes:    10000000
 				timeout_secs: 300.0
 			}
 			compression: {
-				enabled: true
-				default: "gzip"
+				enabled:    true
+				default:    "gzip"
 				algorithms: ["none", "gzip"]
-				levels: ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+				levels:     ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 			}
 			encoding: {
 				enabled: true
 				codec: {
 					enabled: true
 					framing: true
-					enum: ["json", "text"]
+					enum:    ["json", "text"]
 				}
 			}
 			proxy: enabled: true
@@ -60,7 +58,7 @@ components: sinks: aws_s3: components._aws & {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}
@@ -69,8 +67,7 @@ components: sinks: aws_s3: components._aws & {
 
 	support: {
 		requirements: []
-		notices: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.aws_s3.configuration & {
@@ -93,7 +90,7 @@ components: sinks: aws_s3: components._aws & {
 	how_it_works: {
 		cross_account: {
 			title: "Cross account object writing"
-			body:  """
+			body: """
 				If you're using Vector to write objects across AWS accounts then you should
 				consider setting the `grant_full_control` option to the bucket owner's
 				canonical user ID. AWS provides a
@@ -116,7 +113,7 @@ components: sinks: aws_s3: components._aws & {
 
 		object_acl: {
 			title: "Object Access Control List (ACL)"
-			body:  """
+			body: """
 				AWS S3 supports [access control lists (ACL)](\(urls.aws_s3_acl)) for buckets and
 				objects. In the context of Vector, only object ACLs are relevant (Vector does
 				not create or modify buckets). You can set the object level ACL by using one
@@ -126,7 +123,7 @@ components: sinks: aws_s3: components._aws & {
 			sub_sections: [
 				{
 					title: "`acl.*` vs `grant_*` options"
-					body:  """
+					body: """
 						The `grant_*` options name a specific entity to grant access to. The `acl`
 						options is one of a set of [specific canned ACLs](\(urls.aws_s3_canned_acl)) that
 						can only name the owner or world.
@@ -137,7 +134,7 @@ components: sinks: aws_s3: components._aws & {
 
 		object_naming: {
 			title: "Object naming"
-			body:  """
+			body: """
 				Vector uses two different naming schemes for S3 objects. If you set the
 				[`compression`](#compression) parameter to `true` (this is the default), Vector uses
 				this scheme:
@@ -181,7 +178,7 @@ components: sinks: aws_s3: components._aws & {
 
 		object_tags_and_metadata: {
 			title: "Object Tags & metadata"
-			body:  """
+			body: """
 				Vector currently only supports [AWS S3 object tags](\(urls.aws_s3_tags)) and does
 				_not_ support [object metadata](\(urls.aws_s3_metadata)). If you require metadata
 				support see [issue #1694](\(urls.issue_1694)).
@@ -194,7 +191,7 @@ components: sinks: aws_s3: components._aws & {
 
 		server_side_encryption: {
 			title: "Server-Side Encryption (SSE)"
-			body:  """
+			body: """
 				AWS S3 offers [server-side encryption](\(urls.aws_s3_sse)). You can apply defaults
 				at the bucket level or set the encryption at the object level. In the context,
 				of Vector only the object level is relevant (Vector does not create or modify
@@ -206,12 +203,141 @@ components: sinks: aws_s3: components._aws & {
 
 		storage_class: {
 			title: "Storage class"
-			body:  """
+			body: """
 				AWS S3 offers [storage classes](\(urls.aws_s3_storage_classes)). You can apply
 				defaults, and rules, at the bucket level or set the storage class at the object
 				level. In the context of Vector only the object level is relevant (Vector does
 				not create or modify buckets). You can set the storage class via the
 				`storage_class` option.
+				"""
+		}
+
+		parquet_encoding: {
+			title: "Parquet Batch Encoding"
+			body: """
+				The S3 sink supports Apache Parquet batch encoding with the `batch_encoding`
+				option. When configured, events are encoded together as Parquet columnar files
+				instead of the default per-event JSON or text encoding. Parquet files are
+				optimized for analytical queries using Athena, Trino, Spark, and other columnar
+				query engines.
+
+				Parquet handles compression internally at the column page level, so the
+				top-level `compression` setting must be set to `"none"`.
+
+				Output files automatically use the `.parquet` extension.
+
+				This feature requires the `codecs-parquet` feature flag at compile time.
+
+				There are two ways to provide a schema: supply a `schema_file`, or set
+				`schema_mode` to `auto_infer` and let Vector derive the schema from each
+				incoming batch.
+
+				#### Option 1: Schema file
+
+				Load the schema from a native Parquet `.schema` file. The file must
+				contain a valid Parquet message type definition.
+
+				```toml
+				[sinks.s3_parquet]
+				type = "aws_s3"
+				inputs = ["my-source"]
+				bucket = "my-analytics-bucket"
+				key_prefix = "logs/date=%F"
+				compression = "none"
+
+				[sinks.s3_parquet.encoding]
+				codec = "text"
+
+				[sinks.s3_parquet.batch_encoding]
+				codec = "parquet"
+				schema_file = "/etc/vector/schemas/logs.schema"
+				schema_mode = "relaxed"
+
+				[sinks.s3_parquet.batch_encoding.compression]
+				algorithm = "snappy"
+				```
+
+				#### Option 2: Auto-infer schema
+
+				Vector infers the Arrow schema from the fields present in each batch.
+				`Value::Timestamp` fields are automatically promoted to
+				`Timestamp(Microsecond, UTC)`. No schema file is required.
+
+				```toml
+				[sinks.s3_parquet]
+				type = "aws_s3"
+				inputs = ["my-source"]
+				bucket = "my-analytics-bucket"
+				key_prefix = "logs/date=%F"
+				compression = "none"
+
+				[sinks.s3_parquet.encoding]
+				codec = "text"
+
+				[sinks.s3_parquet.batch_encoding]
+				codec = "parquet"
+				schema_mode = "auto_infer"
+
+				[sinks.s3_parquet.batch_encoding.compression]
+				algorithm = "snappy"
+				```
+
+				#### YAML example
+
+				```yaml
+				sinks:
+				  s3_parquet:
+				    type: aws_s3
+				    inputs:
+				      - my-source
+				    bucket: my-analytics-bucket
+				    key_prefix: "logs/date=%F"
+				    compression: none
+				    encoding:
+				      codec: text
+				    batch_encoding:
+				      codec: parquet
+				      schema_mode: auto_infer
+				      compression:
+				        algorithm: gzip
+				        level: 9
+				```
+
+				#### Configuration reference
+
+				| Field | Type | Required | Description |
+				|---|---|---|---|
+				| `codec` | string | yes | Must be `"parquet"` |
+				| `schema_file` | path | no | Path to a native Parquet `.schema` file. Required when `schema_mode` is `relaxed` or `strict`. |
+				| `schema_mode` | string | no | `relaxed` (default), `strict`, or `auto_infer`. See the section on schema_mode values. |
+				| `compression` | object | no | Column-level compression. See the section on compression options. |
+
+				#### `schema_mode` values
+
+				| Value | Description |
+				|---|---|
+				| `relaxed` (default) | Missing schema fields become null. Extra event fields are silently dropped. |
+				| `strict` | Missing schema fields become null. Extra event fields cause an encoding error. |
+				| `auto_infer` | Schema is inferred from each batch. No `schema_file` needed. `Value::Timestamp` fields are promoted to `Timestamp(Microsecond, UTC)`. |
+
+				#### Compression options
+
+				Compression is configured as a nested object with an `algorithm` key.
+				Algorithms that support levels accept an additional `level` key.
+
+				| Algorithm | Level range | Default |
+				|---|---|---|
+				| `snappy` | — | yes |
+				| `zstd` | 1–21 | — |
+				| `gzip` | 1–9 | — |
+				| `lz4` | — | — |
+				| `none` | — | — |
+
+				#### Unsupported types
+
+				Binary fields are rejected at config time because the internal Arrow JSON
+				encoder cannot materialize them. Use `utf8` with base64 or hex encoding
+				for binary data instead.
 				"""
 		}
 	}
@@ -225,7 +351,7 @@ components: sinks: aws_s3: components._aws & {
 
 			policies: [
 				{
-					_action: "ListBucket"
+					_action:      "ListBucket"
 					required_for: ["healthcheck"]
 				},
 				{

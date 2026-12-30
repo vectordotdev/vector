@@ -13,7 +13,7 @@ _values: {
 }
 
 // `#Any` allows for any value.
-#Any: *_ | {[_=string]: #Any}
+#Any: *_ | {[string]: #Any}
 
 #Arch: "ARM64" | "ARMv7" | "x86_64"
 
@@ -60,14 +60,15 @@ _values: {
 
 #Endpoint: {
 	description: string
-	responses: [Code=string]: {
+	responses: [string]~(Code,_): {
 		description: string
 	}
 }
 
-#Endpoints: [Path=string]: {
+#Endpoints: [string]~(Path,_): {
 	DELETE?: #Endpoint
 	GET?:    #Endpoint
+	HEAD?:   #Endpoint
 	POST?:   #Endpoint
 	PUT?:    #Endpoint
 }
@@ -78,17 +79,31 @@ _values: {
 //                 json: "Encodes the data via application/json"
 //                 text: "Encodes the data via text/plain"
 //                }
-#Enum: [Name=_]: string
+//
+// Deprecated variants use an object form:
+//
+//                enum: {
+//                 v1: { description: "legacy endpoint", deprecated: true }
+//                 v2: "current endpoint"
+//                }
+#EnumVariant: string | {
+	description:         string
+	deprecated?:         bool
+	deprecated_message?: string
+}
 
-#EnvVars: #Schema & {[Type=string]: {
-	common:   true
-	required: false
-}}
+#Enum: [_]~(Name,_): #EnumVariant
+
+#EnvVars: #Schema & {
+	[string]~(Type,_): {
+		required: false
+	}
+}
 
 #Event: {
 	{log?: #LogEvent} |
-	{metric?: #MetricEvent} |
-	{trace?: #TraceEvent}
+		{metric?: #MetricEvent} |
+		{trace?: #TraceEvent}
 }
 
 // `#EventType` represents one of Vector's supported event types.
@@ -97,15 +112,15 @@ _values: {
 // * `metric` - metric event
 #EventType: "log" | "metric"
 
-#Fields: [Name=string]: #Fields | *_
+#Fields: [string]~(Name,_): #Fields | *_
 
 #Interface: {
 	{binary: #InterfaceBinary} |
-	{ffi: {}} |
-	{file_system: #InterfaceFileSystem} |
-	{socket: #InterfaceSocket} |
-	{stdin: {}} |
-	{stdout: {}}
+		{ffi: {}} |
+		{file_system: #InterfaceFileSystem} |
+		{socket: #InterfaceSocket} |
+		{stdin: {}} |
+		{stdout: {}}
 }
 
 #InterfaceBinary: {
@@ -134,20 +149,20 @@ _values: {
 	}
 
 	protocols: [#Protocol, ...#Protocol]
-	socket?: string
-	ssl:     "disabled" | "required" | "optional"
+	socket?:   string
+	ssl:       "disabled" | "required" | "optional"
 }
 
-#HowItWorks: [Name=string]: {
+#HowItWorks: [string]~(Name,_): {
 	#Subsection: {
 		title: string
 		body:  string
 	}
 
-	name:  Name
-	title: string
-	body:  string | null
-	svg?:  string
+	name:          Name
+	title:         string
+	body:          string | null
+	svg?:          string
 	sub_sections?: [#Subsection, ...#Subsection]
 }
 
@@ -165,14 +180,14 @@ _values: {
 	kind:       "incremental" | "absolute"
 	name:       string
 	namespace?: string
-	tags: [Name=string]: string
+	tags: [string]~(Name,_): string
 	timestamp?: string
-	{counter: #MetricEventCounter} |
-	{distribution: #MetricEventDistribution} |
-	{gauge: #MetricEventGauge} |
-	{histogram: #MetricEventHistogram} |
-	{set: #MetricEventSet} |
-	{summary: #MetricEventSummary}
+	({counter: #MetricEventCounter} |
+		{distribution: #MetricEventDistribution} |
+		{gauge: #MetricEventGauge} |
+		{histogram: #MetricEventHistogram} |
+		{set: #MetricEventSet} |
+		{summary: #MetricEventSummary})...
 }
 
 #MetricEventCounter: {
@@ -180,7 +195,7 @@ _values: {
 }
 
 #MetricEventDistribution: {
-	samples: [#DistributionSample, ...#DistributionSample]
+	samples:   [#DistributionSample, ...#DistributionSample]
 	statistic: "histogram" | "summary"
 }
 
@@ -195,8 +210,8 @@ _values: {
 
 #MetricEventHistogram: {
 	buckets: [#HistogramBucket, ...#HistogramBucket]
-	count: uint
-	sum:   float
+	count:   uint
+	sum:     float
 }
 
 #HistogramBucket: {
@@ -210,8 +225,8 @@ _values: {
 
 #MetricEventSummary: {
 	quantiles: [#SummaryQuantile, ...#SummaryQuantile]
-	count: int
-	sum:   float
+	count:     int
+	sum:       float
 }
 
 #SummaryQuantile: {
@@ -219,18 +234,18 @@ _values: {
 	value:       float
 }
 
-#MetricTags: [Name=string]: {
+#MetricTags: [string]~(Name,_): {
 	name:        Name
 	default?:    string
 	description: string
 	enum?:       #Enum
-	examples?: [string, ...string]
-	required: bool
+	examples?:   [string, ...string]
+	required:    bool
 }
 
 #MetricType: "counter" | "distribution" | "gauge" | "histogram" | "summary"
 
-#Object: {[_=string]: #Any}
+#Object: {[string]: #Any}
 
 #OperatingSystemFamily: "Linux" | "macOS" | "Windows"
 
@@ -254,7 +269,7 @@ _values: {
 
 	setup?: #SetupSteps
 
-	connect_to?: [_=string]: {
+	connect_to?: [string]: {
 		logs?: {
 			description?: string
 			setup:        #SetupSteps
@@ -270,7 +285,7 @@ _values: {
 #SetupStep: {
 	title:        string
 	description?: string
-	notes?: [...string]
+	notes?:       [...string]
 
 	detour?: {
 		url: string
@@ -287,7 +302,7 @@ _values: {
 
 #SetupSteps: [#SetupStep, ...#SetupStep]
 
-#Schema: [Name=string]: #SchemaField & {name: Name}
+#Schema: [string]~(Name,_): #SchemaField & {name: Name}
 
 #SchemaField: {
 	// `category` allows you to group options into categories.
@@ -334,6 +349,21 @@ _values: {
 	//              relevant_when: 'strategy = "fingerprint" or "inode"'
 	relevant_when?: string
 
+	// `required_when` clarifies when an option is required.
+	//
+	// For example, if an option is only required when another option has a
+	// specific value, you can specify that here. We accept a string to allow
+	// for the expression of complex requirements.
+	//
+	//              required_when: 'strategy = "fingerprint"'
+	required_when?: string
+
+	// `required_one_of` documents that exactly one field from the listed group
+	// must be set. All members share the same list. The field itself is optional
+	// in isolation; the constraint is expressed at the schema level via oneOf.
+	required_one_of?:       [...string]
+	required_one_of_group?: string
+
 	// `required` requires the option to be set.
 	required: bool
 
@@ -342,13 +372,6 @@ _values: {
 	// For example, the `tls.verify_hostname` option has a warning about
 	// reduced security if the option is disabled.
 	warnings: [...string] | *[]
-
-	if !required {
-		// `common` specifies that the option is commonly used. It will bring the
-		// option to the top of the documents, surfacing it from other
-		// less common, options.
-		common?: bool
-	}
 
 	// `sort` sorts the option, otherwise options will be sorted alphabetically.
 	sort?: int8
@@ -382,9 +405,9 @@ _values: {
 	//
 	// For example, the `sinks.http.headers.*` option allows for arbitrary
 	// key/value pairs.
-	{"array": #TypeArray & {_args: required: Args.required}} |
-	{"condition": #TypeCondition & {_args: required: Args.required}} |
-	#TypePrimitive
+	({"array": #TypeArray & {_args: required: Args.required}} |
+		{"condition": #TypeCondition & {_args: required: Args.required}} |
+		#TypePrimitive)...
 }
 
 #TypeCondition: {
@@ -409,12 +432,12 @@ _values: {
 
 	syntaxes: [#Syntax, ...#Syntax] & [
 		{
-			name:        "vrl"
+			name: "vrl"
 			description: """
 				A [Vector Remap Language](\(urls.vrl_reference)) (VRL) [Boolean
 				expression](\(urls.vrl_boolean_expression)).
 				"""
-			example:     #".status_code != 200 && !includes(["info", "debug"], .severity)"#
+			example: #".status_code != 200 && !includes(["info", "debug"], .severity)"#
 		},
 		{
 			name:        "datadog_search"
@@ -452,7 +475,7 @@ _values: {
 	}
 
 	shorthand_explainer: {
-		title:       "Shorthand for VRL"
+		title: "Shorthand for VRL"
 		description: """
 			If you opt for the [`vrl`](\(urls.vrl_reference)) syntax for this condition, you can set the condition
 			as a string via the `condition` parameter, without needing to specify both a `source` and a `type`. The
@@ -497,15 +520,15 @@ _values: {
 	//
 	// For example, the `sinks.http.headers.*` option allows for arbitrary
 	// key/value pairs.
-	"*"?: {}
-	"bool"?: #TypeBool & {_args: required: Args.required}
-	"float"?: #TypeFloat & {_args: required: Args.required}
-	"object"?: #TypeObject & {_args: required: Args.required}
-	"string"?: #TypeString & {_args: required: Args.required}
+	"*"?:          {}
+	"bool"?:       #TypeBool & {_args: required: Args.required}
+	"float"?:      #TypeFloat & {_args: required: Args.required}
+	"object"?:     #TypeObject & {_args: required: Args.required}
+	"string"?:     #TypeString & {_args: required: Args.required}
 	"ascii_char"?: #TypeAsciiChar & {_args: required: Args.required}
-	"timestamp"?: #TypeTimestamp & {_args: required: Args.required}
-	"int"?: #TypeInt & {_args: required: Args.required}
-	"uint"?: #TypeUint & {_args: required: Args.required}
+	"timestamp"?:  #TypeTimestamp & {_args: required: Args.required}
+	"int"?:        #TypeInt & {_args: required: Args.required}
+	"uint"?:       #TypeUint & {_args: required: Args.required}
 }
 
 #TypeArray: {
@@ -582,19 +605,11 @@ _values: {
 	//      }
 	enum?: #Enum
 
+	// `examples` demonstrates example values. Enum values are not repeated here;
+	// they are rendered from `enum` as their own table.
 	examples?: [...string]
 
-	if Args.required && enum != _|_ {
-		// `examples` demonstrates example values. This should be used when
-		// examples cannot be derived from the `default` or `enum` options.
-		examples: [string, ...string] | *[
-			for k, v in enum {
-				k
-			},
-		]
-	}
-
-	syntax: *"literal" | "file_system_path" | "field_path" | "template" | "regex" | "remap_program" | "strftime"
+	syntax: *"literal" | "file_system_path" | "field_path" | "template" | "regex" | "vrl_program" | "lua" | "yaml" | "toml" | "strftime"
 }
 
 #TypeAsciiChar: {

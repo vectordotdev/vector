@@ -4,12 +4,11 @@ components: sources: apache_metrics: {
 	title: "Apache HTTP Server (HTTPD) Metrics"
 
 	classes: {
-		commonly_used: false
-		delivery:      "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["daemon", "sidecar"]
-		development:   "stable"
-		egress_method: "batch"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "batch"
+		stateful:         false
 	}
 
 	features: {
@@ -28,7 +27,7 @@ components: sources: apache_metrics: {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "disabled"
+						ssl:       "disabled"
 					}
 				}
 			}
@@ -39,11 +38,10 @@ components: sources: apache_metrics: {
 	support: {
 		requirements: [
 			"""
-			The [Apache Status module](\(urls.apache_mod_status)) must be enabled.
-			""",
+				The [Apache Status module](\(urls.apache_mod_status)) must be enabled.
+				""",
 		]
 		warnings: []
-		notices: []
 	}
 
 	installation: {
@@ -58,12 +56,12 @@ components: sources: apache_metrics: {
 			endpoint: {
 				description: "The absolute path of originating file."
 				required:    true
-				examples: ["http://localhost:8080/server-status?auto"]
+				examples:    ["http://localhost:8080/server-status?auto"]
 			}
 			host: {
 				description: "The hostname of the Apache HTTP server."
 				required:    true
-				examples: [_values.local_host]
+				examples:    [_values.local_host]
 			}
 		}
 
@@ -82,7 +80,7 @@ components: sources: apache_metrics: {
 				state: {
 					description: "The state of the connection"
 					required:    true
-					examples: ["closing", "keepalive", "total", "writing"]
+					examples:    ["closing", "keepalive", "total", "writing"]
 				}
 			}
 		}
@@ -102,7 +100,7 @@ components: sources: apache_metrics: {
 				state: {
 					description: "The state of the connection"
 					required:    true
-					examples: ["children_system", "children_user", "system", "user"]
+					examples:    ["children_system", "children_user", "system", "user"]
 				}
 			}
 		}
@@ -121,7 +119,7 @@ components: sources: apache_metrics: {
 				state: {
 					description: "The connect state"
 					required:    true
-					examples: ["closing", "dnslookup", "finishing", "idle_cleanup", "keepalive", "logging", "open", "reading", "sending", "starting", "waiting"]
+					examples:    ["closing", "dnslookup", "finishing", "idle_cleanup", "keepalive", "logging", "open", "reading", "sending", "starting", "waiting"]
 				}
 			}
 		}
@@ -152,7 +150,7 @@ components: sources: apache_metrics: {
 				state: {
 					description: "The state of the worker"
 					required:    true
-					examples: ["busy", "idle"]
+					examples:    ["busy", "idle"]
 				}
 			}
 		}

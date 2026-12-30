@@ -1,8 +1,7 @@
 package metadata
 
 releases: "0.34.0": {
-	date:     "2023-11-07"
-	codename: ""
+	date: "2023-11-07"
 
 	whats_next: []
 
@@ -49,17 +48,17 @@ releases: "0.34.0": {
 
 	changelog: [
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["codecs"]
 			description: """
 				Sinks can now encode data as [protobuf](https://protobuf.dev/) through support for
 				a new `protobuf` encoder (configurable using `encoding.codec`).
 				"""
 			contributors: ["goakley"]
-			pr_numbers: [18598]
+			pr_numbers:   [18598]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["observability", "docker_logs source"]
 			description: """
 				The `docker_logs` source no longer increments `component_errors_total` for
@@ -68,7 +67,7 @@ releases: "0.34.0": {
 			pr_numbers: [18649]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["codecs"]
 			description: """
 				The `native_json` codec no longer errors when encoding 64-bit float values that
@@ -79,7 +78,7 @@ releases: "0.34.0": {
 			pr_numbers: [18650]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["http_server source"]
 			description: """
 				The `http_server` source no longer panics when handling metrics decoded using the
@@ -91,7 +90,7 @@ releases: "0.34.0": {
 			pr_numbers: [18781]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["kafka source"]
 			description: """
 				The `kafka` source now fully drains acknowledgements during consumer group
@@ -99,10 +98,10 @@ releases: "0.34.0": {
 				would duplicate message processing.
 				"""
 			contributors: ["jches"]
-			pr_numbers: [14761]
+			pr_numbers:   [14761]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["gcp_stackdriver_metrics sink"]
 			description: """
 				The `gcp_stackdriver_metrics` sink now correctly handles configured batch sizes
@@ -112,7 +111,7 @@ releases: "0.34.0": {
 			pr_numbers: [18749]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["datadog_metrics sink"]
 			description: """
 				The `datadog_metrics` sink now uses Datadog's `/api/v2/series` metrics endpoints to
@@ -122,7 +121,7 @@ releases: "0.34.0": {
 			pr_numbers: [18761]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["releasing"]
 			description: """
 				The armv7 rpm package, `vector-<version>-1.armv7.rpm`, is no longer published. It
@@ -132,11 +131,11 @@ releases: "0.34.0": {
 				See the [upgrade guide](/highlights/2023-11-07-0-34-0-upgrade-guide#armv7-rename)
 				for more details.
 				"""
-			breaking: true
+			breaking:   true
 			pr_numbers: [18837]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["security", "networking"]
 			description: """
 				Sources that receive incoming TLS traffic now correctly apply any configured
@@ -144,10 +143,10 @@ releases: "0.34.0": {
 				creating outgoing TLS connections.
 				"""
 			contributors: ["anil-db"]
-			pr_numbers: [18843]
+			pr_numbers:   [18843]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["sources"]
 			description: """
 				Sources now correctly emit a log and increment `component_discarded_events_total`
@@ -157,7 +156,7 @@ releases: "0.34.0": {
 			pr_numbers: [18859]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["codecs"]
 			description: """
 				Sinks now have additional options for `encoding.timestamp_format`:
@@ -168,10 +167,10 @@ releases: "0.34.0": {
 				- `unix_us`: Represents the timestamp as a Unix timestamp in microseconds
 				"""
 			contributors: ["srstrickland"]
-			pr_numbers: [18817]
+			pr_numbers:   [18817]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["amqp sink"]
 			description: """
 				The `amqp` sink no longer panics when the channel is in an error state. Instead,
@@ -180,7 +179,7 @@ releases: "0.34.0": {
 			pr_numbers: [18923, 18932]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["prometheus_remote_write sink"]
 			description: """
 				The `prometheus_remote_write` sink now has the ability to disable aggregation by
@@ -189,7 +188,7 @@ releases: "0.34.0": {
 			pr_numbers: [18676]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["datadog provider"]
 			description: """
 				The deprecated `region` configuration option was removed from the Datadog sinks.
@@ -199,11 +198,11 @@ releases: "0.34.0": {
 				guide](/highlights/2023-11-07-0-34-0-upgrade-guide#datadog-deprecated-config-options)
 				for more details.
 				"""
-			breaking: true
+			breaking:   true
 			pr_numbers: [18940]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["nats source"]
 			description: """
 				The `nats` source has a new `subscriber_capacity` configuration option to control
@@ -212,17 +211,17 @@ releases: "0.34.0": {
 			pr_numbers: [18899]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["observability"]
 			description: """
 				The deprecated `component_name` tag has been removed from all internal metrics. Instead, the
 				`component_id` tag should be used.
 				"""
-			breaking: true
+			breaking:   true
 			pr_numbers: [18942]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["datadog_agent source"]
 			description: """
 				The `datadog_agent` source now records the "interval" on any incoming metrics that
@@ -233,7 +232,7 @@ releases: "0.34.0": {
 			pr_numbers: [18889]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["observability"]
 			description: """
 				Sources and sinks that run a HTTP server now emit additional internal metrics:
@@ -245,7 +244,7 @@ releases: "0.34.0": {
 			pr_numbers: [18887]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["observability"]
 			description: """
 				Sources that run a gRPC server now emit additional internal metrics:
@@ -257,7 +256,7 @@ releases: "0.34.0": {
 			pr_numbers: [18887]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["buffers", "security"]
 			description: """
 				Event metadata, including secrets like Datadog API key or Splunk HEC token, are now
@@ -274,7 +273,7 @@ releases: "0.34.0": {
 			pr_numbers: [18816, 18887]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["blackhole sink"]
 			description: """
 				The `blackhole` sink no longer reports events processed by default. Instead, this
@@ -284,22 +283,22 @@ releases: "0.34.0": {
 				guide](/highlights/2023-11-07-0-34-0-upgrade-guide#blackhole-sink-reporting) for
 				more details.
 				"""
-			breaking: true
+			breaking:   true
 			pr_numbers: [18963]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["observability"]
 			description: """
 				The deprecated `peer_addr` metric tag was removed from the
 				`component_received_bytes_total` internal metric that was published by TCP-based
 				sources to eliminate cardinality explosion of this metric.
 				"""
-			breaking: true
+			breaking:   true
 			pr_numbers: [18982]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["observability"]
 			description: """
 				Deprecated metrics that were redundant with `component_errors_total` were removed.
@@ -308,21 +307,21 @@ releases: "0.34.0": {
 				guide](/highlights/2023-11-07-0-34-0-upgrade-guide#deprecated-component-errors-total-metrics) for
 				a full list.
 				"""
-			breaking: true
+			breaking:   true
 			pr_numbers: [18965]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["journald source"]
 			description: """
 				The `journald` source has a new `emit_cursor` option that, when enabled, adds the
 				`__CURSOR` field to emitted log records.
 				"""
 			contributors: ["sproberts92"]
-			pr_numbers: [18882]
+			pr_numbers:   [18882]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["observability"]
 			description: """
 				Several internal metrics were deprecated for HTTP-based components:
@@ -336,7 +335,7 @@ releases: "0.34.0": {
 			pr_numbers: [18972]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["vrl"]
 			description: """
 				Vector's version of VRL was updated to 0.8.1, with the following changes:
@@ -351,7 +350,7 @@ releases: "0.34.0": {
 			pr_numbers: [19011]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["cli"]
 			description: """
 				Vector now has the ability to start with an empty configuration when using
@@ -361,7 +360,7 @@ releases: "0.34.0": {
 			pr_numbers: [19021]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["security"]
 			description: """
 				In this release, we drop support for enabling the OpenSSL legacy provider when using
@@ -372,11 +371,11 @@ releases: "0.34.0": {
 				guide](/highlights/2023-11-07-0-34-0-upgrade-guide#openssl-legacy-provider)
 				for more details.
 				"""
-			breaking: true
+			breaking:   true
 			pr_numbers: [19015]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["clickhouse sink"]
 			description: """
 				A bug in the `clickhouse` sink heath check where it would add an extra `/` to the
@@ -448,7 +447,7 @@ releases: "0.34.0": {
 		{sha: "91221c6605526d42a6eeab1746e6938399a9b4a5", date: "2023-10-11 04:09:21 UTC", description: "Bump bstr from 1.6.2 to 1.7.0", pr_number: 18810, scopes: ["deps"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 2, insertions_count: 13, deletions_count: 7},
 		{sha: "d9aca80873f1b5dc7863b483ab3426a5767a723b", date: "2023-10-11 04:09:28 UTC", description: "Bump semver from 1.0.19 to 1.0.20", pr_number: 18811, scopes: ["deps"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 2, insertions_count: 5, deletions_count: 5},
 		{sha: "67c4beb8fbff4cdb0f988da16c10ff720fb36e05", date: "2023-10-11 00:04:08 UTC", description: "fix tokio unstable", pr_number: 18776, scopes: ["observability"], type: "chore", breaking_change: false, author: "Doug Smith", files_count: 2, insertions_count: 8, deletions_count: 2},
-		{sha: "9d1a676626101208fd673a6b413e48e52c6d8626", date: "2023-10-12 00:41:29 UTC", description: "Remove unusued Dockerfile", pr_number: 18824, scopes: ["ci"], type: "chore", breaking_change: false, author: "Jesse Szwedko", files_count: 1, insertions_count: 0, deletions_count: 20},
+		{sha: "9d1a676626101208fd673a6b413e48e52c6d8626", date: "2023-10-12 00:41:29 UTC", description: "Remove unused Dockerfile", pr_number: 18824, scopes: ["ci"], type: "chore", breaking_change: false, author: "Jesse Szwedko", files_count: 1, insertions_count: 0, deletions_count: 20},
 		{sha: "b107ff706535a2a374cfb4d418f2c86d98628b3a", date: "2023-10-12 04:32:54 UTC", description: "panic when http server receives metric events", pr_number: 18781, scopes: ["http_server source"], type: "fix", breaking_change: false, author: "Pavlos Rontidis", files_count: 2, insertions_count: 64, deletions_count: 58},
 		{sha: "774094ec1f8972c01e26d3f8a35429bea2091e01", date: "2023-10-12 12:04:06 UTC", description: "add an example of parsing upstreaminfo with parse_nginx_log", pr_number: 18815, scopes: ["vrl"], type: "docs", breaking_change: false, author: "ex5", files_count: 1, insertions_count: 31, deletions_count: 0},
 		{sha: "4002ef0458ac2f28a25d7321409732c702c52bac", date: "2023-10-12 13:29:46 UTC", description: "Bump libc from 0.2.148 to 0.2.149", pr_number: 18800, scopes: ["deps"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 2, insertions_count: 3, deletions_count: 3},

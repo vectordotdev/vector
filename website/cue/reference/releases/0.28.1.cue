@@ -1,8 +1,7 @@
 package metadata
 
 releases: "0.28.1": {
-	date:     "2023-03-06"
-	codename: ""
+	date: "2023-03-06"
 
 	description: """
 		This patch release contains a few fixes for regressions in 0.28.0.
@@ -13,7 +12,7 @@ releases: "0.28.1": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["aws provider"]
 			description: """
 				All AWS components now correctly sign requests again. This impacted all AWS
@@ -23,7 +22,7 @@ releases: "0.28.1": {
 			pr_numbers: [16651]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["socket source"]
 			description: """
 				The `framing.*.max_length` configuration options can again be used on the `socket`

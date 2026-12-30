@@ -1,8 +1,7 @@
 package metadata
 
 releases: "0.19.3": {
-	date:     "2022-02-10"
-	codename: ""
+	date: "2022-02-10"
 
 	whats_next: []
 
@@ -17,7 +16,7 @@ releases: "0.19.3": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["codecs"]
 			description: """
 				`encoding.only_fields` YAML and JSON configuration now correctly deserializes again for sinks that used

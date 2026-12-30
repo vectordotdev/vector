@@ -4,12 +4,11 @@ components: sources: http_client: {
 	title: "HTTP Client"
 
 	classes: {
-		commonly_used: false
-		delivery:      "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["daemon", "sidecar", "aggregator"]
-		development:   "beta"
-		egress_method: "batch"
-		stateful:      false
+		development:      "beta"
+		egress_method:    "batch"
+		stateful:         false
 	}
 
 	features: {
@@ -27,7 +26,7 @@ components: sources: http_client: {
 				interface: socket: {
 					direction: "outgoing"
 					protocols: ["http"]
-					ssl: "optional"
+					ssl:       "optional"
 				}
 			}
 			proxy: enabled: true
@@ -44,8 +43,7 @@ components: sources: http_client: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	installation: {
@@ -83,7 +81,6 @@ components: sources: http_client: {
 				description: "An individual line from an `application/json` request"
 				fields: {
 					"*": {
-						common:        false
 						description:   "Any field contained in your JSON payload"
 						relevant_when: "encoding == \"json\""
 						required:      false
@@ -104,8 +101,8 @@ components: sources: http_client: {
 			_extra_tags: {
 				"source_type": {
 					description: "The name of the source type."
-					examples: ["http_client"]
-					required: true
+					examples:    ["http_client"]
+					required:    true
 				}
 			}
 			counter: output._passthrough_counter & {
@@ -158,6 +155,39 @@ components: sources: http_client: {
 								- mango
 								- papaya
 								- kiwi
+							start_time:
+								type: vrl
+								value: "now()"
+				```
+				"""
+		}
+		request_body_generation: {
+			title: "Request Body Generation"
+			body: """
+				The request body can be a static string or a dynamic value generated via VRL.
+				Using VRL allows you to construct JSON payloads or other formats dynamically at request time.
+
+				When a body is provided, the `Content-Type` header is automatically set to
+				`application/json` unless explicitly overridden in the `headers` configuration.
+
+				**Static Body**
+
+				```yaml
+				body: "{"foo": "bar"}"
+				```
+
+				**Dynamic VRL Body**
+
+				When `type` is set to `vrl`, the `value` is evaluated as a VRL expression. The result is used as the request body.
+
+				```yaml
+				body:
+					type: vrl
+					value: |
+					encode_json({
+						"searchStatements": [{"column": "auditAction", "operator": "=", "value": "DELETE"}],
+					"timestamp": now()
+					})
 				```
 				"""
 		}

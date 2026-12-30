@@ -1,8 +1,7 @@
 package metadata
 
 releases: "0.35.1": {
-	date:     "2024-02-06"
-	codename: ""
+	date: "2024-02-06"
 
 	whats_next: []
 
@@ -15,7 +14,7 @@ releases: "0.35.1": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["http provider"]
 			description: """
 				The HTTP server-based sources that support the new

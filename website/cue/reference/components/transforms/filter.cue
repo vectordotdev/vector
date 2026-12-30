@@ -8,7 +8,6 @@ components: transforms: filter: {
 		"""
 
 	classes: {
-		commonly_used: true
 		development:   "stable"
 		egress_method: "stream"
 		stateful:      false
@@ -20,8 +19,7 @@ components: transforms: filter: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	configuration: generated.components.transforms.filter.configuration

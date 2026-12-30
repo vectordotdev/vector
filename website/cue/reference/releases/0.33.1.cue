@@ -1,8 +1,7 @@
 package metadata
 
 releases: "0.33.1": {
-	date:     "2023-10-30"
-	codename: ""
+	date: "2023-10-30"
 
 	whats_next: []
 
@@ -15,7 +14,7 @@ releases: "0.33.1": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["releasing", "debian"]
 			description: """
 				Debian packages again avoid overwriting existing configuration files when upgrading.
@@ -23,7 +22,7 @@ releases: "0.33.1": {
 			pr_numbers: [18718]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["datadog_metrics sink"]
 			description: """
 				The performance of the Datadog Metrics sink was greatly improved when the incoming
@@ -32,7 +31,7 @@ releases: "0.33.1": {
 			pr_numbers: [18759]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["dnstap source"]
 			description: """
 				The `dnstap` source can again parse DNSSEC/RRSIG RRs records.
@@ -40,7 +39,7 @@ releases: "0.33.1": {
 			pr_numbers: [18878]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["kafka sink"]
 			description: """
 				A performance regression in the `kafka` sink was corrected.

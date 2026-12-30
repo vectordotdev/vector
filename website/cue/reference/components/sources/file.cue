@@ -6,12 +6,11 @@ components: sources: file: {
 	title: "File"
 
 	classes: {
-		commonly_used: true
-		delivery:      "best_effort"
+		delivery:         "best_effort"
 		deployment_roles: ["daemon", "sidecar"]
-		development:   "stable"
-		egress_method: "stream"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	features: {
@@ -41,7 +40,6 @@ components: sources: file: {
 				""",
 		]
 		warnings: []
-		notices: []
 	}
 
 	installation: {
@@ -214,7 +212,7 @@ components: sources: file: {
 
 		fingerprint: {
 			title: "Fingerprinting"
-			body:  """
+			body: """
 				By default, Vector identifies files by running a [cyclic redundancy
 				check](\(urls.crc)) (CRC) on the first N lines of the file. This serves as a
 				*fingerprint* that uniquely identifies the file. The number of lines, N, that are
@@ -230,10 +228,16 @@ components: sources: file: {
 
 		globbing: {
 			title: "Globbing"
-			body:  """
+			body: """
 				[Globbing](\(urls.globbing)) is supported in all provided file paths,
 				files will be autodiscovered continually at a rate defined by the
 				`glob_minimum_cooldown` option.
+
+				Vector uses the Rust [`glob` crate](\(urls.glob_crate)) for pattern matching.
+				Basic glob functionality should work as expected, including multiple wildcards in a
+				single path (e.g., `/opt/nomad/data/alloc/*/alloc/logs/monitor.std*.*`) and
+				recursive directory matching with `**` (e.g., `/var/lib/kubelet/pods/**/logs/*.log`).
+				See the [glob crate documentation](\(urls.glob_crate_pattern)) for complete syntax details.
 				"""
 		}
 
@@ -371,7 +375,7 @@ components: sources: file: {
 
 		permissions: {
 			title: "File permissions"
-			body:  """
+			body: """
 				To be able to source events from the files, Vector must be able
 				to read the files and execute their parent directories.
 
@@ -424,12 +428,14 @@ components: sources: file: {
 	}
 
 	telemetry: metrics: {
-		checkpoints_total:     components.sources.internal_metrics.output.metrics.checkpoints_total
-		checksum_errors_total: components.sources.internal_metrics.output.metrics.checksum_errors_total
-		files_added_total:     components.sources.internal_metrics.output.metrics.files_added_total
-		files_deleted_total:   components.sources.internal_metrics.output.metrics.files_deleted_total
-		files_resumed_total:   components.sources.internal_metrics.output.metrics.files_resumed_total
-		files_unwatched_total: components.sources.internal_metrics.output.metrics.files_unwatched_total
-		open_files:            components.sources.internal_metrics.output.metrics.open_files
+		checkpoints_total:                        components.sources.internal_metrics.output.metrics.checkpoints_total
+		checksum_errors_total:                    components.sources.internal_metrics.output.metrics.checksum_errors_total
+		files_added_total:                        components.sources.internal_metrics.output.metrics.files_added_total
+		files_deleted_total:                      components.sources.internal_metrics.output.metrics.files_deleted_total
+		files_resumed_total:                      components.sources.internal_metrics.output.metrics.files_resumed_total
+		files_unwatched_bytes_unread_total:       components.sources.internal_metrics.output.metrics.files_unwatched_bytes_unread_total
+		files_unwatched_total:                    components.sources.internal_metrics.output.metrics.files_unwatched_total
+		files_unwatched_with_unknown_bytes_total: components.sources.internal_metrics.output.metrics.files_unwatched_with_unknown_bytes_total
+		open_files:                               components.sources.internal_metrics.output.metrics.open_files
 	}
 }

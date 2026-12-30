@@ -4,12 +4,11 @@ components: sinks: websocket: {
 	title: "WebSocket"
 
 	classes: {
-		commonly_used: false
-		delivery:      "best_effort"
-		development:   "beta"
-		egress_method: "stream"
+		delivery:          "best_effort"
+		development:       "beta"
+		egress_method:     "stream"
 		service_providers: []
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -22,7 +21,7 @@ components: sinks: websocket: {
 				enabled: true
 				codec: {
 					enabled: true
-					enum: ["json", "text"]
+					enum:    ["json", "text"]
 				}
 			}
 			request: enabled: false
@@ -39,7 +38,7 @@ components: sinks: websocket: {
 					socket: {
 						direction: "outgoing"
 						protocols: ["tcp"]
-						ssl: "optional"
+						ssl:       "optional"
 					}
 				}
 			}
@@ -57,8 +56,7 @@ components: sinks: websocket: {
 			"x86_64-unknown-linux-musl":      true
 		}
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.websocket.configuration & {

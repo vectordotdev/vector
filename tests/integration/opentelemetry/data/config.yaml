@@ -3,8 +3,13 @@ receivers:
     protocols:
       http:
         endpoint: 0.0.0.0:9876
+  otlp/sink:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
 
 exporters:
+  logging: {}
   otlp:
     endpoint: runner:4317
     tls:
@@ -25,10 +30,14 @@ service:
   pipelines:
     logs:
       receivers: [otlp]
-      exporters: [otlp,otlphttp]
+      exporters: [otlp, otlphttp]
+    # Keep sink-test records out of the source tests' receiver.
+    logs/sink:
+      receivers: [otlp/sink]
+      exporters: [logging]
     traces:
       receivers: [otlp]
-      exporters: [otlp,otlphttp]
+      exporters: [otlp, otlphttp]
     metrics:
       receivers: [otlp]
-      exporters: [otlp,otlphttp]
+      exporters: [otlp, otlphttp]

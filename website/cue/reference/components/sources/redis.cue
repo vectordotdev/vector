@@ -16,7 +16,7 @@ components: sources: redis: {
 						direction: "incoming"
 						port:      6379
 						protocols: ["tcp"]
-						ssl: "disabled"
+						ssl:       "disabled"
 					}
 				}
 			}
@@ -29,12 +29,11 @@ components: sources: redis: {
 	}
 
 	classes: {
-		commonly_used: false
-		delivery:      "best_effort"
+		delivery:         "best_effort"
 		deployment_roles: ["aggregator"]
-		development:   "stable"
-		egress_method: "stream"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	support: {
@@ -49,8 +48,7 @@ components: sources: redis: {
 		}
 
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	installation: {
@@ -76,10 +74,9 @@ components: sources: redis: {
 				redis_key: {
 					description: "The Redis key the event came from"
 					required:    false
-					common:      false
 					type: string: {
 						examples: ["some_key"]
-						default: null
+						default:  null
 					}
 				}
 			}
@@ -95,7 +92,7 @@ components: sources: redis: {
 	how_it_works: {
 		redis_rs: {
 			title: "redis-rs"
-			body:  """
+			body: """
 				The `redis` source uses [`redis-rs`](\(urls.redis_rs)) under the hood, which is a high level Redis library
 				for Rust. It provides convenient access to all Redis functionality through a very flexible but low-level
 				API.

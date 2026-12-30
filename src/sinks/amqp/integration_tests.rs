@@ -1,8 +1,17 @@
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use config::AmqpPropertiesConfig;
 use futures::StreamExt;
+use lapin::types::ShortString;
 use vector_lib::{config::LogNamespace, event::LogEvent};
+use vrl::event_path;
 
 use super::*;
 use crate::{
@@ -18,7 +27,161 @@ use crate::{
     },
 };
 
-pub fn make_config() -> AmqpSinkConfig {
+#[tokio::test]
+async fn amqp_backpressure_one_channel() {
+    amqp_backpressure(1).await;
+}
+
+#[tokio::test]
+async fn amqp_backpressure_four_channels() {
+    amqp_backpressure(4).await;
+}
+
+async fn amqp_backpressure(max_channels: u32) {
+    use vector_lib::sink::StreamSink;
+
+    let mut config = make_config();
+    config.max_channels = max_channels;
+    // The default exchange routes directly to this test's exclusive queue.
+    config.exchange = Template::try_from("").unwrap();
+    let (_connection, channel) = config.connection.connect().await.unwrap();
+    let queue = channel
+        .queue_declare(
+            "".into(),
+            lapin::options::QueueDeclareOptions {
+                exclusive: true,
+                ..Default::default()
+            },
+            lapin::types::FieldTable::default(),
+        )
+        .await
+        .unwrap();
+    config.routing_key = Some(Template::try_from(queue.name().as_str()).unwrap());
+    let confine = |template: Template, field| {
+        template
+            .confine(&config.confinement, "amqp", field)
+            .unwrap()
+    };
+    let sink = sink::AmqpSink::new(
+        config.clone(),
+        confine(config.exchange.clone(), "exchange"),
+        Some(confine(config.routing_key.clone().unwrap(), "routing_key")),
+    )
+    .unwrap();
+    let channels = sink.channels.clone();
+    // Hold every channel so requests wait for pool capacity, without relying on
+    // broker timing or changing the broker's settings.
+    let mut held_channels = Vec::new();
+    for _ in 0..max_channels {
+        held_channels.push(channels.get().await.unwrap());
+    }
+
+    let blocked_input: Vec<_> = (0..4096).map(|i| format!("blocked-event-{i}")).collect();
+    let events = futures::stream::iter(blocked_input.clone())
+        .map(|line| vector_lib::event::Event::from(LogEvent::from_str_legacy(&line)));
+    let consumed = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&consumed);
+    let events = events.inspect(move |_| {
+        counter.fetch_add(1, Ordering::Relaxed);
+    });
+    let mut blocked = Box::pin(Box::new(sink).run(events.boxed()));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            result = &mut blocked => panic!("blocked sink completed: {result:?}"),
+            () = async {
+                while channels.status().waiting == 0 {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+    })
+    .await
+    .unwrap();
+    // Allow the request builder and driver to run while all channels are held.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut blocked)
+            .await
+            .is_err()
+    );
+    let waiting = channels.status().waiting;
+    assert!(
+        waiting <= max_channels as usize,
+        "unbounded pending requests: {waiting}"
+    );
+    assert!(
+        consumed.load(Ordering::Relaxed) < blocked_input.len(),
+        "the sink drained its entire input while blocked"
+    );
+
+    // A separate sink must still publish while the first sink has no capacity.
+    let (healthy, _) = config.build(SinkContext::default()).await.unwrap();
+    let (healthy_input, healthy_events) = random_lines_with_stream(100, 128, None);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            result = &mut blocked => panic!("blocked sink completed: {result:?}"),
+            result = healthy.run(healthy_events) => result.unwrap(),
+        }
+    })
+    .await
+    .unwrap();
+    let queued = channel
+        .queue_declare(
+            queue.name().clone(),
+            lapin::options::QueueDeclareOptions {
+                passive: true,
+                ..Default::default()
+            },
+            lapin::types::FieldTable::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(queued.message_count() as usize, healthy_input.len());
+
+    // Restoring capacity must wake the driver and deliver every pending event.
+    drop(held_channels);
+    tokio::time::timeout(Duration::from_secs(30), &mut blocked)
+        .await
+        .unwrap()
+        .unwrap();
+    let expected: HashSet<_> = blocked_input.into_iter().chain(healthy_input).collect();
+    assert_queue_contents(&channel, queue.name(), expected).await;
+}
+
+async fn assert_queue_contents(
+    channel: &lapin::Channel,
+    queue: &ShortString,
+    expected: HashSet<String>,
+) {
+    let mut received = HashSet::new();
+    for _ in 0..expected.len() {
+        let message = channel
+            .basic_get(
+                queue.clone(),
+                lapin::options::BasicGetOptions { no_ack: true },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            received.insert(String::from_utf8(message.delivery.data).unwrap()),
+            "duplicate event"
+        );
+    }
+    assert_eq!(received, expected);
+    assert!(
+        channel
+            .basic_get(
+                queue.clone(),
+                lapin::options::BasicGetOptions { no_ack: true }
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "unexpected extra event"
+    );
+}
+
+pub(super) fn make_config() -> AmqpSinkConfig {
     let mut config = AmqpSinkConfig {
         exchange: Template::try_from("it").unwrap(),
         ..Default::default()
@@ -61,7 +224,8 @@ async fn amqp_happy_path() {
     let mut config = make_config();
     let exchange = format!("test-{}-exchange", random_string(10));
     config.exchange = Template::try_from(exchange.as_str()).unwrap();
-    let queue = format!("test-{}-queue", random_string(10));
+    let queue: lapin::types::ShortString = format!("test-{}-queue", random_string(10)).into();
+    let exchange: ShortString = exchange.into();
 
     await_connection(&config.connection).await;
     let (_conn, channel) = config.connection.connect().await.unwrap();
@@ -71,7 +235,7 @@ async fn amqp_happy_path() {
     };
     channel
         .exchange_declare(
-            &exchange,
+            exchange.clone(),
             lapin::ExchangeKind::Fanout,
             exchange_opts,
             lapin::types::FieldTable::default(),
@@ -89,15 +253,19 @@ async fn amqp_happy_path() {
         ..Default::default()
     };
     channel
-        .queue_declare(&queue, queue_opts, lapin::types::FieldTable::default())
+        .queue_declare(
+            queue.clone(),
+            queue_opts,
+            lapin::types::FieldTable::default(),
+        )
         .await
         .unwrap();
 
     channel
         .queue_bind(
-            &queue,
-            &exchange,
-            "",
+            queue.clone(),
+            exchange,
+            "".into(),
             lapin::options::QueueBindOptions::default(),
             lapin::types::FieldTable::default(),
         )
@@ -107,8 +275,8 @@ async fn amqp_happy_path() {
     let consumer = format!("test-{}-consumer", random_string(10));
     let mut consumer = channel
         .basic_consume(
-            &queue,
-            &consumer,
+            queue,
+            consumer.into(),
             lapin::options::BasicConsumeOptions::default(),
             lapin::types::FieldTable::default(),
         )
@@ -151,6 +319,7 @@ async fn amqp_round_trip() {
     let exchange = format!("test-{}-exchange", random_string(10));
     config.exchange = Template::try_from(exchange.as_str()).unwrap();
     let queue = format!("test-{}-queue", random_string(10));
+    let exchange: ShortString = exchange.into();
 
     await_connection(&config.connection).await;
     let (_conn, channel) = config.connection.connect().await.unwrap();
@@ -160,7 +329,7 @@ async fn amqp_round_trip() {
     };
     channel
         .exchange_declare(
-            &exchange,
+            exchange.clone(),
             lapin::ExchangeKind::Fanout,
             exchange_opts,
             lapin::types::FieldTable::default(),
@@ -177,7 +346,6 @@ async fn amqp_round_trip() {
         queue: queue.clone(),
         consumer: format!("test-{}-amqp-source", random_string(10)),
         log_namespace: Some(true),
-        acknowledgements: true.into(),
         ..Default::default()
     };
     let (tx, rx) = SourceSender::new_test();
@@ -192,20 +360,25 @@ async fn amqp_round_trip() {
     .unwrap();
 
     // prepare server
+    let queue: ShortString = queue.into();
     let queue_opts = lapin::options::QueueDeclareOptions {
         auto_delete: true,
         ..Default::default()
     };
     channel
-        .queue_declare(&queue, queue_opts, lapin::types::FieldTable::default())
+        .queue_declare(
+            queue.clone(),
+            queue_opts,
+            lapin::types::FieldTable::default(),
+        )
         .await
         .unwrap();
 
     channel
         .queue_bind(
-            &queue,
-            &exchange,
-            "",
+            queue,
+            exchange,
+            "".into(),
             lapin::options::QueueBindOptions::default(),
             lapin::types::FieldTable::default(),
         )
@@ -235,6 +408,7 @@ async fn amqp_priority_with_template(
     let mut config = make_config();
     let exchange = format!("test-{}-exchange", random_string(10));
     config.exchange = Template::try_from(exchange.as_str()).unwrap();
+    let exchange: ShortString = exchange.into();
     config.properties = Some(AmqpPropertiesConfig {
         priority: Some(UnsignedIntTemplate::try_from(template).unwrap()),
         ..Default::default()
@@ -248,7 +422,7 @@ async fn amqp_priority_with_template(
     };
     channel
         .exchange_declare(
-            &exchange,
+            exchange.clone(),
             lapin::ExchangeKind::Fanout,
             exchange_opts,
             lapin::types::FieldTable::default(),
@@ -261,7 +435,7 @@ async fn amqp_priority_with_template(
     healthcheck.await.expect("Health check failed");
 
     // prepare consumer
-    let queue = format!("test-{}-queue", random_string(10));
+    let queue: ShortString = format!("test-{}-queue", random_string(10)).into();
     let queue_opts = lapin::options::QueueDeclareOptions {
         auto_delete: true,
         ..Default::default()
@@ -275,15 +449,15 @@ async fn amqp_priority_with_template(
         args
     };
     channel
-        .queue_declare(&queue, queue_opts, queue_args)
+        .queue_declare(queue.clone(), queue_opts, queue_args)
         .await
         .unwrap();
 
     channel
         .queue_bind(
-            &queue,
-            &exchange,
-            "",
+            queue.clone(),
+            exchange,
+            "".into(),
             lapin::options::QueueBindOptions::default(),
             lapin::types::FieldTable::default(),
         )
@@ -293,8 +467,8 @@ async fn amqp_priority_with_template(
     let consumer = format!("test-{}-consumer", random_string(10));
     let mut consumer = channel
         .basic_consume(
-            &queue,
-            &consumer,
+            queue.clone(),
+            consumer.into(),
             lapin::options::BasicConsumeOptions::default(),
             lapin::types::FieldTable::default(),
         )
@@ -306,7 +480,7 @@ async fn amqp_priority_with_template(
     let event = {
         let mut event = LogEvent::from_str_legacy(&input);
         if let Some(priority) = event_field_priority {
-            event.insert("priority", priority);
+            event.insert(event_path!("priority"), priority);
         }
         event
     };

@@ -3,12 +3,11 @@ package metadata
 components: sinks: redis: {
 	title: "Redis"
 	classes: {
-		commonly_used: false
-		delivery:      "best_effort"
-		development:   "stable"
-		egress_method: "batch"
+		delivery:          "best_effort"
+		development:       "stable"
+		egress_method:     "batch"
 		service_providers: []
-		stateful: false
+		stateful:          false
 	}
 	features: {
 		auto_generated:   true
@@ -18,7 +17,6 @@ components: sinks: redis: {
 			compression: enabled: false
 			batch: {
 				enabled:      true
-				common:       true
 				max_bytes:    null
 				max_events:   1
 				timeout_secs: 1.0
@@ -27,7 +25,7 @@ components: sinks: redis: {
 				enabled: true
 				codec: {
 					enabled: true
-					enum: ["json", "text"]
+					enum:    ["json", "text"]
 				}
 			}
 			request: {
@@ -42,7 +40,7 @@ components: sinks: redis: {
 					socket: {
 						direction: "outgoing"
 						protocols: ["tcp"]
-						ssl: "optional"
+						ssl:       "optional"
 					}
 				}
 			}
@@ -51,8 +49,7 @@ components: sinks: redis: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.redis.configuration
@@ -73,7 +70,7 @@ components: sinks: redis: {
 	how_it_works: {
 		redis_rs: {
 			title: "redis-rs"
-			body:  """
+			body: """
 				The `redis` sink uses [`redis-rs`](\(urls.redis_rs)) under the hood, which is a high level Redis library
 				for Rust. It provides convenient access to all Redis functionality through a very flexible but low-level
 				API.
@@ -81,7 +78,5 @@ components: sinks: redis: {
 		}
 	}
 
-	telemetry: metrics: {
-		send_errors_total: components.sources.internal_metrics.output.metrics.send_errors_total
-	}
+	telemetry: metrics: {}
 }

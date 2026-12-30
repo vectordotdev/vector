@@ -10,12 +10,11 @@ components: sources: datadog_agent: {
 		"""
 
 	classes: {
-		commonly_used: false
-		delivery:      "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["aggregator", "sidecar"]
-		development:   "stable"
-		egress_method: "batch"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "batch"
+		stateful:         false
 	}
 
 	features: {
@@ -34,7 +33,7 @@ components: sources: datadog_agent: {
 					direction: "incoming"
 					port:      _port
 					protocols: ["http"]
-					ssl: "optional"
+					ssl:       "optional"
 				}
 			}
 
@@ -48,8 +47,7 @@ components: sources: datadog_agent: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	installation: {
@@ -83,6 +81,19 @@ components: sources: datadog_agent: {
 				If [multiple_outputs](#multiple_outputs) is enabled, received trace events will go to this output stream. Use `<component_id>.traces` as an input to downstream transforms and sinks.
 				"""
 		},
+		{
+			name: "llmobs"
+			description: """
+				If [multiple_outputs](#multiple_outputs) is enabled, received LLM Observability events will go to this output stream. Use `<component_id>.llmobs` as an input to downstream transforms and sinks.
+				"""
+		},
+		{
+			name: "apm_stats"
+			description: """
+				If [multiple_outputs](#multiple_outputs) is enabled and `apm_stats` is listed in [enabled_data_types](#enabled_data_types), APM stats (alpha) payloads received from the Datadog Agent will go to this output stream. Use `<component_id>.apm_stats` as an input to downstream transforms and sinks. If the forwarded APM stats are sent to Datadog while traces also go through a [`datadog_traces`](/docs/reference/configuration/sinks/datadog_traces/) sink, enable that sink's [`disable_apm_stats`](/docs/reference/configuration/sinks/datadog_traces/#disable_apm_stats) option so APM stats are not counted twice.
+				"""
+		},
+
 	]
 
 	output: {
@@ -139,8 +150,8 @@ components: sources: datadog_agent: {
 			_extra_tags: {
 				"source_type": {
 					description: "The name of the source type."
-					examples: ["datadog_agent"]
-					required: true
+					examples:    ["datadog_agent"]
+					required:    true
 				}
 			}
 			counter: output._passthrough_counter & {
@@ -175,7 +186,7 @@ components: sources: datadog_agent: {
 	how_it_works: {
 		decompression: {
 			title: "Configuring the Datadog Agent"
-			body:  """
+			body: """
 				Sending logs or metrics to Vector requires the [Datadog Agent](\(urls.datadog_agent)) v7.35/6.35 or greater.
 				Note that if you are using a Datadog Agent where `zstd` is the default compression mode, then you will also
 				need a Vector version `0.40.2` or later.
@@ -208,6 +219,16 @@ components: sources: datadog_agent: {
 				```
 
 				You can find the agent configuration template [here](\(urls.datadog_agent_vector_config_template)).
+				"""
+		}
+		metrics_compatibility: {
+			title: "Metrics intake compatibility"
+			body: """
+				The `datadog_agent` source accepts the Datadog Agent series v1 (`/api/v1/series`),
+				v2 (`/api/v2/series`), and v3 (`/api/intake/metrics/v3/series`) intake formats.
+				With the `vector.metrics.url` configuration above, the Agent sends v2 series by default.
+				With Datadog Agent 7.81.0 or later, you can opt in to v3 for that destination
+				by enabling `vector.metrics.use_v3_api.series` and using zstd compression.
 				"""
 		}
 		trace_support: {

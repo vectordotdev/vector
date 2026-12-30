@@ -1,8 +1,7 @@
 package metadata
 
 releases: "0.15.2": {
-	date:     "2021-08-11"
-	codename: ""
+	date: "2021-08-11"
 
 	description: """
 		The Vector team is pleased to announce version 0.15.2!
@@ -24,7 +23,7 @@ releases: "0.15.2": {
 
 	whats_next: [
 		{
-			title:       "Enabling Adaptive Concurrency Control by default"
+			title: "Enabling Adaptive Concurrency Control by default"
 			description: """
 				We released [Adaptive Concurrency Control](\(urls.adaptive_request_concurrency_post)) in version 0.11.0
 				of Vector, but, up until now, this feature has been opt-in. We've been collecting user feedback, making
@@ -46,7 +45,7 @@ releases: "0.15.2": {
 				"""
 		},
 		{
-			title:       "Kubernetes aggregator role"
+			title: "Kubernetes aggregator role"
 			description: """
 				We are hard at work at expanding the ability to run Vector as an [aggregator in
 				Kubernetes](\(urls.vector_aggregator_role)). This will allow you to build end-to-end observability

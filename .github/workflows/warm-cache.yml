@@ -1,0 +1,55 @@
+name: Warm Cache
+
+# Producer for the shared Rust build cache consumed by test.yml jobs.
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".cargo/config.toml"
+      - "**/Cargo.toml"
+      - ".github/actions/setup/**"
+      - ".github/workflows/warm-cache.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: warm-cache
+  cancel-in-progress: false
+
+jobs:
+  warm:
+    name: Warm shared workspace cache
+    if: github.repository == 'vectordotdev/vector'
+    runs-on: ubuntu-24.04-8core
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/setup
+        with:
+          rust: true
+          protoc: true
+          libsasl2: true
+          vdev: true
+          cargo-nextest: true
+          cargo-cache: true
+          cache-save: true
+
+      # Cargo stores separate artifacts for build and check modes.
+      - name: Seed all-features build
+        run: cargo build --workspace --tests --all-features --locked
+
+      - name: Seed Clippy check
+        run: make check-clippy
+
+      # Match the feature set Test Suite uses in unit-tests.yml.
+      - name: Seed unit-test build
+        run: >-
+          cargo nextest run --workspace --no-default-features
+          --features default,component-validation-tests --locked --no-run

@@ -1,8 +1,7 @@
 package metadata
 
 releases: "0.15.0": {
-	date:     "2021-07-15"
-	codename: ""
+	date: "2021-07-15"
 
 	description: """
 		The Vector team is pleased to announce version 0.15.0!
@@ -79,7 +78,7 @@ releases: "0.15.0": {
 		{sha: "2534aa514d7ad01c76257a97bbdea4daf55ee6ef", date: "2021-06-11 03:55:49 UTC", description: "Refactor internal_logs tests to not be flakey", pr_number: 7516, scopes: ["tests"], type: "chore", breaking_change: false, author: "Jesse Szwedko", files_count: 1, insertions_count: 27, deletions_count: 36},
 		{sha: "37fef6db4ef27b3307a2252f3231a52f5b0f5d7d", date: "2021-06-11 12:57:08 UTC", description: "Remove NAMESPACE from Contributing.md", pr_number: 7830, scopes: [], type: "docs", breaking_change: false, author: "Stephen Wakely", files_count: 1, insertions_count: 0, deletions_count: 3},
 		{sha: "6eb012553fbf0584982cb1cb584d2474819faac9", date: "2021-06-11 06:14:36 UTC", description: "Add extrepo as option for apt installation", pr_number: 7834, scopes: ["setup"], type: "docs", breaking_change: false, author: "Jesse Szwedko", files_count: 1, insertions_count: 7, deletions_count: 0},
-		{sha: "51b882b5a7cfb6a2d9463a7011e23bb8b7c46a28", date: "2021-06-11 22:10:16 UTC", description: "Add support for tempalting the bulk action", pr_number: 7805, scopes: ["elasticsearch sink"], type: "feat", breaking_change: false, author: "Jérémie Drouet", files_count: 2, insertions_count: 91, deletions_count: 20},
+		{sha: "51b882b5a7cfb6a2d9463a7011e23bb8b7c46a28", date: "2021-06-11 22:10:16 UTC", description: "Add support for templating the bulk action", pr_number: 7805, scopes: ["elasticsearch sink"], type: "feat", breaking_change: false, author: "Jérémie Drouet", files_count: 2, insertions_count: 91, deletions_count: 20},
 		{sha: "b03b2ddb61ada7c960c6922b23345ccc55662474", date: "2021-06-11 21:28:46 UTC", description: "Bump anyhow from 1.0.40 to 1.0.41", pr_number: 7835, scopes: ["deps"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 4, insertions_count: 5, deletions_count: 5},
 		{sha: "288405a480da1f9c55263c91f0a26e6f6c2a512e", date: "2021-06-12 06:34:45 UTC", description: "Create affinity pod in separate namespace for k8s tests", pr_number: 7831, scopes: ["tests"], type: "enhancement", breaking_change: false, author: "Stephen Wakely", files_count: 1, insertions_count: 16, deletions_count: 7},
 		{sha: "89a67d2257888ec123719e017c9596236f33f2d6", date: "2021-06-12 09:22:38 UTC", description: "Support older `make` version", pr_number: 7844, scopes: ["dev"], type: "chore", breaking_change: false, author: "Pierre Rognant", files_count: 1, insertions_count: 10, deletions_count: 8},
@@ -98,7 +97,7 @@ releases: "0.15.0": {
 		{sha: "88cc40c483d199866847fa39ddb435e22c0253b0", date: "2021-06-15 23:50:01 UTC", description: "K8s e2e tests script minor improvements", pr_number: 7853, scopes: ["dev"], type: "enhancement", breaking_change: false, author: "Pierre Rognant", files_count: 3, insertions_count: 24, deletions_count: 16},
 		{sha: "6f278a76ff32356e03d063ab4c55aee8ded4b461", date: "2021-06-15 23:26:19 UTC", description: "Speed up local release builds for testing", pr_number: 7855, scopes: ["dev"], type: "chore", breaking_change: false, author: "Toby Lawrence", files_count: 6, insertions_count: 33, deletions_count: 6},
 		{sha: "30a15f6849b66c60b042afa3f63dfd5b1a97ac74", date: "2021-06-16 00:34:19 UTC", description: "Add docs about using sccache locally", pr_number: 7861, scopes: ["dev"], type: "chore", breaking_change: false, author: "Toby Lawrence", files_count: 1, insertions_count: 24, deletions_count: 0},
-		{sha: "4623c43876bf2ac7c615612d3b318abf3db85a5d", date: "2021-06-16 04:02:58 UTC", description: "Remove grub installation from Ubuntu bootstraping", pr_number: 7865, scopes: ["ci"], type: "chore", breaking_change: false, author: "Jesse Szwedko", files_count: 1, insertions_count: 0, deletions_count: 3},
+		{sha: "4623c43876bf2ac7c615612d3b318abf3db85a5d", date: "2021-06-16 04:02:58 UTC", description: "Remove grub installation from Ubuntu bootstrapping", pr_number: 7865, scopes: ["ci"], type: "chore", breaking_change: false, author: "Jesse Szwedko", files_count: 1, insertions_count: 0, deletions_count: 3},
 		{sha: "263069a15cede606d0cbe39ef3dc0edcb2c5232d", date: "2021-06-16 08:11:50 UTC", description: "Start tracking workflow metrics for baseline timings", pr_number: 7869, scopes: ["ci"], type: "chore", breaking_change: false, author: "Toby Lawrence", files_count: 1, insertions_count: 1, deletions_count: 0},
 		{sha: "d4ca1145e7312cf2d5ca50704b655fbb94a8b7aa", date: "2021-06-16 06:40:36 UTC", description: "Install rustup when creating docker environment", pr_number: 7871, scopes: ["ci"], type: "chore", breaking_change: false, author: "Jesse Szwedko", files_count: 3, insertions_count: 11, deletions_count: 2},
 		{sha: "31ca838aad5be9061a1b8eb74fc7eede76867f7f", date: "2021-06-16 23:47:01 UTC", description: "Add first-class support for data streams", pr_number: 7774, scopes: ["elasticsearch sink"], type: "feat", breaking_change: false, author: "Jérémie Drouet", files_count: 3, insertions_count: 613, deletions_count: 103},
@@ -165,7 +164,7 @@ releases: "0.15.0": {
 		{sha: "31d21c80e6e31ddf0bbf3a175fad26ce251c325e", date: "2021-06-23 13:28:36 UTC", description: "Bump tokio from 1.6.2 to 1.7.1", pr_number: 7995, scopes: ["deps"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 8, insertions_count: 10, deletions_count: 10},
 		{sha: "35bfce11a6768cdb8e0b5e41775753c106baa2a8", date: "2021-06-23 06:34:30 UTC", description: "Bump bollard from 0.10.1 to 0.11.0", pr_number: 7984, scopes: ["deps"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 2, insertions_count: 8, deletions_count: 8},
 		{sha: "9165779b7899198040bb56899edbd0432b3ed7b8", date: "2021-06-24 07:29:16 UTC", description: "Add option to deploy Topology-aware service", pr_number: 7950, scopes: ["helm platform"], type: "enhancement", breaking_change: false, author: "Michal Muransky", files_count: 2, insertions_count: 34, deletions_count: 0},
-		{sha: "ea77790e3f973a528c55011f99012bfadf530c9a", date: "2021-06-24 03:49:03 UTC", description: "Batch SQS deletes to improve throughput", pr_number: 7992, scopes: ["aws_s3 source"], type: "enhancement", breaking_change: false, author: "Toby Lawrence", files_count: 2, insertions_count: 96, deletions_count: 43},
+		{sha: "ea77790e3f973a528c55011f99012bfadf530c9a", date: "2021-06-24 03:49:03 UTC", description: "Batch SQS deletes to improve throughput", pr_number: 7992, scopes: ["aws_s3 source"], type: "perf", breaking_change: false, author: "Toby Lawrence", files_count: 2, insertions_count: 96, deletions_count: 43},
 		{sha: "92b10b01300fcfd06b4cfdf76ed1b773de3fcc8e", date: "2021-06-24 01:38:02 UTC", description: "Bump docker/login-action from 1.9.0 to 1.10.0", pr_number: 8005, scopes: ["ci"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 3, insertions_count: 3, deletions_count: 3},
 		{sha: "f65cab9e4dbc1c3c0f6855d3f0567be424104552", date: "2021-06-24 04:52:42 UTC", description: "Glob faster in checkpoint test", pr_number: 8006, scopes: ["tests"], type: "chore", breaking_change: false, author: "Spencer Gilbert", files_count: 1, insertions_count: 6, deletions_count: 0},
 		{sha: "e55a9570247397ac8ff52d0826249f4c087059c4", date: "2021-06-24 02:26:28 UTC", description: "Re-add named pipe support on Windows", pr_number: 7996, scopes: ["docker_logs source"], type: "enhancement", breaking_change: false, author: "Jesse Szwedko", files_count: 1, insertions_count: 1, deletions_count: 12},
@@ -258,7 +257,7 @@ releases: "0.15.0": {
 		{sha: "08bf5867694da2f4dfe80da737385f6994b8821c", date: "2021-07-09 07:52:09 UTC", description: "Add missing newline to tsconfig.json", pr_number: 8196, scopes: ["docs"], type: "chore", breaking_change: false, author: "Jesse Szwedko", files_count: 1, insertions_count: 1, deletions_count: 1},
 		{sha: "36298e56d97592fa7ea5ff63439d26e5300c2b02", date: "2021-07-09 08:09:41 UTC", description: "Update search indexing logic", pr_number: 8194, scopes: ["search"], type: "chore", breaking_change: false, author: "Luc Perkins", files_count: 12, insertions_count: 557, deletions_count: 235},
 		{sha: "253e2aa27a1a3d5a5dfccad68c98230e318df103", date: "2021-07-10 01:17:11 UTC", description: "Fix broken README image", pr_number: 8213, scopes: ["external docs"], type: "fix", breaking_change: false, author: "Luc Perkins", files_count: 2, insertions_count: 1576, deletions_count: 1},
-		{sha: "df761bf0adc42da671841b87b7d5952595e75e53", date: "2021-07-10 05:27:16 UTC", description: "Improve performance of S3 source", pr_number: 8215, scopes: ["aws_s3 source"], type: "enhancement", breaking_change: false, author: "Toby Lawrence", files_count: 3, insertions_count: 22, deletions_count: 20},
+		{sha: "df761bf0adc42da671841b87b7d5952595e75e53", date: "2021-07-10 05:27:16 UTC", description: "Improve performance of S3 source", pr_number: 8215, scopes: ["aws_s3 source"], type: "perf", breaking_change: false, author: "Toby Lawrence", files_count: 3, insertions_count: 22, deletions_count: 20},
 		{sha: "ca9f2c16f9cbe4499cff2c2bb0efe0c9e4579e5c", date: "2021-07-10 11:48:43 UTC", description: "Use timezone from configuration when parsing timestamps without a timezone", pr_number: 8089, scopes: ["vrl"], type: "feat", breaking_change: false, author: "Jérémie Drouet", files_count: 27, insertions_count: 260, deletions_count: 110},
 		{sha: "0cbccdad49d015361eda940c98b2d36f6ff69c29", date: "2021-07-10 04:01:18 UTC", description: "Deny adding aggregated summaries", pr_number: 8096, scopes: ["metrics"], type: "fix", breaking_change: false, author: "Bruce Guenter", files_count: 2, insertions_count: 7, deletions_count: 64},
 		{sha: "05188e75a06acee2e70c8137e9e6690bcdd9e092", date: "2021-07-10 07:21:15 UTC", description: "Add histogram bucket for 64", pr_number: 8161, scopes: ["internal_metrics source"], type: "fix", breaking_change: false, author: "Bruce Guenter", files_count: 1, insertions_count: 1, deletions_count: 1},
@@ -290,7 +289,7 @@ releases: "0.15.0": {
 
 	whats_next: [
 		{
-			title:       "Enabling Adaptive Concurrency Control by default"
+			title: "Enabling Adaptive Concurrency Control by default"
 			description: """
 				We released [Adaptive Concurrency Control](\(urls.adaptive_request_concurrency_post)) in version 0.11.0
 				of Vector, but, up until now, this feature has been opt-in. We've been collecting user feedback, making
@@ -312,7 +311,7 @@ releases: "0.15.0": {
 				"""
 		},
 		{
-			title:       "Kubernetes aggregator role"
+			title: "Kubernetes aggregator role"
 			description: """
 				We are hard at work at expanding the ability to run Vector as an [aggregator in
 				Kubernetes](\(urls.vector_aggregator_role)). This will allow you to build end-to-end observability

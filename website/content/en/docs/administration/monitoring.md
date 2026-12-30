@@ -77,14 +77,22 @@ sinks:
 Vector logs at the `info` level by default. You can set a different level when [starting] up your instance using either
 command-line flags or the `VECTOR_LOG` environment variable. The table below details these options:
 
-Method | Description
-:------|:-----------
-`-v` flag | Drops the log level to `debug`
-`-vv` flag | Drops the log level to `trace`
-`-q` flag | Raises the log level to `warn`
-`-qq` flag | Raises the log level to `error`
-`-qqq` flag | Disables logging
-`VECTOR_LOG=<level>` environment variable | Set the log level. Must be one of `trace`, `debug`, `info`, `warn`, `error`, `off`.
+| Method | Description |
+| :------- | :----------- |
+| `-v` flag | Drops the log level to `debug` |
+| `-vv` flag | Drops the log level to `trace` |
+| `-q` flag | Raises the log level to `warn` |
+| `-qq` flag | Raises the log level to `error` |
+| `-qqq` flag | Disables logging |
+| `VECTOR_LOG=<filter>` environment variable | Set the log level, or a tracing filter (see below). A bare level must be one of `trace`, `debug`, `info`, `warn`, `error`, `off`. |
+
+`VECTOR_LOG` also accepts comma-separated tracing filter directives in `target=level` form, so you can raise verbosity for one part of Vector without enabling debug logging everywhere. A bare level sets the default, and more specific targets override it. For example, to keep the default at `info` while logging sink retries at `debug`:
+
+```shell
+VECTOR_LOG=info,vector::sinks::util::retries=debug vector --config /etc/vector/vector.yaml
+```
+
+See the [`Targets` documentation](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/targets/struct.Targets.html#examples) for the supported filter directives. Only target/level directives are supported; span and field directives are not.
 
 #### Stack traces
 
@@ -114,6 +122,12 @@ sinks:
 
 The table below provides a list of internal metrics provided by Vector. See the docs for the [`internal_metrics`
 source][output] for more detailed information about the available metrics and the [debugging guide][debugging_guide] on how to use them.
+
+## Inspect a running Vector instance
+
+Use [`vector top`](/guides/developer/debugging/#vector-top) to compare component activity and
+[`vector tap`](/guides/developer/debugging/#vector-tap) to sample events at component boundaries.
+Both commands require the [Observability API](/docs/reference/api/#enable-local-inspection), which is disabled by default.
 
 ## Troubleshooting
 

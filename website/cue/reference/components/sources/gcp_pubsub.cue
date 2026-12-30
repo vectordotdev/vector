@@ -26,12 +26,11 @@ components: sources: gcp_pubsub: {
 	}
 
 	classes: {
-		commonly_used: true
 		deployment_roles: ["aggregator"]
-		delivery:      "at_least_once"
-		development:   "beta"
-		egress_method: "stream"
-		stateful:      false
+		delivery:         "at_least_once"
+		development:      "beta"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	support: {
@@ -50,7 +49,6 @@ components: sources: gcp_pubsub: {
 				""",
 		]
 		warnings: []
-		notices: []
 	}
 
 	installation: {
@@ -74,7 +72,7 @@ components: sources: gcp_pubsub: {
 				required:    true
 				type: string: {
 					examples: ["53.126.150.246 - - [01/Oct/2020:11:25:58 -0400] \"GET /disintermediate HTTP/2.0\" 401 20308"]
-					syntax: "literal"
+					syntax:   "literal"
 				}
 			}
 			message_id: {
@@ -82,7 +80,7 @@ components: sources: gcp_pubsub: {
 				required:    true
 				type: string: {
 					examples: ["2345"]
-					syntax: "literal"
+					syntax:   "literal"
 				}
 			}
 			source_type: {

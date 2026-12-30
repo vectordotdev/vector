@@ -10,12 +10,11 @@ components: sources: vector: {
 		"""
 
 	classes: {
-		commonly_used: false
-		delivery:      "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["aggregator"]
-		development:   "stable"
-		egress_method: "stream"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	features: {
@@ -30,7 +29,7 @@ components: sources: vector: {
 					direction: "incoming"
 					port:      _port
 					protocols: ["http"]
-					ssl: "optional"
+					ssl:       "optional"
 				}
 			}
 			receive_buffer_bytes: enabled: false
@@ -45,15 +44,16 @@ components: sources: vector: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	installation: {
 		platform_name: null
 	}
 
-	configuration: generated.components.sources.vector.configuration
+	configuration: generated.components.sources.vector.configuration & {
+		address: type: string: examples: ["0.0.0.0:6000"]
+	}
 
 	output: {
 		logs: event: {
@@ -77,8 +77,8 @@ components: sources: vector: {
 			_extra_tags: {
 				"source_type": {
 					description: "The name of the source type."
-					examples: ["vector"]
-					required: true
+					examples:    ["vector"]
+					required:    true
 				}
 			}
 			counter: output._passthrough_counter & {
@@ -106,6 +106,5 @@ components: sources: vector: {
 		grpc_server_handler_duration_seconds: components.sources.internal_metrics.output.metrics.grpc_server_handler_duration_seconds
 		grpc_server_messages_received_total:  components.sources.internal_metrics.output.metrics.grpc_server_messages_received_total
 		grpc_server_messages_sent_total:      components.sources.internal_metrics.output.metrics.grpc_server_messages_sent_total
-		protobuf_decode_errors_total:         components.sources.internal_metrics.output.metrics.protobuf_decode_errors_total
 	}
 }

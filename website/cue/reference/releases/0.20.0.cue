@@ -1,8 +1,7 @@
 package metadata
 
 releases: "0.20.0": {
-	date:     "2022-02-08"
-	codename: ""
+	date: "2022-02-08"
 
 	known_issues: [
 		"When unit testing targets that have multiple outputs, Vector logs a warning for untested outputs. Will be fixed in `0.20.1`.",
@@ -28,7 +27,7 @@ releases: "0.20.0": {
 
 	changelog: [
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["unit tests"]
 			description: """
 				Support for unit testing task transforms and named outputs was added. See the [highlight
@@ -37,7 +36,7 @@ releases: "0.20.0": {
 			pr_numbers: [10540]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["route transform"]
 			description: """
 				The `route` transform was refactored to rely on Vector's new concept of named outputs for components.
@@ -47,7 +46,7 @@ releases: "0.20.0": {
 			pr_numbers: [10738]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["prometheus_exporter sink"]
 			description: """
 				Fixed runaway memory growth when the `prometheus_exporter` sink was used with distributions due to the
@@ -59,7 +58,7 @@ releases: "0.20.0": {
 			pr_numbers: [10741]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["datadog_agent source"]
 			description: """
 				A `multiple_outputs` option was added to the `datadog_agent` source. When set to `true`, rather than
@@ -75,7 +74,7 @@ releases: "0.20.0": {
 			pr_numbers: [10776]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["new_relic sink"]
 			description: """
 				A new `new_relic` sink was added that can handle both logs and metrics. It can also send logs to New
@@ -86,7 +85,7 @@ releases: "0.20.0": {
 			pr_numbers: [9746]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["splunk_hec source"]
 			description: """
 				The `splunk_hec` source now accepts invalid UTF-8 bytes, matching Splunk's HEC behavior. It replaces
@@ -95,7 +94,7 @@ releases: "0.20.0": {
 			pr_numbers: [10858]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vrl"]
 			description: """
 				A few fixes were made to `parse_groks`:
@@ -104,7 +103,7 @@ releases: "0.20.0": {
 				  provided as brackets. For example: `%{data:field:array("", "-")} will parse "a-b" into ["a", "b"].
 				- The `keyvalue` filter now supports nested paths as keys. For example:
 
-				  ```coffeescript
+				  ```vrl
 					parse_groks("db.name=my_db,db.operation=insert",
 					  patterns: ["%{data::keyvalue}"]
 					)
@@ -122,7 +121,7 @@ releases: "0.20.0": {
 				  ```
 				- The `date` filter now supports the `d` and `y` shorthands. For example:
 
-				  ```coffeescript
+				  ```vrl
 				    parse_groks("Nov 16 2020 13:41:29 GMT", patterns: ["%{date("MMM d y HH:mm:ss z"):field}"] )
 				  ```
 
@@ -143,7 +142,7 @@ releases: "0.20.0": {
 			pr_numbers: [10537, 10954, 10958, 10961, 10938, 10956, 10538]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["observability", "route transform", "remap transform", "datadog_agent source"]
 			description: """
 				The telemetry for a few components was updated as a result expanding the use of named outputs in Vector for components with multiple output streams:
@@ -158,13 +157,13 @@ releases: "0.20.0": {
 			pr_numbers: [10869]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["observability", "vrl"]
 			description: """
 				The `abort` function can now take an optional string message to include in logs and the metadata for
 				dropped events. For example:
 
-				```coffeescript
+				```vrl
 				if .foo == 5 {
 					abort "foo is " + .foo + "!"
 				}
@@ -176,7 +175,7 @@ releases: "0.20.0": {
 			pr_numbers: [10997]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["observability", "remap transform"]
 			description: """
 				If a custom message is passed to `assert` or `assert_eq`, this message is now used as `metadata.message`
@@ -187,7 +186,7 @@ releases: "0.20.0": {
 			pr_numbers: [10914]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vector source", "vector sink"]
 			description: """
 				The `vector` source and `vector` sink now default to version 2 of the protocol for inter-Vector
@@ -197,7 +196,7 @@ releases: "0.20.0": {
 			pr_numbers: [11023]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["observability", "sources"]
 			description: """
 				We are in the process of updating all Vector components with consistent instrumentation as described in
@@ -233,7 +232,7 @@ releases: "0.20.0": {
 			pr_numbers: [10861, 10879, 10932, 11017, 10880, 11130, 10890, 10893, 11018, 11035, 11038, 11081, 11120, 11121, 11123, 11126, 11059, 11132, 11034, 11220]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["azure_blob sink"]
 			description: """
 				The `azure_blob` sink now correctly parses connection strings including SAS tokens.
@@ -241,7 +240,7 @@ releases: "0.20.0": {
 			pr_numbers: [11030]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["buffers"]
 			description: """
 				Report correct `buffer_events_total` metric `drop_newest` is used for buffers. Previously, this was
@@ -250,7 +249,7 @@ releases: "0.20.0": {
 			pr_numbers: [11030]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["loki sink"]
 			description: """
 				The `loki` sink now supports the `compression` option. For now, the only available compression is `gzip`.
@@ -258,7 +257,7 @@ releases: "0.20.0": {
 			pr_numbers: [10953]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["observability", "loki sink"]
 			description: """
 				The internal telemetry for the `loki` sink has been improved by:
@@ -274,7 +273,7 @@ releases: "0.20.0": {
 			pr_numbers: [10971]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["aws_sqs source"]
 			description: """
 				Support for HTTP(S) proxies was added to the `aws_sqs` source. This can be configured the usual way
@@ -284,7 +283,7 @@ releases: "0.20.0": {
 			pr_numbers: [11042]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl"]
 			description: """
 				When a condition (for example for the `route` transform) that was written with VRL fails to execute, the
@@ -293,7 +292,7 @@ releases: "0.20.0": {
 			pr_numbers: [11044]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["observability"]
 			description: """
 				`vector top` has been updated to show the event metrics per output when a component has multiple outputs.
@@ -301,7 +300,7 @@ releases: "0.20.0": {
 			pr_numbers: [11085]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["sources"]
 			description: """
 				TCP-based sources like `fluent`, `syslog`, and `socket` now handle back-pressure better. Previously,
@@ -314,7 +313,7 @@ releases: "0.20.0": {
 			pr_numbers: [10962]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["kubernetes_logs source"]
 			description: """
 				The minimal supported Kubernetes version was bumped from v1.15 to v1.19.
@@ -324,7 +323,7 @@ releases: "0.20.0": {
 			pr_numbers: [11118]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["buffers"]
 			description: """
 				This release includes a new opt-in disk buffer implementation that we hope will provide users with
@@ -335,7 +334,7 @@ releases: "0.20.0": {
 			pr_numbers: [9476]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["codecs"]
 			description: """
 				`encoding.only_fields` now correctly deserializes again for sinks that used fixed encodings (i.e. those
@@ -344,8 +343,8 @@ releases: "0.20.0": {
 			pr_numbers: [11198]
 		},
 		{
-			type: "fix"
-			scopes: ["vrl"]
+			type:     "fix"
+			scopes:   ["vrl"]
 			breaking: true
 			description: """
 				Predicates in VRL `if` conditions now correctly check for fallibility. This is a breaking change. See
@@ -355,7 +354,7 @@ releases: "0.20.0": {
 			pr_numbers: [11172]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["sources", "codecs"]
 			description: """
 				Continue to process data when decoding fails in a source that is using `decoding.codec`.
@@ -363,8 +362,8 @@ releases: "0.20.0": {
 			pr_numbers: [11254]
 		},
 		{
-			type: "fix"
-			scopes: ["vrl"]
+			type:     "fix"
+			scopes:   ["vrl"]
 			breaking: true
 			description: """
 				Division by a literal nonzero number in `VRL` is no longer fallible. See the [upgrade
@@ -373,7 +372,7 @@ releases: "0.20.0": {
 			pr_numbers: [10339]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["transforms"]
 			description: """
 				All transforms now correctly publish metrics with their component span tags (like `component-id`). This
@@ -382,7 +381,7 @@ releases: "0.20.0": {
 			pr_numbers: [11241]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["codecs"]
 			description: """
 				The `syslog`  decoder (`encoding.codec` on sources) now correctly errors if the incoming data is not
@@ -392,7 +391,7 @@ releases: "0.20.0": {
 			pr_numbers: [11244]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["observability"]
 			description: """
 				The `vector tap` command has had two enhancements:
@@ -412,7 +411,7 @@ releases: "0.20.0": {
 				"""
 		},
 		{
-			title:       "Component metric standardization"
+			title: "Component metric standardization"
 			description: """
 				We continue to be in the process of ensuring that all Vector components report a consistent set of
 				metrics to make it easier to monitor the performance of Vector.  These metrics are outlined in this new
@@ -496,7 +495,7 @@ releases: "0.20.0": {
 		{sha: "f238b79467207df746c61ea2b34d502969061696", date: "2022-01-12 03:56:14 UTC", description: "Address sources of non-vector variability", pr_number: 10730, scopes: [], type: "chore", breaking_change: false, author: "Brian L. Troutwine", files_count: 56, insertions_count: 508, deletions_count: 377},
 		{sha: "904431d30dc00229d07e13f21d8e2d502f75fe62", date: "2022-01-12 04:18:36 UTC", description: "bump clap from 3.0.5 to 3.0.6", pr_number: 10789, scopes: ["deps"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 2, insertions_count: 4, deletions_count: 4},
 		{sha: "426ff2950aa7740700c0dc75870e8ce0b48620d2", date: "2022-01-12 04:18:52 UTC", description: "bump async-graphql from 3.0.20 to 3.0.21", pr_number: 10790, scopes: ["deps"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 3, insertions_count: 10, deletions_count: 10},
-		{sha: "6dbcbc51b13cb9d76cdad194aa2ce81ea8fa33e5", date: "2022-01-12 07:27:17 UTC", description: "Fix type in nginx_metrics source documenatation", pr_number: 10799, scopes: [], type: "chore", breaking_change: false, author: "Spencer Gilbert", files_count: 1, insertions_count: 1, deletions_count: 1},
+		{sha: "6dbcbc51b13cb9d76cdad194aa2ce81ea8fa33e5", date: "2022-01-12 07:27:17 UTC", description: "Fix type in nginx_metrics source documentation", pr_number: 10799, scopes: [], type: "chore", breaking_change: false, author: "Spencer Gilbert", files_count: 1, insertions_count: 1, deletions_count: 1},
 		{sha: "e936db348a5e5bac32a070c423637b88db04e8ed", date: "2022-01-12 07:54:10 UTC", description: "Fix get_gnu_musl_glibc function", pr_number: 10804, scopes: ["setup"], type: "fix", breaking_change: false, author: "Spencer Gilbert", files_count: 1, insertions_count: 11, deletions_count: 9},
 		{sha: "9c136c7cddd48f0768c1e0134411a55607457333", date: "2022-01-12 08:08:22 UTC", description: "lint/fmt/clippy issues due to a bad merge", pr_number: 10805, scopes: ["prometheus_exporter sink"], type: "fix", breaking_change: false, author: "Toby Lawrence", files_count: 2, insertions_count: 56, deletions_count: 57},
 		{sha: "95bdb12745415cf4a8f0e3ecc3aae722bbc93dde", date: "2022-01-12 09:43:04 UTC", description: "Add script to regenerate Kubernetes manifests based on latest Helm chart", pr_number: 10744, scopes: [], type: "chore", breaking_change: false, author: "Spencer Gilbert", files_count: 26, insertions_count: 697, deletions_count: 355},
@@ -689,7 +688,7 @@ releases: "0.20.0": {
 		{sha: "ae93d9cfb302dc290adada9283ec1509560d31f3", date: "2022-02-04 15:12:49 UTC", description: "comply with component spec", pr_number: 11121, scopes: ["nginx_metrics source"], type: "enhancement", breaking_change: false, author: "Jérémie Drouet", files_count: 2, insertions_count: 57, deletions_count: 5},
 		{sha: "ec0e91bc98bc4111092d03e3f511adfd85932dc7", date: "2022-02-04 06:21:17 UTC", description: "bump trust-dns-proto from 0.20.3 to 0.20.4", pr_number: 11158, scopes: ["deps"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 1, insertions_count: 2, deletions_count: 2},
 		{sha: "f1400d99cdbdab1dd68d1216b952a235c1dc4b21", date: "2022-02-04 14:26:38 UTC", description: "bump libc from 0.2.116 to 0.2.117", pr_number: 11163, scopes: ["deps"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 2, insertions_count: 3, deletions_count: 3},
-		{sha: "b736aee48ba00cc8f2225858c30b3809e12bccc2", date: "2022-02-05 01:56:42 UTC", description: "update sources to comply with intrumentation", pr_number: 11171, scopes: ["sources"], type: "fix", breaking_change: false, author: "Jérémie Drouet", files_count: 10, insertions_count: 58, deletions_count: 27},
+		{sha: "b736aee48ba00cc8f2225858c30b3809e12bccc2", date: "2022-02-05 01:56:42 UTC", description: "update sources to comply with instrumentation", pr_number: 11171, scopes: ["sources"], type: "fix", breaking_change: false, author: "Jérémie Drouet", files_count: 10, insertions_count: 58, deletions_count: 27},
 		{sha: "5f8a3a76003bdf44bebd6c5e78bfb34d12313518", date: "2022-02-05 03:34:12 UTC", description: "comply with component spec", pr_number: 11123, scopes: ["prometheus_scrape source"], type: "enhancement", breaking_change: false, author: "Jérémie Drouet", files_count: 3, insertions_count: 76, deletions_count: 33},
 		{sha: "eb8df46cb51b8f4ff231730af034bae0e1cca2a9", date: "2022-02-05 02:10:19 UTC", description: "Fix flakey vector tap integration test", pr_number: 11186, scopes: ["api"], type: "chore", breaking_change: false, author: "Will", files_count: 1, insertions_count: 30, deletions_count: 11},
 		{sha: "11e85d30aca4de1628cc57bfb777ed0280f424e1", date: "2022-02-05 07:24:05 UTC", description: "fallible predicates should error at compile time.", pr_number: 11172, scopes: ["vrl"], type: "fix", breaking_change: true, author: "Stephen Wakely", files_count: 4, insertions_count: 91, deletions_count: 0},

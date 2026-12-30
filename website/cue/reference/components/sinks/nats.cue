@@ -4,12 +4,11 @@ components: sinks: nats: {
 	title: "NATS"
 
 	classes: {
-		commonly_used: false
-		delivery:      "best_effort"
-		development:   "stable"
-		egress_method: "stream"
+		delivery:          "best_effort"
+		development:       "stable"
+		egress_method:     "stream"
 		service_providers: []
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -22,7 +21,7 @@ components: sinks: nats: {
 				enabled: true
 				codec: {
 					enabled: true
-					enum: ["json", "text"]
+					enum:    ["json", "text"]
 				}
 			}
 			request: enabled: false
@@ -40,7 +39,7 @@ components: sinks: nats: {
 					socket: {
 						direction: "outgoing"
 						protocols: ["tcp"]
-						ssl: "disabled"
+						ssl:       "disabled"
 					}
 				}
 			}
@@ -49,8 +48,7 @@ components: sinks: nats: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.nats.configuration
@@ -63,7 +61,5 @@ components: sinks: nats: {
 
 	how_it_works: components._nats.how_it_works
 
-	telemetry: metrics: {
-		send_errors_total: components.sources.internal_metrics.output.metrics.send_errors_total
-	}
+	telemetry: metrics: {}
 }
