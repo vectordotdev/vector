@@ -230,6 +230,11 @@ generated: components: sources: aws_s3: configuration: {
 				required: false
 				type: bool: default: true
 			}
+			endpoint: {
+				description: "Custom endpoint for SQS API requests. Defaults to the top-level `endpoint` if set."
+				required:    false
+				type: string: examples: ["http://localhost:9324"]
+			}
 			max_number_of_messages: {
 				description: """
 					Maximum number of messages to poll from SQS in a batch
