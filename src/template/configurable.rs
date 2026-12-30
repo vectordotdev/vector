@@ -1,5 +1,5 @@
 use super::{
-    ConfigurableString, ConfinedTemplate, ConfinedUriTemplate, ConfinementChecker,
+    Arc, ConfigurableString, ConfinedTemplate, ConfinedUriTemplate, ConfinementChecker,
     ConfinementConfig, FixedOffset, PathBuf, Template, TemplateParseError, TryFrom,
     UnconfinedTemplate, UriTemplate,
 };
@@ -34,7 +34,7 @@ impl Template {
         ConfinementChecker::for_prefix_template(&self)
             .map(|checker| ConfinedTemplate {
                 inner: self.inner,
-                checker,
+                checker: checker.map(Arc::new),
             })
             .map_err(Into::into)
     }
@@ -67,19 +67,19 @@ impl Template {
 
     /// Returns a reference to the template source string.
     #[must_use]
-    pub const fn get_ref(&self) -> &str {
+    pub fn get_ref(&self) -> &str {
         self.inner.get_ref()
     }
 
     /// Returns `true` if the template source is empty.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
     }
 
     /// Returns `true` if the template depends on the input event or time.
     #[must_use]
-    pub const fn is_dynamic(&self) -> bool {
+    pub fn is_dynamic(&self) -> bool {
         self.inner.is_dynamic()
     }
 }
@@ -116,7 +116,7 @@ impl TryFrom<PathBuf> for Template {
 
 impl From<Template> for String {
     fn from(t: Template) -> String {
-        t.inner.src
+        String::from(t.inner)
     }
 }
 
@@ -159,7 +159,7 @@ impl UriTemplate {
             .map(|checker| {
                 ConfinedUriTemplate::new(ConfinedTemplate {
                     inner: self.0.inner,
-                    checker,
+                    checker: checker.map(Arc::new),
                 })
             })
             .map_err(Into::into)
@@ -184,19 +184,19 @@ impl UriTemplate {
 
     /// Returns a reference to the template source string.
     #[must_use]
-    pub const fn get_ref(&self) -> &str {
+    pub fn get_ref(&self) -> &str {
         self.0.get_ref()
     }
 
     /// Returns `true` if the template source is empty.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
     /// Returns `true` if the template depends on the input event or time.
     #[must_use]
-    pub const fn is_dynamic(&self) -> bool {
+    pub fn is_dynamic(&self) -> bool {
         self.0.is_dynamic()
     }
 }

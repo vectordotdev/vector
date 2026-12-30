@@ -1,18 +1,14 @@
-use super::parsing::{parse_template, render_metric_field, render_timestamp};
+use super::parsing::{parse_template, render_parts};
 use super::{
-    Bytes, ConfigurableString, Cow, EventRef, FixedOffset, Part, PathBuf, TemplateParseError,
-    TemplateRenderingError, TryFrom, UnconfinedTemplate, Value, fmt,
+    Arc, Bytes, ConfigurableString, Cow, EventRef, FixedOffset, Part, PathBuf, TemplateInner,
+    TemplateParseError, TemplateRenderingError, TryFrom, UnconfinedTemplate, fmt,
 };
 
-#[expect(
-    clippy::missing_fields_in_debug,
-    reason = "Keep debug output focused on the source and rendering options."
-)]
 impl fmt::Debug for UnconfinedTemplate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UnconfinedTemplate")
-            .field("src", &self.src)
-            .field("is_static", &self.is_static)
+            .field("src", &self.inner.src)
+            .field("is_static", &self.inner.is_static)
             .field("tz_offset", &self.tz_offset)
             .finish()
     }
@@ -54,16 +50,18 @@ impl TryFrom<Cow<'_, str>> for UnconfinedTemplate {
                 .iter()
                 .map(|part| match part {
                     Part::Literal(lit) => lit.len(),
-                    Part::Reference { .. } => 1,
+                    Part::Reference(_) => 16,
                     Part::Strftime(parsed) => parsed.reserve_size(),
                 })
                 .sum();
 
             UnconfinedTemplate {
-                parts,
-                src: src.into_owned(),
-                is_static,
-                reserve_size,
+                inner: Arc::new(TemplateInner {
+                    src: src.into_owned().into_boxed_str(),
+                    parts: parts.into_boxed_slice(),
+                    is_static,
+                    reserve_size,
+                }),
                 tz_offset: None,
             }
         })
@@ -72,7 +70,7 @@ impl TryFrom<Cow<'_, str>> for UnconfinedTemplate {
 
 impl From<UnconfinedTemplate> for String {
     fn from(template: UnconfinedTemplate) -> String {
-        template.src
+        template.inner.src.as_ref().to_owned()
     }
 }
 
@@ -108,43 +106,15 @@ impl UnconfinedTemplate {
         &self,
         event: impl Into<EventRef<'a>>,
     ) -> Result<String, TemplateRenderingError> {
-        if self.is_static {
-            Ok(self.src.clone())
+        if self.inner.is_static {
+            Ok(self.inner.src.as_ref().to_owned())
         } else {
-            self.render_event(event.into())
-        }
-    }
-
-    fn render_event(&self, event: EventRef<'_>) -> Result<String, TemplateRenderingError> {
-        let mut missing_keys = Vec::new();
-        let mut out = String::with_capacity(self.reserve_size);
-        for part in &self.parts {
-            match part {
-                Part::Literal(lit) => out.push_str(lit),
-                Part::Strftime(items) => {
-                    out.push_str(&render_timestamp(items, event, self.tz_offset));
-                }
-                Part::Reference { source, path } => {
-                    out.push_str(
-                        &match event {
-                            EventRef::Log(log) => log.get(path).map(Value::to_string_lossy),
-                            EventRef::Metric(metric) => {
-                                render_metric_field(source, metric).map(Cow::Borrowed)
-                            }
-                            EventRef::Trace(trace) => trace.get(path).map(Value::to_string_lossy),
-                        }
-                        .unwrap_or_else(|| {
-                            missing_keys.push(source.to_owned());
-                            Cow::Borrowed("")
-                        }),
-                    );
-                }
-            }
-        }
-        if missing_keys.is_empty() {
-            Ok(out)
-        } else {
-            Err(TemplateRenderingError::MissingKeys { missing_keys })
+            render_parts(
+                &self.inner.parts,
+                self.inner.reserve_size,
+                self.tz_offset,
+                event.into(),
+            )
         }
     }
 
@@ -152,11 +122,12 @@ impl UnconfinedTemplate {
     #[must_use]
     pub fn get_fields(&self) -> Option<Vec<String>> {
         let parts: Vec<_> = self
+            .inner
             .parts
             .iter()
             .filter_map(|part| {
-                if let Part::Reference { source, .. } = part {
-                    Some(source.to_owned())
+                if let Part::Reference(r) = part {
+                    Some(r.key.as_ref().to_owned())
                 } else {
                     None
                 }
@@ -172,7 +143,8 @@ impl UnconfinedTemplate {
     /// operator-authored portion of the template.
     #[must_use]
     pub fn literal_prefix(&self) -> &str {
-        let bytes = self.src.as_bytes();
+        let src = self.inner.src.as_ref();
+        let bytes = src.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
             // `{{` starts a field reference.
@@ -189,24 +161,24 @@ impl UnconfinedTemplate {
             }
             i += 1;
         }
-        self.src.split_at(i).0
+        src.split_at(i).0
     }
 
     /// Returns a reference to the template string.
     #[must_use]
-    pub const fn get_ref(&self) -> &str {
-        self.src.as_str()
+    pub fn get_ref(&self) -> &str {
+        self.inner.src.as_ref()
     }
 
     /// Returns `true` if this template string has a length of zero, and `false` otherwise.
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.src.is_empty()
+    pub fn is_empty(&self) -> bool {
+        self.inner.src.is_empty()
     }
 
     /// A dynamic template string contains sections that depend on the input event or time.
     #[must_use]
-    pub const fn is_dynamic(&self) -> bool {
-        !self.is_static
+    pub fn is_dynamic(&self) -> bool {
+        !self.inner.is_static
     }
 }

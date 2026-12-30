@@ -1129,3 +1129,88 @@ fn static_uri_template_accepts_valid_uri(#[case] uri: &str) {
     let event = Event::Log(LogEvent::from("x"));
     assert_eq!(confined.render_string(&event).unwrap(), uri);
 }
+
+#[test]
+fn uri_confine_rendered_matches_http_uri_for_all_ascii_bytes() {
+    let config = ConfinementConfig::default();
+    let tpl = UriTemplate::try_from("https://api.internal/v1/ingest/{{ tenant }}/end").unwrap();
+    let confined = tpl.confine(&config, "http", "uri").unwrap();
+
+    for byte in 0u8..=127u8 {
+        let mut event = Event::Log(LogEvent::from("x"));
+        event
+            .as_mut_log()
+            .insert(event_path!("tenant"), (byte as char).to_string());
+        let rendered_res = confined.render_string(&event);
+        let raw = format!("https://api.internal/v1/ingest/{}/end", byte as char);
+        let raw_res = confined.check_confinement(&raw);
+        assert_eq!(
+            rendered_res.is_ok(),
+            raw_res.is_ok(),
+            "confine_rendered diverged from check_confinement for ASCII byte {byte:#04x}"
+        );
+    }
+}
+
+#[test]
+fn confine_rendered_rejects_split_field_traversal_smuggling() {
+    let config = ConfinementConfig::default();
+
+    // Split `..` across two fields in prefix and URI templates.
+    let mut dotdot_ev = Event::Log(LogEvent::from("x"));
+    dotdot_ev.as_mut_log().insert(event_path!("a"), ".");
+    dotdot_ev.as_mut_log().insert(event_path!("b"), ".");
+
+    let prefix_tpl = Template::try_from("safe/{{ a }}{{ b }}/out")
+        .unwrap()
+        .confine(&config, "test_sink", "key")
+        .unwrap();
+    assert!(matches!(
+        prefix_tpl.render_string(&dotdot_ev).unwrap_err(),
+        TemplateRenderingError::Confined { .. }
+    ));
+
+    let uri_tpl = UriTemplate::try_from("https://api.internal/safe/{{ a }}{{ b }}/out")
+        .unwrap()
+        .confine(&config, "http", "uri")
+        .unwrap();
+    assert!(matches!(
+        uri_tpl.render_string(&dotdot_ev).unwrap_err(),
+        TemplateRenderingError::Confined { .. }
+    ));
+
+    // Prefix boundary `.` + `{{ b }}` -> `..` segment.
+    let boundary_tpl = Template::try_from("safe/.{{ b }}/out")
+        .unwrap()
+        .confine(&config, "test_sink", "key")
+        .unwrap();
+    assert!(matches!(
+        boundary_tpl.render_string(&dotdot_ev).unwrap_err(),
+        TemplateRenderingError::Confined { .. }
+    ));
+
+    // Split `%2f` across two fields in URI template.
+    let mut pct_ev = Event::Log(LogEvent::from("x"));
+    pct_ev.as_mut_log().insert(event_path!("a"), "%2");
+    pct_ev.as_mut_log().insert(event_path!("b"), "f");
+    assert!(matches!(
+        uri_tpl.render_string(&pct_ev).unwrap_err(),
+        TemplateRenderingError::Confined { .. }
+    ));
+}
+
+#[test]
+fn render_scalar_value_types_directly() {
+    let mut event = Event::Log(LogEvent::from("x"));
+    event.as_mut_log().insert(event_path!("int"), -42i64);
+    event.as_mut_log().insert(event_path!("flt"), 3.5f64);
+    event.as_mut_log().insert(event_path!("t"), true);
+    event.as_mut_log().insert(event_path!("f"), false);
+    event.as_mut_log().insert(event_path!("n"), Value::Null);
+
+    let tpl = UnconfinedTemplate::try_from("{{ int }}|{{ flt }}|{{ t }}|{{ f }}|{{ n }}").unwrap();
+    assert_eq!(
+        tpl.render_string(&event).unwrap(),
+        "-42|3.5|true|false|<null>"
+    );
+}
