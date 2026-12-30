@@ -78,12 +78,12 @@ fn supported_defaults_aliases_and_maps_do_not_warn() {
               headers:
                 X-Token: "HEADER_SECRET"
     "#};
-    let value: Value = serde_yaml::from_str(CONFIG).unwrap();
-    let _: ConfigBuilder = serde_json::from_value(value.clone()).unwrap();
-    assert_eq!(
-        ignored_fields::find(value.as_object().unwrap(), None),
-        Vec::<String>::new()
-    );
+    let builder = ConfigBuilderLoader::default()
+        .interpolate_env(false)
+        .load_from_input(CONFIG.as_bytes(), Format::Yaml)
+        .unwrap();
+    let (_, warnings) = builder.build_with_warnings().unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
 }
 
 fn with_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
@@ -166,11 +166,30 @@ fn invalid_configurations_keep_their_error_without_deprecation_warnings() {
             .interpolate_env(false)
             .load_from_input(CONFIG.as_bytes(), Format::Yaml)
     });
+    let errors = result.unwrap_err();
     assert!(
-        result
-            .unwrap_err()
-            .join(" ")
-            .contains("missing field `token`")
+        errors
+            .iter()
+            .any(|error| error.contains("sources.http.auth")),
+        "{errors:?}"
     );
     assert!(!logs.contains("DEPRECATED:"), "{logs}");
+}
+
+#[test]
+fn component_types_without_schema_skip_diagnostics() {
+    let mut value: Value = serde_yaml::from_str(CONFIG).unwrap();
+    assert_eq!(ignored_fields::component_type_without_schema(&value), None);
+
+    value["transforms"] = serde_json::json!({
+        "custom": {"type": "transform_without_schema", "inputs": ["files"], "unknown_option": 42}
+    });
+    assert_eq!(
+        ignored_fields::component_type_without_schema(&value),
+        Some("transform_without_schema")
+    );
+    assert_eq!(
+        ignored_fields::find(value.as_object().unwrap(), None),
+        Vec::<String>::new()
+    );
 }

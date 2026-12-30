@@ -20,12 +20,21 @@ generated: components: sources: websocket: configuration: {
 	decoding: {
 		description: "Decoder to use on each received message."
 		required:    false
-		type:        _schemaDefinitions["derived::codecs::decoding::DeserializerConfig::2c0db0ef1f05c78303bd4391"]
+		type:        _schemaDefinitions["derived::codecs::decoding::DeserializerConfig::185fc3d66caef78f8b28ff32"]
 	}
 	framing: {
 		description: "Framing to use in the decoding."
 		required:    false
 		type:        _schemaDefinitions["derived::codecs::decoding::FramingConfig::2a4f9b813a8f495175f80ccf"]
+	}
+	headers: {
+		description: """
+			Headers to apply to the connection request.
+
+			One or more values for the same header can be provided.
+			"""
+		required: false
+		type:     _schemaDefinitions["derived::46bb095c824810f857f5c4c8"]
 	}
 	initial_message: {
 		description: "An optional message to send to the server upon connection."
@@ -113,6 +122,48 @@ generated: components: sources: websocket: configuration: {
 				}
 			}
 			string: {}
+		}
+	}
+	replay: {
+		description: """
+			Configuration for message replay which allows replaying missed messages from servers that
+			support message buffering.
+			"""
+		required: false
+		type: object: options: {
+			data_dir: {
+				description: """
+					The base directory for the replay checkpoint.
+
+					By default, the [global `data_dir` option][global_data_dir] is used.
+					The base directory must already exist and be writable. Vector creates a
+					subdirectory for this source.
+
+					This is only used when `persist_interval_secs` is set.
+
+					[global_data_dir]: https://vector.dev/docs/reference/configuration/global-options/#data_dir
+					"""
+				required: false
+				type: string: examples: ["/var/local/lib/vector/"]
+			}
+			message_id_path: {
+				description: """
+					The path of the message ID in the decoded log event. Vector sends the last
+					received ID to the server when reconnecting to request replay.
+					"""
+				required: true
+				type: string: {}
+			}
+			persist_interval_secs: {
+				description: """
+					How often to save a changed replay cursor to disk, in seconds.
+
+					When set, Vector also saves the cursor on graceful shutdown. If omitted,
+					the cursor is kept in memory for reconnects and is lost on restart.
+					"""
+				required: false
+				type: uint: {}
+			}
 		}
 	}
 	tls: {

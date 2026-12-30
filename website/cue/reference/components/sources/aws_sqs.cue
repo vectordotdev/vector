@@ -27,10 +27,10 @@ components: sources: aws_sqs: components._aws & {
 
 	classes: {
 		deployment_roles: ["aggregator"]
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "stream"
-		stateful:      false
+		delivery:         "at_least_once"
+		development:      "stable"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	support: {
@@ -44,7 +44,7 @@ components: sources: aws_sqs: components._aws & {
 			"x86_64-unknown-linux-musl":      true
 		}
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	installation: {
@@ -64,7 +64,7 @@ components: sources: aws_sqs: components._aws & {
 					required:    true
 					type: string: {
 						examples: ["53.126.150.246 - - [01/Oct/2020:11:25:58 -0400] \"GET /disintermediate HTTP/2.0\" 401 20308"]
-						syntax: "literal"
+						syntax:   "literal"
 					}
 				}
 				source_type: {

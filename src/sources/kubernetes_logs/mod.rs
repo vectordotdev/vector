@@ -10,12 +10,13 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use vector_lib::internal_event::{emit, register};
 
 use bytes::Bytes;
 use chrono::Utc;
 use futures::{future::FutureExt, stream::StreamExt};
 use futures_util::Stream;
-use http_1::{HeaderName, HeaderValue};
+use http::{HeaderName, HeaderValue};
 use k8s_openapi::api::core::v1::{Namespace, Node, Pod};
 use k8s_paths_provider::K8sPathsProvider;
 use kube::{
@@ -60,7 +61,7 @@ use crate::{
     shutdown::ShutdownSignal,
     sources,
     sources::kubernetes_logs::partial_events_merger::merge_partial_events,
-    transforms::{FunctionTransform, OutputBuffer},
+    transforms::OutputBuffer,
 };
 
 mod k8s_paths_provider;
@@ -76,7 +77,8 @@ mod util;
 
 use self::{
     namespace_metadata_annotator::NamespaceMetadataAnnotator,
-    node_metadata_annotator::NodeMetadataAnnotator, parser::Parser,
+    node_metadata_annotator::NodeMetadataAnnotator,
+    parser::{Parser, ParserState},
     pod_metadata_annotator::PodMetadataAnnotator,
 };
 
@@ -162,6 +164,9 @@ pub struct Config {
     ///
     /// [global_data_dir]: https://vector.dev/docs/reference/configuration/global-options/#data_dir
     #[configurable(metadata(docs::examples = "/var/local/lib/vector/"))]
+    #[configurable(
+        deprecated = "Use the global `data_dir` and [migrate existing checkpoints](https://vector.dev/deprecations/#source-data-dir)."
+    )]
     #[configurable(metadata(docs::human_name = "Data Directory"))]
     data_dir: Option<PathBuf>,
 
@@ -687,7 +692,8 @@ impl Source {
         }
         let client = Client::try_from(client_config)?;
 
-        let data_dir = globals.resolve_and_make_data_subdir(config.data_dir.as_ref(), key.id())?;
+        let data_dir =
+            super::util::resolve_checkpoint_data_dir(globals, config.data_dir.as_ref(), key)?;
 
         let include_paths = prepare_include_paths(config)?;
 
@@ -940,7 +946,7 @@ impl Source {
 
         let checkpoints = checkpointer.view();
         let events = file_source_rx.flat_map(futures::stream::iter);
-        let bytes_received = register!(BytesReceived::from(Protocol::HTTP));
+        let bytes_received = register(BytesReceived::from(Protocol::HTTP));
         // The line stream and the sweep below both run on this task, so the lock is never
         // contended.
         let pod_counters = Arc::new(Mutex::new(PodCountersCache::default()));
@@ -960,7 +966,7 @@ impl Source {
 
             let event_json_size = event.estimated_json_encoded_size_of();
 
-            emit!(KubernetesLogsEventsReceived {
+            emit(KubernetesLogsEventsReceived {
                 file: &line.filename,
                 byte_size: event_json_size,
                 pod: file_info
@@ -970,7 +976,7 @@ impl Source {
             });
 
             if file_info.is_none() {
-                emit!(KubernetesLogsEventAnnotationError { event: &event });
+                emit(KubernetesLogsEventAnnotationError { event: &event });
             } else {
                 let namespace = file_info.as_ref().map(|info| info.pod_namespace);
 
@@ -978,13 +984,13 @@ impl Source {
                     && let Some(name) = namespace
                     && ns_annotator.annotate(&mut event, name).is_none()
                 {
-                    emit!(KubernetesLogsEventNamespaceAnnotationError { event: &event });
+                    emit(KubernetesLogsEventNamespaceAnnotationError { event: &event });
                 }
 
                 let node_info = node_annotator.annotate(&mut event, self_node_name.as_str());
 
                 if node_info.is_none() {
-                    emit!(KubernetesLogsEventNodeAnnotationError { event: &event });
+                    emit(KubernetesLogsEventNodeAnnotationError { event: &event });
                 }
             }
 
@@ -992,10 +998,11 @@ impl Source {
             event
         });
 
-        let mut parser = Parser::new(log_namespace);
+        let parser = Parser::new(log_namespace);
+        let mut parser_state = ParserState::default();
         let events = events.flat_map(move |event| {
             let mut buf = OutputBuffer::with_capacity(1);
-            parser.transform(&mut buf, event);
+            parser.transform(&mut parser_state, &mut buf, event);
             futures::stream::iter(buf.into_events())
         });
 
@@ -1021,7 +1028,7 @@ impl Source {
             let fut = util::run_file_server(file_server, file_source_tx, shutdown, checkpointer)
                 .map(|result| match result {
                     Ok(FileServerShutdown) => info!(message = "File server completed gracefully."),
-                    Err(error) => emit!(KubernetesLifecycleError {
+                    Err(error) => emit(KubernetesLifecycleError {
                         message: "File server exited with an error.",
                         error,
                         count: events_count,
@@ -1038,10 +1045,10 @@ impl Source {
             )
             .map(|result| match result {
                 Ok(Ok(())) => info!(message = "Event processing loop completed gracefully."),
-                Ok(Err(_)) => emit!(StreamClosedError {
-                    count: events_count
+                Ok(Err(_)) => emit(StreamClosedError {
+                    count: events_count,
                 }),
-                Err(error) => emit!(KubernetesLifecycleError {
+                Err(error) => emit(KubernetesLifecycleError {
                     error,
                     message: "Event processing loop timed out during the shutdown.",
                     count: events_count,

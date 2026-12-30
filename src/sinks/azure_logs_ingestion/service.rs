@@ -4,7 +4,7 @@ use std::task::{Context, Poll};
 use azure_core::credentials::{AccessToken, TokenCredential};
 
 use bytes::Bytes;
-use http_1::{
+use http::{
     HeaderValue, Request, StatusCode, Uri,
     header::{self, HeaderMap},
 };
@@ -14,8 +14,8 @@ use tracing::Instrument;
 use vector_http::full_body;
 
 use crate::{
-    http::client_v1::HttpClient,
-    sinks::{HTTPV1RequestBuilderSnafu, prelude::*},
+    http::HttpClient,
+    sinks::{HTTPRequestBuilderSnafu, prelude::*},
 };
 
 /// Log Ingestion API version
@@ -25,8 +25,9 @@ const API_VERSION: &str = "2023-01-01";
 const CONTENT_TYPE: &str = "application/json";
 
 #[derive(Debug, Clone)]
-pub struct AzureLogsIngestionRequest {
+pub(super) struct AzureLogsIngestionRequest {
     pub body: Bytes,
+    pub compression: Compression,
     pub finalizers: EventFinalizers,
     pub metadata: RequestMetadata,
 }
@@ -47,7 +48,7 @@ impl Finalizable for AzureLogsIngestionRequest {
     }
 }
 
-pub struct AzureLogsIngestionResponse {
+pub(super) struct AzureLogsIngestionResponse {
     pub http_status: StatusCode,
     pub events_byte_size: GroupedCountByteSize,
     pub raw_byte_size: usize,
@@ -73,7 +74,7 @@ impl DriverResponse for AzureLogsIngestionResponse {
 
 /// `AzureLogsIngestionService` is a `Tower` service used to send logs to Azure.
 #[derive(Debug, Clone)]
-pub struct AzureLogsIngestionService {
+pub(super) struct AzureLogsIngestionService {
     client: HttpClient,
     endpoint: Uri,
     credential: Arc<dyn TokenCredential>,
@@ -86,7 +87,7 @@ pub struct AzureLogsIngestionService {
 pub(super) fn request_path(
     dcr_immutable_id: &str,
     stream_name: &str,
-) -> crate::Result<http_1::uri::PathAndQuery> {
+) -> crate::Result<http::uri::PathAndQuery> {
     format!(
         "/dataCollectionRules/{dcr_immutable_id}/streams/{stream_name}?api-version={API_VERSION}"
     )
@@ -96,10 +97,10 @@ pub(super) fn request_path(
 
 impl AzureLogsIngestionService {
     /// Creates a new `AzureLogsIngestionService`.
-    pub fn new(
+    pub(super) fn new(
         client: HttpClient,
         endpoint: Uri,
-        path_and_query: http_1::uri::PathAndQuery,
+        path_and_query: http::uri::PathAndQuery,
         credential: Arc<dyn TokenCredential>,
         token_scope: String,
     ) -> crate::Result<Self> {
@@ -123,10 +124,14 @@ impl AzureLogsIngestionService {
         })
     }
 
-    async fn build_request(&self, body: Bytes) -> crate::Result<Request<Bytes>> {
+    async fn build_request(
+        &self,
+        body: Bytes,
+        compression: Compression,
+    ) -> crate::Result<Request<Bytes>> {
         let mut request = Request::post(&self.endpoint)
             .body(body)
-            .context(HTTPV1RequestBuilderSnafu)?;
+            .context(HTTPRequestBuilderSnafu)?;
 
         // TODO: make this an option, for sovereign clouds
         let access_token: AccessToken = self
@@ -137,6 +142,12 @@ impl AzureLogsIngestionService {
         let bearer = format!("Bearer {}", access_token.token.secret());
 
         *request.headers_mut() = self.default_headers.clone();
+        if let Some(content_encoding) = compression.content_encoding() {
+            request.headers_mut().insert(
+                header::CONTENT_ENCODING,
+                HeaderValue::from_static(content_encoding),
+            );
+        }
         request.headers_mut().insert(
             header::AUTHORIZATION,
             HeaderValue::from_str(&bearer).unwrap(),
@@ -145,10 +156,12 @@ impl AzureLogsIngestionService {
         Ok(request)
     }
 
-    pub fn healthcheck(&self) -> Healthcheck {
+    pub(super) fn healthcheck(&self) -> Healthcheck {
         let service = self.clone();
         Box::pin(async move {
-            let request = service.build_request(Bytes::from("[]")).await?;
+            let request = service
+                .build_request(Bytes::from("[]"), Compression::None)
+                .await?;
             let res = service
                 .client
                 .send(request.map(full_body))
@@ -186,7 +199,9 @@ impl Service<AzureLogsIngestionRequest> for AzureLogsIngestionService {
     fn call(&mut self, request: AzureLogsIngestionRequest) -> Self::Future {
         let service = self.clone();
         Box::pin(async move {
-            let http_request = service.build_request(request.body).await?;
+            let http_request = service
+                .build_request(request.body, request.compression)
+                .await?;
             let response = service
                 .client
                 .send(http_request.map(full_body))

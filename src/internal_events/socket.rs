@@ -3,8 +3,8 @@ use std::net::Ipv4Addr;
 use vector_lib::{
     NamedInternalEvent, counter, histogram,
     internal_event::{
-        ComponentEventsDropped, CounterName, HistogramName, InternalEvent, UNINTENTIONAL,
-        error_stage, error_type,
+        ComponentEventsDropped, CounterName, HistogramName, InternalEvent, LossyF64, UNINTENTIONAL,
+        emit, error_stage, error_type,
     },
     json_size::JsonSize,
 };
@@ -34,8 +34,6 @@ pub struct SocketBytesReceived {
 }
 
 impl InternalEvent for SocketBytesReceived {
-    // https://github.com/vectordotdev/vector/issues/23659
-    #[allow(clippy::cast_precision_loss, reason = "Metrics use f64")]
     fn emit(self) {
         let protocol = self.mode.as_str();
         trace!(
@@ -48,7 +46,7 @@ impl InternalEvent for SocketBytesReceived {
             "protocol" => protocol,
         )
         .increment(self.byte_size as u64);
-        histogram!(HistogramName::ComponentReceivedBytes).record(self.byte_size as f64);
+        histogram!(HistogramName::ComponentReceivedBytes).record(LossyF64(self.byte_size));
     }
 }
 
@@ -60,8 +58,6 @@ pub struct SocketEventsReceived {
 }
 
 impl InternalEvent for SocketEventsReceived {
-    // https://github.com/vectordotdev/vector/issues/23659
-    #[allow(clippy::cast_precision_loss, reason = "Metrics use f64")]
     fn emit(self) {
         let mode = self.mode.as_str();
         trace!(
@@ -75,7 +71,7 @@ impl InternalEvent for SocketEventsReceived {
         counter!(CounterName::ComponentReceivedEventBytesTotal, "mode" => mode)
             .increment(self.byte_size.get() as u64);
         histogram!(HistogramName::ComponentReceivedBytes, "mode" => mode)
-            .record(self.byte_size.get() as f64);
+            .record(LossyF64(self.byte_size.get()));
     }
 }
 
@@ -238,6 +234,54 @@ impl<E: std::fmt::Display> InternalEvent for SocketSendError<E> {
         )
         .increment(1);
 
-        emit!(ComponentEventsDropped::<UNINTENTIONAL> { count: 1, reason });
+        emit(ComponentEventsDropped::<UNINTENTIONAL> { count: 1, reason });
+    }
+}
+
+/// A send failure on a stream socket whose events are kept and retried on a new connection.
+///
+/// Unlike [`SocketSendError`], no events are reported as discarded: the events are only
+/// discarded if the sink stops before they are delivered, which is reported separately.
+#[derive(Debug, NamedInternalEvent)]
+pub struct SocketStreamSendError<E> {
+    pub mode: SocketMode,
+    pub error: E,
+}
+
+impl<E: std::fmt::Display> InternalEvent for SocketStreamSendError<E> {
+    fn emit(self) {
+        let mode = self.mode.as_str();
+        error!(
+            message = "Error sending data.",
+            error = %self.error,
+            error_code = "socket_send",
+            error_type = error_type::WRITER_FAILED,
+            stage = error_stage::SENDING,
+            %mode,
+        );
+        counter!(
+            CounterName::ComponentErrorsTotal,
+            "error_code" => "socket_send",
+            "error_type" => error_type::WRITER_FAILED,
+            "stage" => error_stage::SENDING,
+            "mode" => mode,
+        )
+        .increment(1);
+    }
+}
+
+/// Events still queued for a stream socket when the sink stopped, for example because its
+/// input was detached during a reload while the destination was failing.
+#[derive(Debug, NamedInternalEvent)]
+pub struct SocketStreamEventsDiscarded {
+    pub count: usize,
+}
+
+impl InternalEvent for SocketStreamEventsDiscarded {
+    fn emit(self) {
+        emit(ComponentEventsDropped::<UNINTENTIONAL> {
+            count: self.count,
+            reason: "Socket sink stopped before queued events were delivered.",
+        });
     }
 }

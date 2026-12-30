@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   unit-mac:
-    runs-on: macos-14-xlarge
+    runs-on: macos-15-xlarge
     timeout-minutes: 90
     steps:
       - name: Checkout branch
@@ -27,6 +27,7 @@ jobs:
           cargo-nextest: true
           protoc: true
           cargo-cache: true
+          vdev: false
 
       # Some tests e.g. `reader_exits_cleanly_when_writer_done_and_in_flight_acks` are flaky.
       - name: Run tests

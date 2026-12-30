@@ -1,4 +1,5 @@
 use std::{fmt::Debug, io};
+use vector_lib::internal_event::emit;
 
 use bytes::Bytes;
 use vector_lib::codecs::{CharacterDelimitedEncoder, JsonSerializerConfig, encoding::Framer};
@@ -8,9 +9,10 @@ use crate::sinks::prelude::*;
 
 use super::service::AzureLogsIngestionRequest;
 
-pub struct AzureLogsIngestionSink<S> {
+pub(super) struct AzureLogsIngestionSink<S> {
     batch_settings: BatcherSettings,
     encoding: JsonEncoding,
+    compression: Compression,
     service: S,
     protocol: String,
 }
@@ -22,9 +24,10 @@ where
     S::Response: DriverResponse + Send + 'static,
     S::Error: Debug + Into<crate::Error> + Send,
 {
-    pub fn new(
+    pub(super) fn new(
         batch_settings: BatcherSettings,
         transformer: Transformer,
+        compression: Compression,
         service: S,
         timestamp_field: String,
         protocol: String,
@@ -32,6 +35,7 @@ where
         Self {
             batch_settings,
             encoding: JsonEncoding::new(transformer, timestamp_field),
+            compression,
             service,
             protocol,
         }
@@ -44,12 +48,13 @@ where
                 default_request_builder_concurrency_limit(),
                 AzureLogsIngestionRequestBuilder {
                     encoding: self.encoding,
+                    compression: self.compression,
                 },
             )
             .filter_map(|request| async {
                 match request {
                     Err(error) => {
-                        emit!(SinkRequestBuildError { error });
+                        emit(SinkRequestBuildError { error });
                         None
                     }
                     Ok(req) => Some(req),
@@ -86,7 +91,7 @@ pub(super) struct JsonEncoding {
 }
 
 impl JsonEncoding {
-    pub fn new(transformer: Transformer, timestamp_field: String) -> Self {
+    pub(super) fn new(transformer: Transformer, timestamp_field: String) -> Self {
         Self {
             timestamp_field,
             encoder: (
@@ -139,10 +144,11 @@ impl crate::sinks::util::encoding::Encoder<Vec<Event>> for JsonEncoding {
 
 struct AzureLogsIngestionRequestBuilder {
     encoding: JsonEncoding,
+    compression: Compression,
 }
 
 impl RequestBuilder<Vec<Event>> for AzureLogsIngestionRequestBuilder {
-    type Metadata = EventFinalizers;
+    type Metadata = ();
     type Events = Vec<Event>;
     type Encoder = JsonEncoding;
     type Payload = Bytes;
@@ -150,32 +156,70 @@ impl RequestBuilder<Vec<Event>> for AzureLogsIngestionRequestBuilder {
     type Error = std::io::Error;
 
     fn compression(&self) -> Compression {
-        Compression::None
+        self.compression
     }
 
     fn encoder(&self) -> &Self::Encoder {
         &self.encoding
     }
 
-    fn split_input(
-        &self,
-        mut events: Vec<Event>,
-    ) -> (Self::Metadata, RequestMetadataBuilder, Self::Events) {
+    fn split_input(&self, mut events: Vec<Event>) -> RequestParts<Self::Metadata, Self::Events> {
         let finalizers = events.take_finalizers();
         let builder = RequestMetadataBuilder::from_events(&events);
-        (finalizers, builder, events)
+        RequestParts {
+            metadata: (),
+            request_metadata_builder: builder,
+            events,
+            finalizers,
+        }
     }
 
     fn build_request(
         &self,
-        finalizers: Self::Metadata,
+        (): Self::Metadata,
+        finalizers: EventFinalizers,
         request_metadata: RequestMetadata,
         payload: EncodeResult<Self::Payload>,
     ) -> Self::Request {
         AzureLogsIngestionRequest {
             body: payload.into_payload(),
+            compression: self.compression,
             finalizers,
             metadata: request_metadata,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gzip_request_metadata_distinguishes_encoded_and_wire_sizes() {
+        let builder = AzureLogsIngestionRequestBuilder {
+            encoding: JsonEncoding::new(Transformer::default(), "TimeGenerated".into()),
+            compression: Compression::gzip_default(),
+        };
+        let events = vec![Event::Log(crate::event::LogEvent::from(
+            "repeated log ".repeat(100),
+        ))];
+        let RequestParts {
+            metadata,
+            request_metadata_builder,
+            events,
+            finalizers,
+        } = builder.split_input(events);
+        let encoded = builder.encode_events(events).unwrap();
+        let request_metadata = request_metadata_builder.build(&encoded);
+        let request = builder.build_request(metadata, finalizers, request_metadata, encoded);
+        assert_eq!(request.metadata.request_wire_size(), request.body.len());
+        let decoded = vector_common::decompression::CappedDecoder::gzip(request.body.as_ref())
+            .decompress()
+            .unwrap();
+        assert!(decoded.len() > request.body.len());
+        assert_eq!(request.metadata.request_encoded_size(), decoded.len());
+        let json: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), 1);
+        assert_eq!(json[0]["message"], "repeated log ".repeat(100));
     }
 }

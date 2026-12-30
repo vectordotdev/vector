@@ -1,15 +1,14 @@
 use std::sync::Arc;
 
 use azure_core::credentials::TokenCredential;
-use http_1::uri::PathAndQuery;
+use http::uri::PathAndQuery;
 
-use vector_http::HttpError;
 use vector_lib::{configurable::configurable_component, schema};
 use vrl::value::Kind;
 
 use crate::{
     config::ValidatedSink,
-    http::{client_v1::HttpClient, get_http_scheme_from_uri},
+    http::{HttpClient, get_http_scheme_from_uri},
     sinks::{
         azure_common::config::AzureAuthentication,
         prelude::*,
@@ -21,6 +20,7 @@ use crate::{
 };
 
 use super::{
+    compression::AzureLogsIngestionCompression,
     service::{AzureLogsIngestionResponse, AzureLogsIngestionService, request_path},
     sink::AzureLogsIngestionSink,
 };
@@ -88,6 +88,12 @@ pub struct AzureLogsIngestionConfig {
     #[serde(default, skip_serializing_if = "crate::serde::is_default")]
     pub encoding: Transformer,
 
+    /// Compression to apply to log batches before sending them to Azure.
+    ///
+    /// Only `none` and `gzip` are supported.
+    #[serde(default)]
+    pub compression: AzureLogsIngestionCompression,
+
     #[serde(default)]
     pub batch: BatchConfig<RealtimeSizeBasedDefaultBatchSettings>,
 
@@ -98,7 +104,7 @@ pub struct AzureLogsIngestionConfig {
 
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     pub acknowledgements: AcknowledgementsConfig,
@@ -117,6 +123,7 @@ impl Default for AzureLogsIngestionConfig {
             token_scope: default_scope(),
             timestamp_field: default_timestamp_field(),
             encoding: Transformer::default(),
+            compression: AzureLogsIngestionCompression::default(),
             batch: BatchConfig::default(),
             request: TowerRequestConfig::default(),
             tls: None,
@@ -137,21 +144,21 @@ impl AzureLogsIngestionConfig {
         token_scope: String,
         timestamp_field: String,
     ) -> crate::Result<(VectorSink, Healthcheck)> {
-        let protocol = get_http_scheme_from_uri(&endpoint.clone().into_uri()).to_string();
+        let protocol = get_http_scheme_from_uri(endpoint.as_uri()).to_string();
 
         let tls_settings = TlsSettings::from_options(self.tls.as_ref())?;
         let client = HttpClient::new(tls_settings.into(), &cx.proxy)?;
 
         let service = AzureLogsIngestionService::new(
             client,
-            endpoint.into_v1(),
+            endpoint.into_uri(),
             validated.path_and_query.clone(),
             credential,
             token_scope,
         )?;
         let healthcheck = service.healthcheck();
 
-        let retry_logic = HttpStatusRetryLogic::<_, _, _, HttpError>::new_with_error(
+        let retry_logic = HttpStatusRetryLogic::new(
             |res: &AzureLogsIngestionResponse| res.http_status,
             self.retry_strategy.clone(),
         );
@@ -163,6 +170,7 @@ impl AzureLogsIngestionConfig {
         let sink = AzureLogsIngestionSink::new(
             validated.batch_settings,
             self.encoding.clone(),
+            self.compression.into(),
             service,
             timestamp_field,
             protocol,

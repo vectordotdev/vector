@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use futures::stream;
 use http::Response;
+use http_body_util::{BodyExt, Full};
 use std::time::Duration;
 use tokio::time::timeout;
 use vector_lib::config::log_schema;
@@ -212,9 +213,74 @@ fn insert_timestamp_kv(log: &mut LogEvent) -> (String, String) {
 
 #[tokio::test]
 async fn correct_request() {
+    assert_correct_request(Compression::None).await;
+}
+
+#[tokio::test]
+async fn correct_gzip_request() {
+    assert_correct_request(Compression::gzip_default()).await;
+}
+
+#[tokio::test]
+async fn gzip_response_reports_uncompressed_size() {
+    use std::io::Write;
+
+    use super::service::{AzureLogsIngestionRequest, AzureLogsIngestionService, request_path};
+    use crate::{config::ProxyConfig, http::HttpClient, tls::MaybeTlsSettings};
+
+    let uncompressed = "repeated log ".repeat(100);
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(uncompressed.as_bytes()).unwrap();
+    let body = Bytes::from(encoder.finish().unwrap());
+    let wire_size = body.len();
+    assert!(wire_size < uncompressed.len());
+
+    let endpoint = spawn_blackhole_http_server(move |request| async move {
+        assert_eq!(request.headers()["content-encoding"], "gzip");
+        let body = request.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.len(), wire_size);
+        Ok(Response::builder()
+            .status(204)
+            .body(Full::default())
+            .unwrap())
+    })
+    .await;
+    let client = HttpClient::new(
+        MaybeTlsSettings::from_config(None, false).unwrap(),
+        &ProxyConfig::default(),
+    )
+    .unwrap();
+    let mut service = AzureLogsIngestionService::new(
+        client,
+        endpoint,
+        request_path("dcr-test", "Custom-UnitTest").unwrap(),
+        std::sync::Arc::new(create_mock_credential()),
+        "mock-scope".into(),
+    )
+    .unwrap();
+    let response = service
+        .call(AzureLogsIngestionRequest {
+            body,
+            compression: Compression::gzip_default(),
+            finalizers: EventFinalizers::default(),
+            metadata: RequestMetadata::new(
+                1,
+                uncompressed.len(),
+                uncompressed.len(),
+                wire_size,
+                GroupedCountByteSize::default(),
+            ),
+        })
+        .await
+        .unwrap();
+    assert_eq!(response.event_status(), EventStatus::Delivered);
+    assert_eq!(response.bytes_sent(), Some(uncompressed.len()));
+}
+
+async fn assert_correct_request(compression: Compression) {
     let credential = std::sync::Arc::new(create_mock_credential());
 
-    let config: AzureLogsIngestionConfig = serde_yaml::from_str(indoc::indoc! {r#"
+    let mut config: AzureLogsIngestionConfig = serde_yaml::from_str(indoc::indoc! {r#"
             endpoint: "http://localhost:9001"
             dcr_immutable_id: dcr-00000000000000000000000000000000
             stream_name: Custom-UnitTest
@@ -225,6 +291,8 @@ async fn correct_request() {
               azure_client_secret: mock-client-secret
         "#})
     .unwrap();
+
+    config.compression = compression.try_into().unwrap();
 
     let mut log1 = [("message", "hello")].iter().copied().collect::<LogEvent>();
     let (_timestamp_key1, timestamp_value1) = insert_timestamp_kv(&mut log1);
@@ -239,7 +307,7 @@ async fn correct_request() {
             endpoint_tx.send(request).await.unwrap();
             Ok(Response::builder()
                 .status(204)
-                .body(hyper::Body::empty())
+                .body(Full::default())
                 .unwrap())
         }
     })
@@ -269,11 +337,11 @@ async fn correct_request() {
     let (parts, body) = request.into_parts();
     assert_eq!(&parts.method.to_string(), "POST");
 
-    let body_bytes: Bytes = http_body::Body::collect(body)
+    let body_bytes: Bytes = BodyExt::collect(body)
         .await
         .expect("failed to collect body")
         .to_bytes();
-    let body_json: serde_json::Value = serde_json::from_slice(&body_bytes[..]).unwrap();
+    let body_json = decode_request_body(&parts.headers, &body_bytes, compression);
     let expected_json = serde_json::json!([
         {
             "TimeGenerated": timestamp_value1,
@@ -287,6 +355,21 @@ async fn correct_request() {
     assert_eq!(body_json, expected_json);
 
     healthcheck.await.expect("Healthcheck failed");
+    let healthcheck_request = endpoint_rx.recv().await.unwrap();
+    assert!(
+        !healthcheck_request
+            .headers()
+            .contains_key("Content-Encoding")
+    );
+    assert_eq!(
+        healthcheck_request
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+        "[]"
+    );
 
     let headers = parts.headers;
     let authorization = headers.get("Authorization").unwrap();
@@ -298,42 +381,82 @@ async fn correct_request() {
     );
 }
 
+fn decode_request_body(
+    headers: &http::HeaderMap,
+    body_bytes: &[u8],
+    compression: Compression,
+) -> serde_json::Value {
+    assert_eq!(headers.get("Content-Type").unwrap(), "application/json");
+    assert_eq!(
+        headers
+            .get("Content-Length")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap(),
+        body_bytes.len()
+    );
+    let decoded = if compression.is_compressed() {
+        assert_eq!(headers.get("Content-Encoding").unwrap(), "gzip");
+        vector_common::decompression::CappedDecoder::gzip(body_bytes)
+            .decompress()
+            .unwrap()
+    } else {
+        assert!(!headers.contains_key("Content-Encoding"));
+        body_bytes.to_vec()
+    };
+    serde_json::from_slice(&decoded).unwrap()
+}
+
 #[tokio::test]
 async fn retries_transport_error() {
-    use hyper::{
-        Body, Server,
-        service::{make_service_fn, service_fn},
+    use hyper::{body::Incoming, service::service_fn};
+    use hyper_util::{
+        rt::{TokioExecutor, TokioIo},
+        server::conn::auto,
     };
-    use std::{
-        convert::Infallible,
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
     };
 
     let (_guard, addr) = crate::test_util::addr::next_addr();
     let requests = Arc::new(AtomicUsize::new(0));
     let server_requests = Arc::clone(&requests);
-    let server = Server::bind(&addr).serve(make_service_fn(move |_| {
-        let requests = Arc::clone(&server_requests);
-        async move {
-            Ok::<_, Infallible>(service_fn(move |request: http::Request<Body>| {
-                let requests = Arc::clone(&requests);
-                async move {
-                    http_body::Body::collect(request.into_body()).await.unwrap();
-                    if requests.fetch_add(1, Ordering::Relaxed) == 0 {
-                        Err(std::io::Error::other(
-                            "close the first connection without a response",
-                        ))
-                    } else {
-                        Ok(Response::builder().status(204).body(Body::empty()).unwrap())
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let server = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            while connections.try_join_next().is_some() {}
+            let requests = Arc::clone(&server_requests);
+            connections.spawn(async move {
+                let service = service_fn(move |request: http::Request<Incoming>| {
+                    let requests = Arc::clone(&requests);
+                    async move {
+                        BodyExt::collect(request.into_body()).await.unwrap();
+                        if requests.fetch_add(1, Ordering::Relaxed) == 0 {
+                            Err(std::io::Error::other(
+                                "close the first connection without a response",
+                            ))
+                        } else {
+                            Ok(Response::builder()
+                                .status(204)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap())
+                        }
                     }
+                });
+                if let Err(error) = auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await
+                {
+                    tracing::debug!(message = "Test server connection closed.", %error);
                 }
-            }))
+            });
         }
-    }));
-    let server = tokio::spawn(server);
+    });
     let config: AzureLogsIngestionConfig = serde_yaml::from_str(indoc::indoc! {r#"
         endpoint: "http://localhost:9001"
         dcr_immutable_id: dcr-00000000000000000000000000000000
@@ -424,7 +547,7 @@ async fn mock_healthcheck_with_400_response() {
             Ok(Response::builder()
                 .status(400)
                 .header("Content-Type", "application/json")
-                .body(body.into())
+                .body(Full::new(Bytes::from(body)))
                 .unwrap())
         }
     })
@@ -488,7 +611,7 @@ async fn mock_healthcheck_with_403_response() {
             Ok(Response::builder()
                 .status(403)
                 .header("Content-Type", "application/json")
-                .body(body.into())
+                .body(Full::new(Bytes::from(body)))
                 .unwrap())
         }
     })

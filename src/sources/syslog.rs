@@ -1,4 +1,5 @@
-use std::{net::SocketAddr, num::NonZeroU64, path::PathBuf, time::Duration};
+use std::{future::ready, net::SocketAddr, num::NonZeroU64, path::PathBuf, time::Duration};
+use vector_lib::internal_event::{emit, register};
 
 use chrono::Utc;
 use futures::StreamExt;
@@ -9,7 +10,8 @@ use vector_lib::{
     EstimatedJsonEncodedSizeOf,
     codecs::{
         BytesDecoder, OctetCountingDecoder, SyslogDeserializerConfig,
-        decoding::{Deserializer, Framer},
+        decoding::{Deserializer, Error as DecodeError, Framer},
+        internal_events::DecoderFrameTooLongError,
     },
     config::{LegacyKey, LogNamespace},
     configurable::configurable_component,
@@ -39,6 +41,12 @@ use crate::{
     tls::{MaybeTlsSettings, TlsSourceConfig},
 };
 
+/// Field names inserted or read by the `syslog` source.
+const SOURCE_IP: &str = "source_ip";
+const HOSTNAME: &str = "hostname";
+const HOST: &str = "host";
+const TIMESTAMP: &str = "timestamp";
+
 /// Configuration for the `syslog` source.
 #[configurable_component(source("syslog", "Collect logs sent via Syslog."))]
 #[derive(Clone, Debug)]
@@ -46,12 +54,12 @@ pub struct SyslogConfig {
     #[serde(flatten)]
     mode: Mode,
 
-    /// The maximum buffer size of incoming messages, in bytes.
+    /// The maximum length of an incoming message, in bytes.
     ///
-    /// Messages larger than this are truncated.
-    #[serde(default = "crate::serde::default_max_length")]
+    /// Messages larger than this limit are dropped. TCP and Unix stream default to 100 KiB.
+    /// UDP applies a limit only when this option is set.
     #[configurable(metadata(docs::type_unit = "bytes"))]
-    max_length: usize,
+    max_length: Option<usize>,
 
     /// Overrides the name of the log field used to add the peer host to each event.
     ///
@@ -145,7 +153,7 @@ impl SyslogConfig {
         Self {
             mode,
             host_key: None,
-            max_length: crate::serde::default_max_length(),
+            max_length: None,
             log_namespace: None,
         }
     }
@@ -164,7 +172,7 @@ impl Default for SyslogConfig {
                 tls_handshake_timeout_secs: None,
             },
             host_key: None,
-            max_length: crate::serde::default_max_length(),
+            max_length: None,
             log_namespace: None,
         }
     }
@@ -181,6 +189,9 @@ impl GenerateConfig for SyslogConfig {
 impl SourceConfig for SyslogConfig {
     async fn build(&self, cx: SourceContext) -> crate::Result<super::Source> {
         let log_namespace = cx.log_namespace(self.log_namespace);
+        let stream_max_length = self
+            .max_length
+            .unwrap_or_else(crate::serde::default_max_length);
         let host_key = self
             .host_key
             .clone()
@@ -198,7 +209,7 @@ impl SourceConfig for SyslogConfig {
                 tls_handshake_timeout_secs,
             } => {
                 let source = SyslogTcpSource {
-                    max_length: self.max_length,
+                    max_length: stream_max_length,
                     host_key,
                     log_namespace,
                 };
@@ -219,8 +230,8 @@ impl SourceConfig for SyslogConfig {
                     receive_buffer_bytes,
                     None,
                     tls_handshake_timeout_secs,
+                    false,
                     cx,
-                    false.into(),
                     connection_limit,
                     permit_origin.map(Into::into),
                     SyslogConfig::NAME,
@@ -241,7 +252,7 @@ impl SourceConfig for SyslogConfig {
             )),
             Mode::Unix(config) => {
                 let (max_length, host_key, log_namespace, shutdown, out) = (
-                    self.max_length,
+                    stream_max_length,
                     host_key,
                     log_namespace,
                     cx.shutdown,
@@ -340,10 +351,9 @@ impl TcpSource for SyslogTcpSource {
     }
 }
 
-#[must_use]
 pub fn udp(
     addr: SocketListenAddr,
-    _max_length: usize,
+    max_length: Option<usize>,
     host_key: Option<OwnedValuePath>,
     receive_buffer_bytes: Option<usize>,
     shutdown: ShutdownSignal,
@@ -353,7 +363,7 @@ pub fn udp(
     Box::pin(async move {
         let listenfd = ListenFd::from_env();
         let socket = try_bind_udp_socket(addr, listenfd).await.map_err(|error| {
-            emit!(SocketBindError {
+            emit(SocketBindError {
                 mode: SocketMode::Udp,
                 error: &error,
             });
@@ -372,27 +382,36 @@ pub fn udp(
             r#type = "udp"
         );
 
-        let bytes_received = register!(BytesReceived::from(Protocol::UDP));
+        let bytes_received = register(BytesReceived::from(Protocol::UDP));
+        let decoder = Decoder::new(
+            Framer::Bytes(BytesDecoder::new()),
+            Deserializer::Syslog(SyslogDeserializerConfig::from_source(SyslogConfig::NAME).build()),
+        );
 
-        let mut stream = UdpFramed::new(
-            socket,
-            Decoder::new(
-                Framer::Bytes(BytesDecoder::new()),
-                Deserializer::Syslog(
-                    SyslogDeserializerConfig::from_source(SyslogConfig::NAME).build(),
-                ),
-            ),
-        )
-        .take_until(shutdown)
-        .filter_map(|frame| {
-            let host_key = host_key.clone();
-            let bytes_received = bytes_received.clone();
-            async move {
-                match frame {
+        let mut stream = UdpFramed::new(socket, BytesDecoder::new())
+            .take_until(shutdown)
+            .filter_map(|frame| {
+                let frame = match frame {
+                    Ok((payload, received_from)) => {
+                        let length = payload.len();
+                        if let Some(max_length) = max_length
+                            && length > max_length
+                        {
+                            bytes_received.emit(ByteSize(length));
+                            emit(DecoderFrameTooLongError { length, max_length });
+                            return ready(None);
+                        }
+                        decoder
+                            .deserializer_parse(payload)
+                            .map(|decoded| (decoded, received_from))
+                    }
+                    Err(error) => Err(DecodeError::FramingError(error)),
+                };
+                ready(match frame {
                     Ok(((mut events, byte_size), received_from)) => {
                         let count = events.len();
                         bytes_received.emit(ByteSize(byte_size));
-                        emit!(SocketEventsReceived {
+                        emit(SocketEventsReceived {
                             mode: SocketMode::Udp,
                             byte_size: events.estimated_json_encoded_size_of(),
                             count,
@@ -402,16 +421,15 @@ pub fn udp(
                         Some(events.remove(0))
                     }
                     Err(error) => {
-                        emit!(SocketReceiveError {
+                        emit(SocketReceiveError {
                             mode: SocketMode::Udp,
                             error: &error,
                         });
                         None
                     }
-                }
-            }
-        })
-        .boxed();
+                })
+            })
+            .boxed();
 
         match out.send_event_stream(&mut stream).await {
             Ok(()) => {
@@ -420,7 +438,7 @@ pub fn udp(
             }
             Err(error) => {
                 let (count, _) = stream.size_hint();
-                emit!(StreamClosedError { count });
+                emit(StreamClosedError { count });
                 Err(error.into())
             }
         }
@@ -462,14 +480,14 @@ fn enrich_syslog_event(
         log_namespace.insert_source_metadata(
             SyslogConfig::NAME,
             log,
-            Some(LegacyKey::Overwrite(path!("source_ip"))),
-            path!("source_ip"),
+            Some(LegacyKey::Overwrite(path!(SOURCE_IP))),
+            path!(SOURCE_IP),
             default_host.clone(),
         );
     }
 
     let parsed_hostname = log
-        .get(event_path!("hostname"))
+        .get(event_path!(HOSTNAME))
         .map(|hostname| Value::from(hostname.coerce_to_bytes()));
 
     if let Some(parsed_host) = parsed_hostname.or(default_host) {
@@ -479,7 +497,7 @@ fn enrich_syslog_event(
             SyslogConfig::NAME,
             log,
             legacy_host_key,
-            path!("host"),
+            path!(HOST),
             parsed_host,
         );
     }
@@ -488,7 +506,7 @@ fn enrich_syslog_event(
 
     if log_namespace == LogNamespace::Legacy {
         let timestamp = log
-            .get(event_path!("timestamp"))
+            .get(event_path!(TIMESTAMP))
             .and_then(|timestamp| timestamp.as_timestamp().copied())
             .unwrap_or_else(Utc::now);
         log.maybe_insert(log_schema().timestamp_key_target_path(), timestamp);
@@ -803,6 +821,7 @@ mod test {
         })
         .unwrap();
         assert!(matches!(config.mode, Mode::Udp { .. }));
+        assert_eq!(config.max_length, Some(32187));
     }
 
     #[test]
@@ -1278,6 +1297,53 @@ mod test {
         assert_eq!(error.to_string(), "Sender is closed.");
     }
 
+    #[rstest::rstest]
+    #[case::omitted(false)]
+    #[case::configured(true)]
+    #[tokio::test]
+    async fn test_udp_syslog_max_length(#[case] enforce_limit: bool) {
+        let (_guard, address) = next_addr();
+        let at_limit = b"<13>1 2026-11-27T12:00:00Z host app - - - first";
+        let over_limit = b"<13>1 2026-11-27T12:00:00Z host app - - - second";
+        let after = b"<13>1 2026-11-27T12:00:00Z host app - - - last";
+        let mut config = SyslogConfig::from_mode(Mode::Udp {
+            address: address.into(),
+            receive_buffer_bytes: None,
+        });
+        config.max_length = enforce_limit.then_some(at_limit.len());
+
+        let (tx, mut events) = SourceSender::new_test();
+        let (context, shutdown) = SourceContext::new_shutdown(&ComponentKey::from("in"), tx);
+        let mut source = config.build(context).await.unwrap();
+        assert!(futures::poll!(&mut source).is_pending());
+        let source = tokio::spawn(source);
+
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for packet in [at_limit.as_slice(), over_limit.as_slice(), after.as_slice()] {
+            socket.send_to(packet, address).await.unwrap();
+        }
+
+        let expected: &[&str] = if enforce_limit {
+            &["first", "last"]
+        } else {
+            &["first", "second", "last"]
+        };
+        let message_key = log_schema().message_key_target_path().unwrap();
+        for &message in expected {
+            let event = tokio::time::timeout(Duration::from_secs(5), events.next())
+                .await
+                .expect("syslog event timed out")
+                .expect("source closed before emitting the expected event");
+            assert_eq!(event.as_log().get(message_key), Some(&Value::from(message)));
+        }
+
+        shutdown
+            .shutdown_all(Some(Instant::now() + Duration::from_secs(5)))
+            .await;
+        source.await.unwrap().unwrap();
+        assert!(events.next().await.is_none());
+    }
+
     #[tokio::test]
     async fn test_udp_syslog() {
         assert_source_compliance(&SOCKET_PUSH_SOURCE_TAGS, async {
@@ -1623,7 +1689,7 @@ mod test {
 
     #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
     #[derive(Copy, Clone, Deserialize, PartialEq, Eq, Debug)]
-    pub enum Severity {
+    pub(super) enum Severity {
         #[serde(rename(deserialize = "emergency"))]
         LOG_EMERG,
         #[serde(rename(deserialize = "alert"))]
@@ -1667,7 +1733,7 @@ mod test {
 
     #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
     #[derive(Copy, Clone, PartialEq, Eq, Deserialize, Debug)]
-    pub enum Facility {
+    pub(super) enum Facility {
         #[serde(rename(deserialize = "kernel"))]
         LOG_KERN = 0 << 3,
         #[serde(rename(deserialize = "user"))]

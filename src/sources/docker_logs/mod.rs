@@ -6,6 +6,7 @@ use std::{
     sync::{Arc, LazyLock},
     time::Duration,
 };
+use vector_lib::internal_event::{emit, register};
 
 use bollard::{
     Docker,
@@ -62,6 +63,13 @@ const CREATED_AT: &str = "container_created_at";
 const NAME: &str = "container_name";
 const STREAM: &str = "stream";
 const CONTAINER: &str = "container_id";
+const HOST: &str = "host";
+const LABEL: &str = "label";
+const LABELS: &str = "labels";
+const TIMESTAMP: &str = "timestamp";
+const SOURCE_TYPE: &str = "source_type";
+const INGEST_TIMESTAMP: &str = "ingest_timestamp";
+const VECTOR: &str = "vector";
 // Prevent short hostname from being wrongly recognized as a container's short ID.
 const MIN_HOSTNAME_LENGTH: usize = 6;
 
@@ -272,10 +280,11 @@ impl SourceConfig for DockerLogsConfig {
         let shutdown = cx.shutdown;
         // Once this ShutdownSignal resolves it will drop DockerLogsSource and by extension it's ShutdownSignal.
         Ok(Box::pin(async move {
-            Ok(tokio::select! {
+            tokio::select! {
                 () = fut => {}
                 _ = shutdown => {}
-            })
+            }
+            Ok(())
         }))
     }
 
@@ -292,9 +301,9 @@ impl SourceConfig for DockerLogsConfig {
             .with_source_metadata(
                 Self::NAME,
                 host_key,
-                &owned_value_path!("host"),
+                &owned_value_path!(HOST),
                 Kind::bytes().or_undefined(),
-                Some("host"),
+                Some(HOST),
             )
             .with_source_metadata(
                 Self::NAME,
@@ -326,8 +335,8 @@ impl SourceConfig for DockerLogsConfig {
             )
             .with_source_metadata(
                 Self::NAME,
-                Some(LegacyKey::Overwrite(owned_value_path!("label"))),
-                &owned_value_path!("labels"),
+                Some(LegacyKey::Overwrite(owned_value_path!(LABEL))),
+                &owned_value_path!(LABELS),
                 Kind::object(Collection::empty().with_unknown(Kind::bytes())).or_undefined(),
                 None,
             )
@@ -344,19 +353,19 @@ impl SourceConfig for DockerLogsConfig {
                     .timestamp_key()
                     .cloned()
                     .map(LegacyKey::Overwrite),
-                &owned_value_path!("timestamp"),
+                &owned_value_path!(TIMESTAMP),
                 Kind::timestamp(),
-                Some("timestamp"),
+                Some(TIMESTAMP),
             )
             .with_vector_metadata(
                 log_schema().source_type_key(),
-                &owned_value_path!("source_type"),
+                &owned_value_path!(SOURCE_TYPE),
                 Kind::bytes(),
                 None,
             )
             .with_vector_metadata(
                 None,
-                &owned_value_path!("ingest_timestamp"),
+                &owned_value_path!(INGEST_TIMESTAMP),
                 Kind::timestamp(),
                 None,
             );
@@ -633,9 +642,9 @@ impl DockerLogsSource {
                             let id = actor.id.unwrap();
                             let attributes = actor.attributes.unwrap();
 
-                            emit!(DockerLogsContainerEventReceived { container_id: &id, action: &action });
+                            emit(DockerLogsContainerEventReceived { container_id: &id, action: &action });
 
-                            let id = ContainerId::new(id.clone());
+                            let id = ContainerId::new(id);
 
                             // Update container status
                             match action.as_str() {
@@ -666,7 +675,7 @@ impl DockerLogsSource {
                             }
                         }
                         Some(Err(error)) => {
-                            emit!(DockerLogsCommunicationError {
+                            emit(DockerLogsCommunicationError {
                                 error,
                                 container_id: None,
                             });
@@ -757,14 +766,14 @@ impl EventStreamBuilder {
                         this.run_event_stream(info).await;
                         return;
                     }
-                    Err(error) => emit!(DockerLogsTimestampParseError {
+                    Err(error) => emit(DockerLogsTimestampParseError {
                         error,
-                        container_id: id.as_str()
+                        container_id: id.as_str(),
                     }),
                 },
-                Err(error) => emit!(DockerLogsContainerMetadataFetchError {
+                Err(error) => emit(DockerLogsContainerMetadataFetchError {
                     error,
-                    container_id: id.as_str()
+                    container_id: id.as_str(),
                 }),
             }
 
@@ -799,8 +808,8 @@ impl EventStreamBuilder {
         );
 
         let stream = self.core.docker.logs(info.id.as_str(), options);
-        emit!(DockerLogsContainerWatch {
-            container_id: info.id.as_str()
+        emit(DockerLogsContainerWatch {
+            container_id: info.id.as_str(),
         });
 
         // Create event streamer
@@ -808,7 +817,7 @@ impl EventStreamBuilder {
 
         let core = Arc::clone(&self.core);
 
-        let bytes_received = register!(BytesReceived::from(Protocol::HTTP));
+        let bytes_received = register(BytesReceived::from(Protocol::HTTP));
 
         let mut error = None;
         let events_stream = stream
@@ -828,16 +837,16 @@ impl EventStreamBuilder {
                             DockerError::DockerResponseServerError { status_code, .. }
                                 if *status_code == http::StatusCode::NOT_IMPLEMENTED =>
                             {
-                                emit!(DockerLogsLoggingDriverUnsupportedError {
+                                emit(DockerLogsLoggingDriverUnsupportedError {
                                     error,
                                     container_id: info.id.as_str(),
                                 });
                                 Err(ErrorPersistence::Permanent)
                             }
                             _ => {
-                                emit!(DockerLogsCommunicationError {
+                                emit(DockerLogsCommunicationError {
                                     error,
-                                    container_id: Some(info.id.as_str())
+                                    container_id: Some(info.id.as_str()),
                                 });
                                 Err(ErrorPersistence::Transient)
                             }
@@ -876,13 +885,13 @@ impl EventStreamBuilder {
             });
             self.out.send_event_stream(&mut stream).await.map_err(|_| {
                 let (count, _) = stream.size_hint();
-                emit!(StreamClosedError { count });
+                emit(StreamClosedError { count });
             })
         };
 
         // End of stream
-        emit!(DockerLogsContainerUnwatch {
-            container_id: info.id.as_str()
+        emit(DockerLogsContainerUnwatch {
+            container_id: info.id.as_str(),
         });
 
         let result = match (result, error) {
@@ -914,7 +923,7 @@ fn add_hostname(
             DockerLogsConfig::NAME,
             &mut log,
             legacy_host_key,
-            path!("host"),
+            path!(HOST),
             hostname.clone(),
         );
     }
@@ -1106,9 +1115,9 @@ impl ContainerLogInfo {
             }
             Err(error) => {
                 // Received bad timestamp, if any at all.
-                emit!(DockerLogsTimestampParseError {
+                emit(DockerLogsTimestampParseError {
                     error,
-                    container_id: self.id.as_str()
+                    container_id: self.id.as_str(),
                 });
                 // So continue normally but without a timestamp.
                 None
@@ -1172,8 +1181,8 @@ impl ContainerLogInfo {
                 log_namespace.insert_source_metadata(
                     DockerLogsConfig::NAME,
                     &mut log,
-                    Some(LegacyKey::Overwrite(path!("label", key))),
-                    path!("labels", key),
+                    Some(LegacyKey::Overwrite(path!(LABEL, key))),
+                    path!(LABELS, key),
                     value.clone(),
                 );
             }
@@ -1189,7 +1198,7 @@ impl ContainerLogInfo {
         log_namespace.insert_vector_metadata(
             &mut log,
             log_schema().source_type_key(),
-            path!("source_type"),
+            path!(SOURCE_TYPE),
             Value::from_static_str(DockerLogsConfig::NAME),
         );
 
@@ -1198,13 +1207,10 @@ impl ContainerLogInfo {
         match log_namespace {
             LogNamespace::Vector => {
                 if let Some(timestamp) = timestamp {
-                    log.insert(
-                        metadata_path!(DockerLogsConfig::NAME, "timestamp"),
-                        timestamp,
-                    );
+                    log.insert(metadata_path!(DockerLogsConfig::NAME, TIMESTAMP), timestamp);
                 }
 
-                log.insert(metadata_path!("vector", "ingest_timestamp"), Utc::now());
+                log.insert(metadata_path!(VECTOR, INGEST_TIMESTAMP), Utc::now());
             }
             LogNamespace::Legacy => {
                 if let Some(timestamp) = timestamp
@@ -1294,10 +1300,10 @@ impl ContainerLogInfo {
 
         // Partial or not partial - we return the event we got here, because all
         // other cases were handled earlier.
-        emit!(DockerLogsEventsReceived {
+        emit(DockerLogsEventsReceived {
             byte_size: log.estimated_json_encoded_size_of(),
             container_id: self.id.as_str(),
-            container_name: &self.metadata.name_str
+            container_name: &self.metadata.name_str,
         });
 
         Some(log)
@@ -1371,7 +1377,9 @@ fn line_agg_adapter(
         (stream, message, log)
     });
     let line_agg_out = LineAgg::<_, Bytes, LogEvent>::new(line_agg_in, logic);
-    line_agg_out.map(move |(_, message, mut log, _)| {
+    line_agg_out.map(move |aggregated| {
+        let message = aggregated.line;
+        let mut log = aggregated.initial_context;
         match log_namespace {
             LogNamespace::Vector => log.insert(&vrl::path::OwnedTargetPath::event_root(), message),
             LogNamespace::Legacy => log.insert(
