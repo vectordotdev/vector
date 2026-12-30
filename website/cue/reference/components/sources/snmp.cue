@@ -52,11 +52,11 @@ components: sources: snmp: {
 		// `fields`. It is not set in the Rust code, where it would make the two mutually exclusive.
 		fields: {
 			required_one_of:       ["fields", "tables"]
-			required_one_of_group: "fields or tables"
+			required_one_of_group: "fields, tables, or both"
 		}
 		tables: {
 			required_one_of:       ["fields", "tables"]
-			required_one_of_group: "fields or tables"
+			required_one_of_group: "fields, tables, or both"
 		}
 	}
 

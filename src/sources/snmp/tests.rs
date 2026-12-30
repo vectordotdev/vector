@@ -184,6 +184,33 @@ fields: [{ name: up, oid: 1.3.6.1 }]
 }
 
 #[test]
+fn rejects_tags_that_overwrite_the_row_index() {
+    for table in [
+        "{ name: t, columns: [{ name: index, oid: 1.3.6.1, is_tag: true }] }",
+        "{ name: t, index_tag: row, columns: [{ name: row, oid: 1.3.6.1, is_tag: true }] }",
+        "{ name: t, index_tag: sys_name, inherit_tags: [sys_name], columns: [{ name: c, oid: 1.3.6.1 }] }",
+    ] {
+        let error = config_error(&format!(
+            "endpoints: [a]\nfields: [{{ name: sys_name, oid: 1.3.6.2, is_tag: true }}]\ntables: [{table}]"
+        ));
+        assert!(
+            matches!(error, BuildError::InvalidTable { ref reason, .. } if reason.contains("row index")),
+            "unexpected error: {error}"
+        );
+    }
+
+    // A value column does not become a tag, and without an index tag there is nothing to overwrite.
+    for table in [
+        "{ name: t, columns: [{ name: index, oid: 1.3.6.1 }] }",
+        "{ name: t, index_tag: '', columns: [{ name: index, oid: 1.3.6.1, is_tag: true }] }",
+    ] {
+        parse(&format!("endpoints: [a]\ntables: [{table}]"))
+            .prepare()
+            .expect("config should be valid");
+    }
+}
+
+#[test]
 fn rejects_tags_that_overwrite_the_endpoint() {
     for collection in [
         "fields: [{ name: device, oid: 1.3.6.1, is_tag: true }]",

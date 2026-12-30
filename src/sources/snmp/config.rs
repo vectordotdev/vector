@@ -586,6 +586,22 @@ impl SnmpConfig {
                     .enumerate()
                     .map(|(j, column)| plan_field(column, &format!("tables[{i}].columns[{j}]")))
                     .collect::<Result<Vec<_>, _>>()?;
+                // Overwriting the row index would merge the metrics of different rows.
+                let mut other_tags = table
+                    .columns
+                    .iter()
+                    .filter(|column| column.is_tag)
+                    .map(|column| &column.name)
+                    .chain(&table.inherit_tags);
+                if other_tags.contains(&table.index_tag) {
+                    return Err(BuildError::InvalidTable {
+                        table: table.name.clone(),
+                        reason: format!(
+                            "the tag {:?} is already used for the row index, rename the tag or set `index_tag`",
+                            table.index_tag
+                        ),
+                    });
+                }
                 Ok(PlannedTable {
                     name: table.name.clone(),
                     index_tag: Some(table.index_tag.clone()).filter(|tag| !tag.is_empty()),
