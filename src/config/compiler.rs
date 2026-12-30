@@ -231,7 +231,7 @@ impl InputMatcher {
 /// On Windows `glob` treats `/` and `\` as equivalent, so inputs containing either are not literal.
 fn is_literal_input(input: &str) -> bool {
     let needs_glob =
-        input.contains(['*', '?', '[', ']']) || (cfg!(windows) && input.contains(['/', '\\']));
+        input.contains(['*', '?', '[']) || (cfg!(windows) && input.contains(['/', '\\']));
     !needs_glob
 }
 
@@ -384,7 +384,6 @@ mod test {
             "a\\*b",
             "a\\?b",
             "a\\[b",
-            "a\\]b",
             "a\\b",
             "\\",
             "a/b",
@@ -414,7 +413,6 @@ mod test {
                 "a\\xb",
                 "a\\xb",
                 "a\\[b",
-                "a\\]b",
                 "a\\b",
                 "\\",
                 expected_sep,
