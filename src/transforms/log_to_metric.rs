@@ -156,7 +156,7 @@ pub enum MetricTypeConfig {
 }
 
 impl MetricConfig {
-    const fn field(&self) -> &str {
+    fn field(&self) -> &str {
         self.field.get_ref()
     }
 }
