@@ -186,6 +186,7 @@ pub struct Template {
 #[derive(Clone, Debug, Default, Display, PartialEq, Eq, Hash)]
 #[configurable_component]
 #[configurable(metadata(docs::templateable))]
+#[serde(try_from = "String", into = "String")]
 pub struct UriTemplate(Template);
 
 /// Unsigned integer template.

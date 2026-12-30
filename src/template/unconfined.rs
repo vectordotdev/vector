@@ -1,4 +1,4 @@
-use super::parsing::{parse_template, render_metric_field, render_timestamp};
+use super::parsing::{parse_template, parse_uri_template, render_metric_field, render_timestamp};
 use super::{
     Bytes, ConfigurableString, Cow, EventRef, FixedOffset, Part, PathBuf, TemplateParseError,
     TemplateRenderingError, TryFrom, UnconfinedTemplate, Value, fmt,
@@ -46,27 +46,8 @@ impl TryFrom<Cow<'_, str>> for UnconfinedTemplate {
     type Error = TemplateParseError;
 
     fn try_from(src: Cow<'_, str>) -> Result<Self, Self::Error> {
-        parse_template(&src).map(|parts| {
-            let is_static =
-                parts.is_empty() || (parts.len() == 1 && matches!(parts[0], Part::Literal(..)));
-
-            let reserve_size = parts
-                .iter()
-                .map(|part| match part {
-                    Part::Literal(lit) => lit.len(),
-                    Part::Reference(_path) => 1,
-                    Part::Strftime(parsed) => parsed.reserve_size(),
-                })
-                .sum();
-
-            UnconfinedTemplate {
-                parts,
-                src: src.into_owned(),
-                is_static,
-                reserve_size,
-                tz_offset: None,
-            }
-        })
+        let parts = parse_template(&src)?;
+        Ok(Self::from_parts(src, parts))
     }
 }
 
@@ -80,6 +61,32 @@ impl From<UnconfinedTemplate> for String {
 impl ConfigurableString for UnconfinedTemplate {}
 
 impl UnconfinedTemplate {
+    pub(super) fn try_from_uri(src: &str) -> Result<Self, TemplateParseError> {
+        let parts = parse_uri_template(src)?;
+        Ok(Self::from_parts(Cow::Borrowed(src), parts))
+    }
+
+    fn from_parts(src: Cow<'_, str>, parts: Vec<Part>) -> Self {
+        let is_static =
+            parts.is_empty() || (parts.len() == 1 && matches!(parts[0], Part::Literal(..)));
+
+        let reserve_size = parts
+            .iter()
+            .map(|part| match part {
+                Part::Literal(lit) => lit.len(),
+                Part::Reference(_) => 1,
+                Part::Strftime(parsed) => parsed.reserve_size(),
+            })
+            .sum();
+
+        Self {
+            parts,
+            src: src.into_owned(),
+            is_static,
+            reserve_size,
+            tz_offset: None,
+        }
+    }
     /// Set tz offset.
     #[must_use]
     pub const fn with_tz_offset(mut self, tz_offset: Option<FixedOffset>) -> Self {
