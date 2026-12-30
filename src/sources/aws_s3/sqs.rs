@@ -114,7 +114,10 @@ pub(super) struct Config {
     /// [aws_docs]: https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_ReceiveMessage.html
     // NOTE: We restrict this to u32 for safe conversion to i32 later.
     // NOTE: This value isn't used as a `Duration` downstream, so we don't bother using `serde_with`
-    #[serde(default = "default_poll_secs")]
+    #[serde(
+        default = "default_poll_secs",
+        deserialize_with = "crate::common::sqs::deserialize_poll_secs"
+    )]
     #[derivative(Default(value = "default_poll_secs()"))]
     #[configurable(metadata(docs::type_unit = "seconds"))]
     #[configurable(validation(range(max = 20)))]
@@ -1305,4 +1308,50 @@ fn parse_sqs_config() {
         "#,
     );
     assert!(test.is_err());
+}
+
+#[test]
+fn parse_poll_secs() {
+    let config: Config = toml::from_str(
+        r#"
+            queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+        "#,
+    )
+    .unwrap();
+    assert_eq!(config.poll_secs, 15);
+
+    let config: Config = toml::from_str(
+        r#"
+            queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+            poll_secs = 0
+        "#,
+    )
+    .unwrap();
+    assert_eq!(config.poll_secs, 0);
+
+    let config: Config = toml::from_str(
+        r#"
+            queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+            poll_secs = 20
+        "#,
+    )
+    .unwrap();
+    assert_eq!(config.poll_secs, 20);
+
+    let err = toml::from_str::<Config>(
+        r#"
+            queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+            poll_secs = 21
+        "#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("an integer between 0 and 20"));
+
+    let err = toml::from_str::<Config>(
+        r#"
+            queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+            poll_secs = -1
+        "#,
+    );
+    assert!(err.is_err());
 }

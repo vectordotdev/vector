@@ -49,7 +49,10 @@ pub struct AwsSqsConfig {
     /// [aws_docs]: https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_ReceiveMessage.html
     // NOTE: We restrict this to u32 for safe conversion to i32 later.
     // NOTE: This value isn't used as a `Duration` downstream, so we don't bother using `serde_with`
-    #[serde(default = "default_poll_secs")]
+    #[serde(
+        default = "default_poll_secs",
+        deserialize_with = "crate::common::sqs::deserialize_poll_secs"
+    )]
     #[derivative(Default(value = "default_poll_secs()"))]
     #[configurable(metadata(docs::type_unit = "seconds"))]
     #[configurable(metadata(docs::human_name = "Poll Wait Time"))]
@@ -194,3 +197,59 @@ const fn default_true() -> bool {
 }
 
 impl_generate_config_from_default!(AwsSqsConfig);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_poll_secs() {
+        let config: AwsSqsConfig = toml::from_str(
+            r#"
+                queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+                region = "us-east-1"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.poll_secs, 15);
+
+        let config: AwsSqsConfig = toml::from_str(
+            r#"
+                queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+                region = "us-east-1"
+                poll_secs = 0
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.poll_secs, 0);
+
+        let config: AwsSqsConfig = toml::from_str(
+            r#"
+                queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+                region = "us-east-1"
+                poll_secs = 20
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.poll_secs, 20);
+
+        let err = toml::from_str::<AwsSqsConfig>(
+            r#"
+                queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+                region = "us-east-1"
+                poll_secs = 21
+            "#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("an integer between 0 and 20"));
+
+        let err = toml::from_str::<AwsSqsConfig>(
+            r#"
+                queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+                region = "us-east-1"
+                poll_secs = -1
+            "#,
+        );
+        assert!(err.is_err());
+    }
+}
