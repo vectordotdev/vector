@@ -107,7 +107,7 @@ mod tests {
         let metric = &metrics[0];
         assert_eq!(
             metric.name(),
-            CounterName::MemoryOomKillEventsTotal.as_str()
+            CounterName::MemoryOomKillEventsTotal.into_str()
         );
         assert_eq!(metric.value(), &MetricValue::Counter { value: 7.0 });
 

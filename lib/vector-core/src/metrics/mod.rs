@@ -322,7 +322,7 @@ mod tests {
         assert_eq!(metrics.len(), 2);
         let metric = metrics
             .into_iter()
-            .find(|metric| metric.name() == name_a.as_str())
+            .find(|metric| metric.name() == name_a.into_str())
             .expect("Test metric is not present");
         match metric.value() {
             MetricValue::Counter { value } => assert_eq!(*value, 2.0),
@@ -343,7 +343,7 @@ mod tests {
                 None,
                 vec![PerMetricSetExpiration {
                     name: Some(MetricNameMatcherConfig::Exact {
-                        value: name_b.as_str().to_string(),
+                        value: name_b.into_str().to_string(),
                     }),
                     labels: None,
                     expire_secs: IDLE_TIMEOUT,
@@ -376,7 +376,7 @@ mod tests {
                 vec![
                     PerMetricSetExpiration {
                         name: Some(MetricNameMatcherConfig::Exact {
-                            value: name_c.as_str().to_string(),
+                            value: name_c.into_str().to_string(),
                         }),
                         labels: None,
                         expire_secs: IDLE_TIMEOUT,

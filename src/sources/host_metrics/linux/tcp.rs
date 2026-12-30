@@ -183,7 +183,7 @@ mod tests {
         let mut received_bytes_metric_count = 0;
 
         for metric in &metrics {
-            if metric.name() == TCP_CONNS_TOTAL.as_str() {
+            if metric.name() == TCP_CONNS_TOTAL.into_str() {
                 let tags = metric.tags();
                 assert!(
                     tags.is_some(),
@@ -194,9 +194,9 @@ mod tests {
                     tags.contains_key(STATE),
                     "Metric tcp_connections_total must have a state tag"
                 );
-            } else if metric.name() == TCP_TX_QUEUED_BYTES_TOTAL.as_str() {
+            } else if metric.name() == TCP_TX_QUEUED_BYTES_TOTAL.into_str() {
                 transmit_queue_metric_count += 1;
-            } else if metric.name() == TCP_RX_QUEUED_BYTES_TOTAL.as_str() {
+            } else if metric.name() == TCP_RX_QUEUED_BYTES_TOTAL.into_str() {
                 received_bytes_metric_count += 1;
             } else {
                 panic!("unrecognized metric name: {}", metric.name());
@@ -217,7 +217,7 @@ mod tests {
         // In minimal test environments, there may be zero connections, which is valid
         // Each connection state present should have the correct tag structure
         for metric in metrics {
-            if metric.name() == TCP_CONNS_TOTAL.as_str() {
+            if metric.name() == TCP_CONNS_TOTAL.into_str() {
                 let tags = metric.tags();
                 assert!(
                     tags.is_some(),

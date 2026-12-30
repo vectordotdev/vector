@@ -519,7 +519,7 @@ impl MetricsBuffer {
     fn counter(&mut self, name: CounterName, value: f64, tags: MetricTags) {
         self.metrics.push(
             Metric::new(
-                name.as_str(),
+                name.into_str(),
                 MetricKind::Absolute,
                 MetricValue::Counter { value },
             )
@@ -532,7 +532,7 @@ impl MetricsBuffer {
     fn gauge(&mut self, name: GaugeName, value: f64, tags: MetricTags) {
         self.metrics.push(
             Metric::new(
-                name.as_str(),
+                name.into_str(),
                 MetricKind::Absolute,
                 MetricValue::Gauge { value },
             )
