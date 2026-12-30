@@ -1,0 +1,7 @@
+sinks:
+  my_sink_id:
+    type: opentelemetry
+    inputs:
+      - my-source-or-transform-id
+    protocol: grpc
+    uri: https://10.22.212.22:9000/endpoint

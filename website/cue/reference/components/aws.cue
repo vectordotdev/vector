@@ -6,7 +6,6 @@ components: _aws: {
 
 		if _aws_include {
 			auth: {
-				common:      false
 				description: "Options for the authentication strategy."
 				required:    false
 				type: object: {
@@ -14,52 +13,47 @@ components: _aws: {
 					options: {
 						access_key_id: {
 							category:    "Auth"
-							common:      false
 							description: "The AWS access key id. Used for AWS authentication when communicating with AWS services."
 							required:    false
 							type: string: {
-								default: null
+								default:  null
 								examples: ["AKIAIOSFODNN7EXAMPLE"]
 							}
 						}
 						secret_access_key: {
 							category:    "Auth"
-							common:      false
 							description: "The AWS secret access key. Used for AWS authentication when communicating with AWS services."
 							required:    false
 							type: string: {
-								default: null
+								default:  null
 								examples: ["wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"]
 							}
 						}
 						assume_role: {
 							category:    "Auth"
-							common:      false
 							description: "The ARN of an [IAM role](\(urls.aws_iam_role)) to assume at startup."
 							required:    false
 							type: string: {
-								default: null
+								default:  null
 								examples: ["arn:aws:iam::123456789098:role/my_role"]
 							}
 						}
 						region: {
 							category:    "Auth"
-							common:      false
 							description: "The [AWS region](\(urls.aws_regions)) to send STS requests to. If not set, this will default to the configured region for the service itself."
 							required:    false
 							type: string: {
-								default: null
+								default:  null
 								examples: ["us-west-2"]
 							}
 						}
 						load_timeout_secs: {
 							category:    "Auth"
-							common:      false
 							description: "The timeout for loading credentials. Relevant when the default credentials chain is used or `assume_role`."
 							required:    false
 							type: uint: {
-								unit:    "seconds"
-								default: 5
+								unit:     "seconds"
+								default:  5
 								examples: [30]
 							}
 						}
@@ -94,11 +88,10 @@ components: _aws: {
 						}
 						profile: {
 							category:    "Auth"
-							common:      false
 							description: "The AWS profile name. Used to select AWS credentials from a provided credentials file."
 							required:    false
 							type: string: {
-								default: "default"
+								default:  "default"
 								examples: ["develop"]
 							}
 						}
@@ -107,11 +100,10 @@ components: _aws: {
 			}
 
 			endpoint: {
-				common:      false
 				description: "Custom endpoint for use with AWS-compatible services."
 				required:    false
 				type: string: {
-					default: null
+					default:  null
 					examples: ["http://127.0.0.0:5000/path/to/service"]
 				}
 			}
@@ -129,7 +121,7 @@ components: _aws: {
 		AWS_ACCESS_KEY_ID: {
 			description: "The AWS access key id. Used for AWS authentication when communicating with AWS services."
 			type: string: {
-				default: null
+				default:  null
 				examples: ["AKIAIOSFODNN7EXAMPLE"]
 			}
 		}
@@ -145,7 +137,7 @@ components: _aws: {
 			description:   "The default [AWS region](\(urls.aws_regions))."
 			relevant_when: "endpoint = null"
 			type: string: {
-				default: null
+				default:  null
 				examples: ["/path/to/credentials.json"]
 			}
 		}
@@ -153,7 +145,7 @@ components: _aws: {
 		AWS_PROFILE: {
 			description: "Specifies the name of the CLI profile with the credentials and options to use. This can be the name of a profile stored in a credentials or config file."
 			type: string: {
-				default: "default"
+				default:  "default"
 				examples: ["my-custom-profile"]
 			}
 		}
@@ -161,7 +153,7 @@ components: _aws: {
 		AWS_ROLE_SESSION_NAME: {
 			description: "Specifies a name to associate with the role session. This value appears in CloudTrail logs for commands performed by the user of this profile."
 			type: string: {
-				default: null
+				default:  null
 				examples: ["vector-session"]
 			}
 		}
@@ -169,7 +161,7 @@ components: _aws: {
 		AWS_SECRET_ACCESS_KEY: {
 			description: "The AWS secret access key. Used for AWS authentication when communicating with AWS services."
 			type: string: {
-				default: null
+				default:  null
 				examples: ["wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"]
 			}
 		}
@@ -177,7 +169,7 @@ components: _aws: {
 		AWS_SESSION_TOKEN: {
 			description: "The AWS session token. Used for AWS authentication when communicating with AWS services."
 			type: string: {
-				default: null
+				default:  null
 				examples: ["AQoEXAMPLEH4aoAH0gNCAPy...truncated...zrkuWJOgQs8IZZaIv2BXIa2R4Olgk"]
 			}
 		}
@@ -193,7 +185,7 @@ components: _aws: {
 	how_it_works: {
 		aws_authentication: {
 			title: "AWS authentication"
-			body:  """
+			body: """
 				Vector checks for AWS credentials in the following order:
 
 				1. The [`auth.access_key_id`](#auth.access_key_id) and
@@ -220,7 +212,7 @@ components: _aws: {
 			sub_sections: [
 				{
 					title: "Obtaining an access key"
-					body:  """
+					body: """
 						In general, we recommend using instance profiles/roles whenever possible. In
 						cases where this is not possible you can generate an AWS access key for any user
 						within your AWS account. AWS provides a [detailed guide](\(urls.aws_access_keys)) on

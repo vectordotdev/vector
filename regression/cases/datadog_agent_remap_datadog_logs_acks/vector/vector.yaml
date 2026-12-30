@@ -10,7 +10,6 @@ sources:
 
   datadog_agent:
     type: "datadog_agent"
-    acknowledgements: true
     address: "0.0.0.0:8282"
 
 ##
@@ -40,6 +39,8 @@ sinks:
   datadog_logs:
     type: "datadog_logs"
     inputs: ["parse_message"]
+    acknowledgements:
+      enabled: true
     endpoint: "http://localhost:8080"
     default_api_key: "DEADBEEF"
     healthcheck:

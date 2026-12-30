@@ -4,11 +4,11 @@ components: sinks: aws_cloudwatch_logs: components._aws & {
 	title: "AWS Cloudwatch Logs"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "batch"
 		service_providers: ["AWS"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -18,22 +18,21 @@ components: sinks: aws_cloudwatch_logs: components._aws & {
 		send: {
 			batch: {
 				enabled:      true
-				common:       false
 				max_bytes:    1048576
 				max_events:   10000
 				timeout_secs: 1.0
 			}
 			compression: {
-				enabled: true
-				default: "none"
+				enabled:    true
+				default:    "none"
 				algorithms: ["none", "gzip"]
-				levels: ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+				levels:     ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 			}
 			encoding: {
 				enabled: true
 				codec: {
 					enabled: true
-					enum: ["json", "text"]
+					enum:    ["json", "text"]
 				}
 			}
 			proxy: enabled: true
@@ -59,7 +58,7 @@ components: sinks: aws_cloudwatch_logs: components._aws & {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}
@@ -68,8 +67,7 @@ components: sinks: aws_cloudwatch_logs: components._aws & {
 
 	support: {
 		requirements: []
-		notices: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.aws_cloudwatch_logs.configuration & {
@@ -97,7 +95,7 @@ components: sinks: aws_cloudwatch_logs: components._aws & {
 					required_when: "[`create_missing_stream`](#create_missing_stream) is set to `true`"
 				},
 				{
-					_action: "DescribeLogGroups"
+					_action:      "DescribeLogGroups"
 					required_for: ["healthcheck"]
 				},
 				{

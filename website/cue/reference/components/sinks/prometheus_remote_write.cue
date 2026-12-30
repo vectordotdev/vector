@@ -4,11 +4,11 @@ components: sinks: prometheus_remote_write: {
 	title: "Prometheus Remote Write"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "beta"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "beta"
+		egress_method:     "batch"
 		service_providers: ["AWS"]
-		stateful: true
+		stateful:          true
 	}
 
 	features: {
@@ -21,7 +21,6 @@ components: sinks: prometheus_remote_write: {
 		send: {
 			batch: {
 				enabled:      true
-				common:       false
 				max_events:   1000
 				timeout_secs: 1.0
 			}
@@ -56,7 +55,7 @@ components: sinks: prometheus_remote_write: {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "optional"
+						ssl:       "optional"
 					}
 				}
 			}
@@ -75,7 +74,6 @@ components: sinks: prometheus_remote_write: {
 				as a way to protect against this.
 				""",
 		]
-		notices: []
 	}
 
 	configuration: generated.components.sinks.prometheus_remote_write.configuration
@@ -104,7 +102,7 @@ components: sinks: prometheus_remote_write: {
 		}
 		compression_schemes: {
 			title: "Compression schemes"
-			body:  """
+			body: """
 				Officially according to the [Prometheus Remote-Write specification](\(urls.prometheus_remote_write_spec)),
 				the only supported compression scheme is [Snappy](\(urls.snappy)). However,
 				there are a number of other implementations that do support other schemes. Thus

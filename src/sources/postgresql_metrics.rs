@@ -5,6 +5,7 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
+use vector_lib::internal_event::{emit, register};
 
 use chrono::{DateTime, Utc};
 use futures::{
@@ -58,16 +59,28 @@ macro_rules! tags {
 
 macro_rules! counter {
     ($value:expr_2021) => {
-        MetricValue::Counter {
-            value: $value as f64,
+        {
+            #[allow(
+                clippy::cast_precision_loss,
+                clippy::cast_lossless,
+                reason = "The metric macro accepts integer and floating-point counters; preserve their existing conversion. https://github.com/vectordotdev/vector/issues/23659"
+            )]
+            let value = $value as f64;
+            MetricValue::Counter { value }
         }
     };
 }
 
 macro_rules! gauge {
     ($value:expr_2021) => {
-        MetricValue::Gauge {
-            value: $value as f64,
+        {
+            #[allow(
+                clippy::cast_precision_loss,
+                clippy::cast_lossless,
+                reason = "The metric macro accepts integer and floating-point counters; preserve their existing conversion. https://github.com/vectordotdev/vector/issues/23659"
+            )]
+            let value = $value as f64;
+            MetricValue::Gauge { value }
         }
     };
 }
@@ -86,6 +99,8 @@ enum BuildError {
 enum ConnectError {
     #[snafu(display("failed to create tls connector: {}", source))]
     TlsFailed { source: ErrorStack },
+    #[snafu(display("failed to apply tls cipher policy: {}", source))]
+    CipherPolicyFailed { source: vector_lib::tls::TlsError },
     #[snafu(display("failed to connect ({}): {}", endpoint, source))]
     ConnectionFailed { source: PgError, endpoint: String },
     #[snafu(display("failed to get PostgreSQL version ({}): {}", endpoint, source))]
@@ -167,7 +182,6 @@ pub struct PostgresqlMetricsConfig {
     #[serde(default = "default_namespace")]
     namespace: String,
 
-    #[configurable(derived)]
     tls: Option<PostgresqlMetricsTlsConfig>,
 }
 
@@ -186,10 +200,12 @@ impl Default for PostgresqlMetricsConfig {
 
 impl_generate_config_from_default!(PostgresqlMetricsConfig);
 
+#[must_use]
 pub const fn default_scrape_interval_secs() -> Duration {
     Duration::from_secs(15)
 }
 
+#[must_use]
 pub fn default_namespace() -> String {
     "postgresql".to_owned()
 }
@@ -204,34 +220,37 @@ impl SourceConfig for PostgresqlMetricsConfig {
         );
         let namespace = Some(self.namespace.clone()).filter(|namespace| !namespace.is_empty());
 
-        let mut sources = try_join_all(self.endpoints.iter().map(|endpoint| {
-            PostgresqlMetrics::new(
-                endpoint.clone(),
-                datname_filter.clone(),
-                namespace.clone(),
-                self.tls.clone(),
-            )
-        }))
-        .await?;
+        let mut sources = self
+            .endpoints
+            .iter()
+            .map(|endpoint| {
+                PostgresqlMetrics::new(
+                    endpoint,
+                    datname_filter.clone(),
+                    namespace.clone(),
+                    self.tls.clone(),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         let duration = self.scrape_interval_secs;
         let shutdown = cx.shutdown;
-        Ok(Box::pin(async move {
+        Ok(crate::sources::source_with_error(async move {
             let mut interval = IntervalStream::new(time::interval(duration)).take_until(shutdown);
             while interval.next().await.is_some() {
                 let start = Instant::now();
-                let metrics = join_all(sources.iter_mut().map(|source| source.collect())).await;
-                emit!(CollectionCompleted {
+                let metrics = join_all(sources.iter_mut().map(PostgresqlMetrics::collect)).await;
+                emit(CollectionCompleted {
                     start,
-                    end: Instant::now()
+                    end: Instant::now(),
                 });
 
                 let metrics: Vec<Metric> = metrics.into_iter().flatten().collect();
                 let count = metrics.len();
 
-                if (cx.out.send_batch(metrics).await).is_err() {
-                    emit!(StreamClosedError { count });
-                    return Err(());
+                if let Err(error) = cx.out.send_batch(metrics).await {
+                    emit(StreamClosedError { count });
+                    return Err(error);
                 }
             }
 
@@ -280,35 +299,34 @@ impl PostgresqlClient {
 
     async fn build_client(&self) -> Result<(Client, usize), ConnectError> {
         // Create postgresql client
-        let client = match &self.tls_config {
-            Some(tls_config) => {
-                let mut builder =
-                    SslConnector::builder(SslMethod::tls_client()).context(TlsFailedSnafu)?;
-                builder
-                    .set_ca_file(tls_config.ca_file.clone())
-                    .context(TlsFailedSnafu)?;
-                let connector = MakeTlsConnector::new(builder.build());
+        let client = if let Some(tls_config) = &self.tls_config {
+            let mut builder =
+                SslConnector::builder(SslMethod::tls_client()).context(TlsFailedSnafu)?;
+            vector_lib::tls::apply_cipher_policy(&mut builder).context(CipherPolicyFailedSnafu)?;
+            builder
+                .set_ca_file(tls_config.ca_file.clone())
+                .context(TlsFailedSnafu)?;
+            let connector = MakeTlsConnector::new(builder.build());
 
-                let (client, connection) =
-                    self.config.connect(connector).await.with_context(|_| {
-                        ConnectionFailedSnafu {
-                            endpoint: &self.endpoint,
-                        }
+            let (client, connection) =
+                self.config
+                    .connect(connector)
+                    .await
+                    .with_context(|_| ConnectionFailedSnafu {
+                        endpoint: &self.endpoint,
                     })?;
-                crate::spawn_in_current_span(connection);
-                client
-            }
-            None => {
-                let (client, connection) =
-                    self.config
-                        .connect(NoTls)
-                        .await
-                        .with_context(|_| ConnectionFailedSnafu {
-                            endpoint: &self.endpoint,
-                        })?;
-                crate::spawn_in_current_span(connection);
-                client
-            }
+            crate::spawn_in_current_span(connection);
+            client
+        } else {
+            let (client, connection) =
+                self.config
+                    .connect(NoTls)
+                    .await
+                    .with_context(|_| ConnectionFailedSnafu {
+                        endpoint: &self.endpoint,
+                    })?;
+            crate::spawn_in_current_span(connection);
+            client
         };
 
         // Log version if required
@@ -387,7 +405,7 @@ impl DatnameFilter {
                 pg_stat_database_sql += " datname IS NULL";
             }
             // Exclude tracking objects not in database, precedence over include
-            (false, true) | (true, true) => {
+            (false | true, true) => {
                 pg_stat_database_sql += if match_sql.is_empty() {
                     " WHERE"
                 } else {
@@ -455,7 +473,7 @@ impl DatnameFilter {
     fn get_match_params(&self) -> Vec<&(dyn tokio_postgres::types::ToSql + Sync)> {
         let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
             Vec::with_capacity(self.match_params.len());
-        for item in self.match_params.iter() {
+        for item in &self.match_params {
             params.push(item);
         }
         params
@@ -496,8 +514,8 @@ struct PostgresqlMetrics {
 }
 
 impl PostgresqlMetrics {
-    async fn new(
-        endpoint: String,
+    fn new(
+        endpoint: &str,
         datname_filter: DatnameFilter,
         namespace: Option<String>,
         tls_config: Option<PostgresqlMetricsTlsConfig>,
@@ -533,7 +551,7 @@ impl PostgresqlMetrics {
             namespace,
             tags,
             datname_filter,
-            events_received: register!(EventsReceived),
+            events_received: register(EventsReceived),
         })
     }
 
@@ -543,7 +561,7 @@ impl PostgresqlMetrics {
                 iter::once(self.create_metric("up", gauge!(1.0), tags!(self.tags))).chain(metrics),
             ),
             Err(error) => {
-                emit!(PostgresqlMetricsCollectError {
+                emit(PostgresqlMetricsCollectError {
                     error,
                     endpoint: &self.endpoint,
                 });
@@ -582,7 +600,7 @@ impl PostgresqlMetrics {
                                 res.2 + size,
                             )
                         });
-                emit!(EndpointBytesReceived {
+                emit(EndpointBytesReceived {
                     byte_size: received_byte_size,
                     protocol: "tcp",
                     endpoint: &self.endpoint,
@@ -596,6 +614,10 @@ impl PostgresqlMetrics {
         }
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Splitting this source routine is deferred to keep the lint cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
+    )]
     async fn collect_pg_stat_database(
         &self,
         client: &Client,
@@ -609,7 +631,7 @@ impl PostgresqlMetrics {
 
         let mut metrics = Vec::with_capacity(20 * rows.len());
         let mut reader = RowReader::default();
-        for row in rows.iter() {
+        for row in &rows {
             let db = reader.read::<Option<&str>>(row, "datname")?.unwrap_or("");
 
             metrics.extend_from_slice(&[
@@ -689,7 +711,7 @@ impl PostgresqlMetrics {
                     tags!(self.tags, "db" => db),
                 ),
             ]);
-            if client_version >= 120000 {
+            if client_version >= 120_000 {
                 metrics.extend_from_slice(&[
                     self.create_metric(
                         "pg_stat_database_checksum_failures_total",
@@ -705,8 +727,7 @@ impl PostgresqlMetrics {
                         gauge!(
                             reader
                                 .read::<Option<DateTime<Utc>>>(row, "checksum_last_failure")?
-                                .map(|t| t.timestamp())
-                                .unwrap_or(0)
+                                .map_or(0, |t| t.timestamp())
                         ),
                         tags!(self.tags, "db" => db),
                     ),
@@ -728,8 +749,7 @@ impl PostgresqlMetrics {
                     gauge!(
                         reader
                             .read::<Option<DateTime<Utc>>>(row, "stats_reset")?
-                            .map(|t| t.timestamp())
-                            .unwrap_or(0)
+                            .map_or(0, |t| t.timestamp())
                     ),
                     tags!(self.tags, "db" => db),
                 ),
@@ -750,7 +770,7 @@ impl PostgresqlMetrics {
 
         let mut metrics = Vec::with_capacity(5 * rows.len());
         let mut reader = RowReader::default();
-        for row in rows.iter() {
+        for row in &rows {
             let db = reader.read::<&str>(row, "datname")?;
 
             metrics.extend_from_slice(&[
@@ -873,7 +893,7 @@ impl PostgresqlMetrics {
 struct RowReader(usize);
 
 impl RowReader {
-    pub fn read<'a, T: FromSql<'a> + ByteSizeOf>(
+    fn read<'a, T: FromSql<'a> + ByteSizeOf>(
         &mut self,
         row: &'a Row,
         key: &'static str,
@@ -883,7 +903,7 @@ impl RowReader {
         Ok(value)
     }
 
-    pub const fn into_inner(self) -> usize {
+    const fn into_inner(self) -> usize {
         self.0
     }
 }
@@ -918,12 +938,12 @@ fn config_to_endpoint(config: &Config) -> String {
         _ => {
             warn!("Unknown variant of \"SslMode\".");
         }
-    };
+    }
 
     // host
     for host in config.get_hosts() {
         match host {
-            Host::Tcp(host) => params.push(("host", host.to_string())),
+            Host::Tcp(host) => params.push(("host", host.clone())),
             #[cfg(unix)]
             Host::Unix(path) => params.push(("host", path.to_string_lossy().to_string())),
         }
@@ -954,7 +974,7 @@ fn config_to_endpoint(config: &Config) -> String {
     match config.get_target_session_attrs() {
         TargetSessionAttrs::Any => {} // default, ignore
         TargetSessionAttrs::ReadWrite => {
-            params.push(("target_session_attrs", "read-write".to_owned()))
+            params.push(("target_session_attrs", "read-write".to_owned()));
         }
         // non_exhaustive enum
         _ => {
@@ -1044,7 +1064,7 @@ mod integration_tests {
                 .await
                 .unwrap()
                 .await
-                .unwrap()
+                .unwrap();
             });
 
             let event = time::timeout(time::Duration::from_secs(3), recv.next())
@@ -1052,12 +1072,10 @@ mod integration_tests {
                 .expect("fetch metrics timeout")
                 .expect("failed to get metrics from a stream");
             let mut events = vec![event];
-            loop {
-                match time::timeout(time::Duration::from_millis(10), recv.next()).await {
-                    Ok(Some(event)) => events.push(event),
-                    Ok(None) => break,
-                    Err(_) => break,
-                }
+            while let Ok(Some(event)) =
+                time::timeout(time::Duration::from_millis(10), recv.next()).await
+            {
+                events.push(event);
             }
 
             assert!(events.len() > 1);
@@ -1066,7 +1084,7 @@ mod integration_tests {
             assert_eq!(
                 events
                     .iter()
-                    .map(|e| e.as_metric())
+                    .map(Event::as_metric)
                     .find(|e| e.name() == "up")
                     .unwrap()
                     .value(),
@@ -1167,7 +1185,7 @@ mod integration_tests {
 
     #[tokio::test]
     async fn test_host_exclude_databases_empty() {
-        test_postgresql_metrics(pg_url(), None, None, Some(vec!["".to_owned()])).await;
+        test_postgresql_metrics(pg_url(), None, None, Some(vec![String::new()])).await;
     }
 
     #[tokio::test]
@@ -1184,7 +1202,7 @@ mod integration_tests {
             let metric = event.into_metric();
 
             if let Some(db) = metric.tags().unwrap().get("db") {
-                assert!(db == "template1");
+                assert_eq!(db, "template1");
             }
         }
     }

@@ -85,7 +85,7 @@ releases: "0.47.0": {
 			contributors: ["tustvold"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			description: """
 				Zlib compression and decompression are now more efficient by using [zlib-rs](https://github.com/trifectatechfoundation/zlib-rs).
 				"""
@@ -177,7 +177,7 @@ releases: "0.47.0": {
 			contributors: ["esensar", "Quad9DNS"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			description: """
 				Reduce unnecessary buffer reallocation when using `framing.method = length_delimited` in sinks for significantly improved performance with large (more than 10MB) batches.
 				"""

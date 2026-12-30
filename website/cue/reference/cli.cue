@@ -10,17 +10,17 @@ _default_flags: {
 }
 
 cli: {
-	#Args: [Arg=string]: {
+	#Args: [string]~(Arg,_): {
 		description: !=""
 		required:    bool | *false
 		name:        Arg
 		type:        #ArgType
-		default?: string | [...string]
+		default?:    string | [...string]
 	}
 
 	#ArgType: "string" | "list"
 
-	#Commands: [Command=string]: {
+	#Commands: [string]~(Command,_): {
 		description:  !=""
 		name:         Command
 		example?:     string
@@ -30,7 +30,7 @@ cli: {
 		experimental: bool | *false
 	}
 
-	#Flags: [Flag=string]: {
+	#Flags: [string]~(Flag,_): {
 		flag:         "--\(Flag)"
 		description:  string
 		env_var?:     string
@@ -44,7 +44,7 @@ cli: {
 		_short: string
 	}
 
-	#Options: [Option=string]: {
+	#Options: [string]~(Option,_): {
 		option:       "--\(Option)"
 		default?:     string | int
 		description:  string
@@ -120,6 +120,17 @@ cli: {
 		"allow-empty-config": {
 			description: env_vars.VECTOR_ALLOW_EMPTY_CONFIG.description
 			env_var:     "VECTOR_ALLOW_EMPTY_CONFIG"
+		}
+		"dangerously-allow-env-var-interpolation": {
+			description: env_vars.VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION.description
+			env_var:     "VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION"
+		}
+	}
+
+	_core_flags: {
+		"dangerously-allow-env-var-interpolation": {
+			description: env_vars.VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION.description
+			env_var:     "VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION"
 		}
 	}
 
@@ -231,6 +242,7 @@ cli: {
 
 			example: "vector graph --config /etc/vector/vector.yaml | dot -Tsvg > graph.svg"
 
+			flags:   _default_flags & _core_flags
 			options: _core_options
 		}
 		"generate": {
@@ -288,6 +300,7 @@ cli: {
 				out the [unit testing documentation](\(urls.vector_unit_tests)).
 				"""
 
+			flags: _default_flags & _core_flags
 			options: {
 				"config-toml": {
 					description: env_vars.VECTOR_CONFIG_TOML.description
@@ -458,7 +471,7 @@ cli: {
 					_short:      "d"
 					description: "Fail validation on warnings"
 				}
-			}
+			} & _core_flags
 
 			options: {
 				"config-yaml": {
@@ -562,7 +575,7 @@ cli: {
 				default.
 				"""
 			type: string: {
-				default: null
+				default:  null
 				examples: ["/mnt/host/sys"]
 			}
 		}
@@ -761,15 +774,13 @@ cli: {
 				unit:    "bytes"
 			}
 		}
-		VECTOR_STRICT_ENV_VARS: {
+		VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION: {
 			description: """
-				Turn on strict mode for environment variable interpolation. When set, interpolation of a missing
-				environment variable in configuration files will cause an error instead of a warning, which will
-				result in a failure to load any such configuration file. This option is deprecated and will be
-				removed in a future version to remove the ability to downgrade missing environment variables to
-				warnings.
+				Allow interpolation of environment variables in configuration files. Environment variable
+				interpolation is disabled by default. Enabling this may expose environment secrets into your
+				Vector configuration.
 				"""
-			type: bool: default: true
+			type: bool: default: false
 		}
 	}
 

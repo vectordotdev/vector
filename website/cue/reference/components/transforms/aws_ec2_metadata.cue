@@ -40,7 +40,6 @@ components: transforms: aws_ec2_metadata: {
 				```
 				""",
 		]
-		notices: []
 		warnings: [
 			"""
 				Do not enable this transform if you are running Vector as an Aggregator, tags will be sourced from the Aggregator node's metadata server and not the client's.
@@ -78,9 +77,8 @@ components: transforms: aws_ec2_metadata: {
 			"account-id": {
 				description: "The `account-id` that launched the EC2 instance."
 				required:    false
-				common:      true
 				type: string: {
-					default: null
+					default:  null
 					examples: ["123456789"]
 				}
 			}

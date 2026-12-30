@@ -20,8 +20,7 @@ components: transforms: window: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	configuration: generated.components.transforms.window.configuration

@@ -4,11 +4,11 @@ components: sinks: sematext_metrics: {
 	title: "Sematext Metrics"
 
 	classes: {
-		delivery:    "at_least_once"
-		development: "stable"
+		delivery:          "at_least_once"
+		development:       "stable"
 		service_providers: ["Sematext"]
-		egress_method: "batch"
-		stateful:      true
+		egress_method:     "batch"
+		stateful:          true
 	}
 
 	features: {
@@ -18,7 +18,6 @@ components: sinks: sematext_metrics: {
 		send: {
 			batch: {
 				enabled:      true
-				common:       false
 				max_events:   20
 				timeout_secs: 1.0
 			}
@@ -44,7 +43,6 @@ components: sinks: sematext_metrics: {
 				with the `sematext_logs` sink.
 				""",
 		]
-		notices: []
 	}
 
 	configuration: generated.components.sinks.sematext_metrics.configuration

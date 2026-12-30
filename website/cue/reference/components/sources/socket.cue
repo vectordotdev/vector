@@ -6,11 +6,11 @@ components: sources: socket: {
 	title: "Socket"
 
 	classes: {
-		delivery: "best_effort"
+		delivery:         "best_effort"
 		deployment_roles: ["aggregator", "sidecar"]
-		development:   "stable"
-		egress_method: "stream"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	features: {
@@ -27,7 +27,7 @@ components: sources: socket: {
 					direction: "incoming"
 					port:      _port
 					protocols: ["tcp", "unix_datagram", "unix_stream", "udp"]
-					ssl: "optional"
+					ssl:       "optional"
 				}
 			}
 			receive_buffer_bytes: {
@@ -47,8 +47,7 @@ components: sources: socket: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	installation: {
@@ -80,10 +79,9 @@ components: sources: socket: {
 				port: {
 					description: "The peer source port."
 					required:    false
-					common:      true
 					type: uint: {
-						default: null
-						unit:    null
+						default:  null
+						unit:     null
 						examples: [2838]
 					}
 				}
@@ -107,7 +105,7 @@ components: sources: socket: {
 
 			configuration: {}
 
-			input: "\( _line )"
+			input: "\(_line)"
 			output: log: {
 				timestamp:   _values.current_timestamp
 				message:     _line

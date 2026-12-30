@@ -6,11 +6,11 @@ components: sources: logstash: {
 	title: "Logstash"
 
 	classes: {
-		delivery: "best_effort"
+		delivery:         "best_effort"
 		deployment_roles: ["sidecar", "aggregator"]
-		development:   "stable"
-		egress_method: "stream"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	features: {
@@ -28,7 +28,7 @@ components: sources: logstash: {
 					direction: "incoming"
 					port:      _port
 					protocols: ["tcp"]
-					ssl: "optional"
+					ssl:       "optional"
 				}
 			}
 			receive_buffer_bytes: {
@@ -42,8 +42,7 @@ components: sources: logstash: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	installation: {
@@ -94,7 +93,7 @@ components: sources: logstash: {
 
 	examples: [
 		{
-			title: "Logstash message from generator input"
+			title:         "Logstash message from generator input"
 			configuration: {}
 			input: """
 				Logstash input config:
@@ -120,7 +119,7 @@ components: sources: logstash: {
 			}
 		},
 		{
-			title: "Message from Elastic Beat Heartbeat agent"
+			title:         "Message from Elastic Beat Heartbeat agent"
 			configuration: {}
 			input: """
 				Heartbeat input config:
@@ -299,6 +298,20 @@ components: sources: logstash: {
 				Currently, this source will acknowledge events to the sender once the event has been sent to the next
 				component in the topology. In the future, this source will utilize Vector's support for end-to-end
 				acknowledgements.
+				"""
+		}
+
+		compressed_frames: {
+			title: "Compressed frame limits"
+			body: """
+				The Lumberjack/Beats protocol's compressed (`C`) frame type allows a sender to wrap other frames,
+				including data, JSON, and window-size frames, in a single compressed envelope. This source only
+				accepts a single layer of compression per frame: a compressed frame whose decompressed payload
+				itself contains another compressed frame is rejected as a decode error and the connection is
+				closed. No known Lumberjack/Beats client, such as Filebeat, ever emits more than one layer of
+				compression, so this does not affect interoperability with legitimate senders. The restriction
+				exists to prevent a malicious sender from nesting compressed frames arbitrarily deep to exhaust
+				the stack of the thread decoding the connection.
 				"""
 		}
 	}

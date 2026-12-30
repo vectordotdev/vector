@@ -2,12 +2,15 @@ use std::{
     io::{self, Cursor},
     path::Path,
     sync::Arc,
+    time::Duration,
 };
 
 use tokio::{
     fs::OpenOptions,
     io::{AsyncWriteExt, DuplexStream},
+    time::timeout,
 };
+use vector_common::finalization::Finalizable;
 
 use super::{
     Buffer, BufferReader, BufferWriter, DiskBufferConfigBuilder, Filesystem, Ledger,
@@ -16,7 +19,10 @@ use super::{
     record::RECORD_HEADER_LEN,
 };
 use crate::{
-    Bufferable, buffer_usage_data::BufferUsageHandle, encoding::FixedEncodable,
+    Bufferable,
+    buffer_usage_data::BufferUsageHandle,
+    encoding::FixedEncodable,
+    test::{acknowledge, with_temp_dir},
     variants::disk_v2::common::align16,
 };
 
@@ -24,16 +30,33 @@ type FilesystemUnderTest = ProductionFilesystem;
 
 mod acknowledgements;
 mod basic;
+mod filter_metrics;
 mod initialization;
 mod invariants;
 mod known_errors;
 mod model;
 mod record;
 mod size_limits;
+mod split_records;
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "Test files implement the async production interface"
+)]
 impl AsyncFile for DuplexStream {
     async fn metadata(&self) -> io::Result<Metadata> {
         Ok(Metadata { len: 0 })
+    }
+
+    async fn truncate(&self, size: u64) -> io::Result<()> {
+        if size == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot extend a file through the truncation API",
+            ))
+        }
     }
 
     async fn sync_all(&self) -> io::Result<()> {
@@ -41,9 +64,26 @@ impl AsyncFile for DuplexStream {
     }
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "Test files implement the async production interface"
+)]
 impl AsyncFile for Cursor<Vec<u8>> {
     async fn metadata(&self) -> io::Result<Metadata> {
-        Ok(Metadata { len: 0 })
+        Ok(Metadata {
+            len: u64::try_from(self.get_ref().len()).expect("cursor length should fit in u64"),
+        })
+    }
+
+    async fn truncate(&self, size: u64) -> io::Result<()> {
+        if size > self.metadata().await?.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot extend a file through the truncation API",
+            ));
+        }
+
+        Ok(())
     }
 
     async fn sync_all(&self) -> io::Result<()> {
@@ -117,16 +157,14 @@ macro_rules! assert_reader_writer_v2_file_positions {
         assert_eq!(
             u16::try_from($reader).expect("Reader value is out of range"),
             reader,
-            "expected reader file ID of {}, got {} instead",
-            ($reader),
-            reader
+            "expected reader file ID of {}, got {reader} instead",
+            ($reader)
         );
         assert_eq!(
             u16::try_from($writer).expect("Writer value is out of range"),
             writer,
-            "expected writer file ID of {}, got {} instead",
-            ($writer),
-            writer
+            "expected writer file ID of {}, got {writer} instead",
+            ($writer)
         );
     }};
 }
@@ -138,13 +176,13 @@ macro_rules! assert_reader_last_writer_next_positions {
         let writer_actual = $ledger.state().get_next_writer_record_id();
         assert_eq!(
             $reader_expected, reader_actual,
-            "expected reader last read record ID of {}, got {} instead",
-            $reader_expected, reader_actual,
+            "expected reader last read record ID of {}, got {reader_actual} instead",
+            $reader_expected,
         );
         assert_eq!(
             $writer_expected, writer_actual,
-            "expected writer next record ID of {}, got {} instead",
-            $writer_expected, writer_actual,
+            "expected writer next record ID of {}, got {writer_actual} instead",
+            $writer_expected,
         );
     }};
 }
@@ -247,6 +285,7 @@ pub(crate) async fn create_buffer_v2_with_data_file_count_limit<P, R>(
     BufferWriter<R, FilesystemUnderTest>,
     BufferReader<R, FilesystemUnderTest>,
     Arc<Ledger<FilesystemUnderTest>>,
+    BufferUsageHandle,
 )
 where
     P: AsRef<Path>,
@@ -277,20 +316,22 @@ where
         .build()
         .expect("creating buffer should not fail");
     let usage_handle = BufferUsageHandle::noop();
-
-    Buffer::from_config_inner(config, usage_handle)
+    let (writer, reader, ledger) = Buffer::from_config_inner(config, usage_handle.clone())
         .await
-        .expect("should not fail to create buffer")
+        .expect("should not fail to create buffer");
+    (writer, reader, ledger, usage_handle)
 }
 
-/// Creates a disk v2 buffer with the specified maximum record size.
-pub(crate) async fn create_buffer_v2_with_max_record_size<P, R>(
+/// Creates a disk v2 buffer with the specified maximum record size, but returns a handle to the
+/// buffer usage tracker.
+pub(crate) async fn create_buffer_v2_with_max_record_size_and_usage<P, R>(
     data_dir: P,
     max_record_size: usize,
 ) -> (
     BufferWriter<R, FilesystemUnderTest>,
     BufferReader<R, FilesystemUnderTest>,
     Arc<Ledger<FilesystemUnderTest>>,
+    BufferUsageHandle,
 )
 where
     P: AsRef<Path>,
@@ -301,10 +342,10 @@ where
         .build()
         .expect("creating buffer should not fail");
     let usage_handle = BufferUsageHandle::noop();
-
-    Buffer::from_config_inner(config, usage_handle)
+    let (writer, reader, ledger) = Buffer::from_config_inner(config, usage_handle.clone())
         .await
-        .expect("should not fail to create buffer")
+        .expect("should not fail to create buffer");
+    (writer, reader, ledger, usage_handle)
 }
 
 /// Creates a disk v2 buffer with the specified maximum data file size.
@@ -401,6 +442,32 @@ where
         .expect("read should produce a record")
 }
 
+/// Reopens the buffer once every other handle releases `ledger`, and returns the records it replays.
+pub(crate) async fn reopen_and_drain<R: Bufferable + Finalizable>(
+    dir: &Path,
+    ledger: Arc<Ledger<FilesystemUnderTest>>,
+) -> Vec<R> {
+    // The finalizer task owns the ledger until its queued notifications have drained.
+    timeout(Duration::from_secs(1), async {
+        while Arc::strong_count(&ledger) != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(ledger);
+
+    let (mut writer, mut reader, _) = create_default_buffer_v2::<_, R>(dir).await;
+    writer.close();
+    let mut replayed = Vec::new();
+    while let Some(mut record) = read_next(&mut reader).await {
+        acknowledge(record.take_finalizers()).await;
+        replayed.push(record);
+    }
+    reader.finish().await.unwrap();
+    replayed
+}
+
 pub(crate) async fn set_file_length<P: AsRef<Path>>(
     path: P,
     initial_len: u64,
@@ -424,4 +491,83 @@ pub(crate) async fn set_file_length<P: AsRef<Path>>(
     drop(file);
 
     Ok(())
+}
+
+#[tokio::test]
+async fn async_file_truncate_rejects_extension() {
+    crate::test::with_temp_dir(|dir| {
+        let path = dir.join("truncate-test");
+
+        async move {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(path)
+                .await
+                .expect("file should open");
+            file.write_all(b"test").await.expect("write should succeed");
+            file.flush().await.expect("flush should succeed");
+
+            file.truncate(2).await.expect("truncation should succeed");
+            assert_eq!(
+                file.metadata().await.expect("metadata should load").len(),
+                2
+            );
+
+            let error = file.truncate(3).await.expect_err("extension should fail");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                file.metadata().await.expect("metadata should load").len(),
+                2
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn production_filesystem_truncates_with_append_handle_open() {
+    with_temp_dir(|dir| {
+        let path = dir.join("truncate-with-append-handle");
+
+        async move {
+            let filesystem = ProductionFilesystem;
+            filesystem
+                .truncate_file(&path, 0)
+                .await
+                .expect("truncating a missing file to zero should create it");
+            let mut append_file = filesystem
+                .open_file_writable(&path)
+                .await
+                .expect("opening append file should succeed");
+            append_file
+                .write_all(b"abcdef")
+                .await
+                .expect("initial write should succeed");
+            append_file.flush().await.expect("flush should succeed");
+
+            filesystem
+                .truncate_file(&path, 2)
+                .await
+                .expect("truncation should succeed");
+
+            append_file
+                .write_all(b"z")
+                .await
+                .expect("append after truncation should succeed");
+            append_file.flush().await.expect("flush should succeed");
+            drop(append_file);
+
+            assert_eq!(
+                b"abz",
+                tokio::fs::read(path)
+                    .await
+                    .expect("reading truncated file should succeed")
+                    .as_slice()
+            );
+        }
+    })
+    .await;
 }

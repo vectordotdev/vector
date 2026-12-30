@@ -4,11 +4,11 @@ components: sources: exec: {
 	title: "Exec"
 
 	classes: {
-		delivery: "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["sidecar"]
-		development:   "stable"
-		egress_method: "stream"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	features: {
@@ -30,8 +30,7 @@ components: sources: exec: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	installation: {
@@ -48,11 +47,10 @@ components: sources: exec: {
 				message:   fields._raw_line
 				timestamp: fields._current_timestamp
 				data_stream: {
-					common:      true
 					description: "The data stream from which the event originated."
 					required:    false
 					type: string: {
-						default: null
+						default:  null
 						examples: ["stdout", "stderr"]
 					}
 				}
@@ -61,7 +59,7 @@ components: sources: exec: {
 					required:    true
 					type: uint: {
 						examples: [60085, 668]
-						unit: null
+						unit:     null
 					}
 				}
 				command: {
@@ -92,11 +90,11 @@ components: sources: exec: {
 
 	examples: [
 		{
-			_line:      "64 bytes from 127.0.0.1: icmp_seq=0 ttl=64 time=0.060 ms"
-			_timestamp: "2020-03-13T20:45:38.119Z"
-			title:      "Exec line"
+			_line:         "64 bytes from 127.0.0.1: icmp_seq=0 ttl=64 time=0.060 ms"
+			_timestamp:    "2020-03-13T20:45:38.119Z"
+			title:         "Exec line"
 			configuration: {}
-			input: _line
+			input:         _line
 			output: log: {
 				data_stream: "stdout"
 				pid:         5678

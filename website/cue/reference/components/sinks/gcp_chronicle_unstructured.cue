@@ -4,11 +4,11 @@ components: sinks: gcp_chronicle_unstructured: {
 	title: "GCP Chronicle Unstructured"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "beta"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "beta"
+		egress_method:     "batch"
 		service_providers: ["GCP"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -18,7 +18,6 @@ components: sinks: gcp_chronicle_unstructured: {
 		send: {
 			batch: {
 				enabled:      true
-				common:       false
 				max_bytes:    10_000_000
 				timeout_secs: 300.0
 			}
@@ -28,7 +27,7 @@ components: sinks: gcp_chronicle_unstructured: {
 				codec: {
 					enabled: true
 					framing: true
-					enum: ["json", "text"]
+					enum:    ["json", "text"]
 				}
 			}
 			proxy: enabled: true
@@ -55,7 +54,7 @@ components: sinks: gcp_chronicle_unstructured: {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}
@@ -64,8 +63,7 @@ components: sinks: gcp_chronicle_unstructured: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.gcp_chronicle_unstructured.configuration
