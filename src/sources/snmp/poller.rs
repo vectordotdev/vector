@@ -135,7 +135,7 @@ pub(super) struct PollOutcome {
 }
 
 impl PollOutcome {
-    fn record_response(&mut self, response: &Response) {
+    const fn record_response(&mut self, response: &Response) {
         self.reachable = true;
         self.bytes += response.bytes;
     }

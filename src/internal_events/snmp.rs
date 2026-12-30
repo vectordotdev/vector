@@ -5,13 +5,14 @@ use vector_lib::{
 };
 
 #[derive(Debug, NamedInternalEvent)]
-pub struct SnmpEventsReceived<'a> {
+pub(crate) struct SnmpEventsReceived<'a> {
     pub byte_size: JsonSize,
     pub count: usize,
     pub endpoint: &'a str,
 }
 
 impl InternalEvent for SnmpEventsReceived<'_> {
+    // ## skip check-duplicate-events ##
     fn emit(self) {
         trace!(
             message = "Events received.",
@@ -33,7 +34,7 @@ impl InternalEvent for SnmpEventsReceived<'_> {
 }
 
 #[derive(Debug, NamedInternalEvent)]
-pub struct SnmpRequestError<'a, E> {
+pub(crate) struct SnmpRequestError<'a, E> {
     pub error: &'a E,
     pub endpoint: &'a str,
 }
@@ -58,7 +59,7 @@ impl<E: std::fmt::Display> InternalEvent for SnmpRequestError<'_, E> {
 }
 
 #[derive(Debug, NamedInternalEvent)]
-pub struct SnmpValueError<'a> {
+pub(crate) struct SnmpValueError<'a> {
     pub field: &'a str,
     pub reason: &'a str,
     pub endpoint: &'a str,

@@ -26,7 +26,7 @@ components: sources: snmp: {
 						}
 						direction: "outgoing"
 						protocols: ["udp"]
-						ssl: "disabled"
+						ssl:       "disabled"
 					}
 				}
 			}
@@ -52,7 +52,7 @@ components: sources: snmp: {
 	how_it_works: {
 		polling: {
 			title: "Polling"
-			body:  """
+			body: """
 				The source polls every endpoint on its own timer, once per scrape interval, so a slow
 				or unreachable agent does not delay the others. If a poll takes longer than the
 				interval, the next one starts at the following multiple of the interval.
@@ -70,7 +70,7 @@ components: sources: snmp: {
 		}
 		metric_names: {
 			title: "Metric names and tags"
-			body:  """
+			body: """
 				A scalar field produces a metric named after the field. A table column produces a
 				metric named after the table and the column, joined with an underscore, such as
 				`interface_in_octets`. Every metric uses the configured `namespace`.
@@ -83,7 +83,7 @@ components: sources: snmp: {
 		}
 		value_types: {
 			title: "Value types"
-			body:  """
+			body: """
 				`Counter32` and `Counter64` values become counters. `Integer`, `Gauge32`,
 				`Unsigned32`, and `TimeTicks` values become gauges. Set `metric_type` to override
 				this.
@@ -107,7 +107,7 @@ components: sources: snmp: {
 				endpoint: {
 					description: "The endpoint of the agent, as configured. The tag name is set by `endpoint_tag`."
 					required:    false
-					examples: ["udp://192.168.1.1:161"]
+					examples:    ["udp://192.168.1.1:161"]
 				}
 			}
 		}

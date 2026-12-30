@@ -107,6 +107,7 @@ pub struct SnmpConfig {
     /// Fields marked as tags are added to every scalar metric from the same agent, and to table
     /// metrics that list them in `inherit_tags`.
     #[serde(default)]
+    #[configurable(required_one_of = "fields_or_tables")]
     pub fields: Vec<FieldConfig>,
 
     /// Tables to walk.
@@ -114,6 +115,7 @@ pub struct SnmpConfig {
     /// Each table row produces one metric per non-tag column. Metric names are the table name and
     /// the column name joined with an underscore.
     #[serde(default)]
+    #[configurable(required_one_of = "fields_or_tables")]
     pub tables: Vec<TableConfig>,
 }
 
@@ -288,9 +290,9 @@ pub struct FieldConfig {
 
     /// A factor that the value is multiplied by after any conversion.
     ///
-    /// Use it for agents that report values in scaled units, such as tenths of a degree.
+    /// Use it for agents that report values in scaled units, such as hundredths of a second.
     /// Not allowed for tags.
-    #[configurable(metadata(docs::examples = 0.1))]
+    #[configurable(metadata(docs::examples = 0.01))]
     pub scale: Option<f64>,
 
     /// Overrides the metric type derived from the SNMP type.

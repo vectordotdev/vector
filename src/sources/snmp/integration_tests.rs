@@ -292,7 +292,7 @@ async fn assert_unreachable(config: SnmpConfig) {
     let events =
         run_and_assert_source_error(config, Duration::from_secs(3), &COMPONENT_ERROR_TAGS).await;
 
-    assert!(!events.is_empty());
+    assert_ne!(events, [] as [Event; 0]);
     for event in events {
         let metric = event.into_metric();
         assert_eq!(metric.name(), "up");

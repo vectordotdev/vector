@@ -709,7 +709,7 @@ async fn reports_unreachable_agent() {
     let events =
         run_and_assert_source_error(config, Duration::from_secs(1), &COMPONENT_ERROR_TAGS).await;
 
-    assert!(!events.is_empty());
+    assert_ne!(events, [] as [Event; 0]);
     for event in &events {
         let metric = event.as_metric();
         assert_eq!(metric.name(), "up");
@@ -762,7 +762,7 @@ tables:
     let events =
         run_and_assert_source_error(config, Duration::from_secs(1), &COMPONENT_ERROR_TAGS).await;
 
-    assert!(!events.is_empty());
+    assert_ne!(events, [] as [Event; 0]);
     for event in &events {
         let metric = event.as_metric();
         assert_eq!(metric.name(), "up");

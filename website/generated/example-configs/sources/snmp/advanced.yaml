@@ -1,0 +1,19 @@
+sources:
+  my_source_id:
+    type: snmp
+    community: public
+    endpoint_tag: endpoint
+    endpoints:
+      - udp://192.168.1.1:161
+    fields:
+      - name: uptime
+        oid: 1.3.6.1.2.1.1.3.0
+        scale: 0.01
+    max_repetitions: 10
+    namespace: snmp
+    retries: 3
+    scrape_interval_secs: 15
+    scrape_timeout_secs: 5.0
+    tags:
+      site: dc1
+    version: v2c
