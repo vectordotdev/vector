@@ -2,7 +2,8 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fmt, iter,
+    fmt, io, iter,
+    net::SocketAddr,
     time::Duration,
 };
 
@@ -11,9 +12,9 @@ use itertools::Itertools as _;
 use snafu::Snafu;
 use snmp2::{
     AsyncSession, Oid,
-    snmp::{ERRSTATUS_NOERROR, ERRSTATUS_NOSUCHNAME},
+    snmp::{ERRSTATUS_NOERROR, ERRSTATUS_NOSUCHNAME, ERRSTATUS_TOOBIG},
 };
-use tokio::time::timeout;
+use tokio::{net::lookup_host, time::timeout};
 use vector_lib::sensitive_string::SensitiveString;
 
 use super::{
@@ -26,6 +27,9 @@ use crate::event::metric::{Metric, MetricKind, MetricTags, MetricValue};
 ///
 /// Many agents reject or truncate large requests, so scalar fields are fetched in chunks.
 const MAX_OIDS_PER_GET: usize = 32;
+
+/// Name of the gauge that shows whether an agent responded.
+pub(super) const UP_METRIC: &str = "up";
 
 /// Connection and protocol settings shared by all agents of a source.
 #[derive(Clone)]
@@ -180,6 +184,10 @@ pub(super) struct Agent {
     settings: SessionSettings,
     session: Option<AsyncSession>,
     next_request_id: i32,
+    /// The address used by the latest session.
+    address: Option<SocketAddr>,
+    /// Whether `address` has responded and should be used again for the next session.
+    address_responds: bool,
 }
 
 impl Agent {
@@ -196,6 +204,8 @@ impl Agent {
             settings,
             session: None,
             next_request_id: 1,
+            address: None,
+            address_responds: false,
         }
     }
 
@@ -256,12 +266,21 @@ impl Agent {
     async fn fetch_scalars(&mut self, plan: &PollPlan, outcome: &mut PollOutcome) -> Scalars {
         let mut scalars = Scalars::default();
         let oids: Vec<NumericOid> = plan.fields.iter().map(|field| field.oid.clone()).collect();
-        for chunk in oids.chunks(MAX_OIDS_PER_GET) {
-            match self.get(chunk.to_vec(), outcome).await {
+        let mut batches: Vec<&[NumericOid]> = oids.chunks(MAX_OIDS_PER_GET).rev().collect();
+        while let Some(batch) = batches.pop() {
+            match self.get(batch.to_vec(), outcome).await {
                 Ok(values) => scalars.values.extend(values),
+                // The response does not fit in one message, so ask for less at a time.
+                Err(PollError::ErrorStatus {
+                    status: ERRSTATUS_TOOBIG,
+                    ..
+                }) if batch.len() > 1 => {
+                    let (first, second) = batch.split_at(batch.len() / 2);
+                    batches.extend([second, first]);
+                }
                 Err(error) => {
                     outcome.record_failure(error);
-                    scalars.failed.extend(chunk.iter().cloned());
+                    scalars.failed.extend(batch.iter().cloned());
                 }
             }
             if outcome.unresponsive {
@@ -422,7 +441,10 @@ impl Agent {
         let mut resynced = false;
         loop {
             let error = match self.attempt(&request).await {
-                Ok(response) => return Ok(response),
+                Ok(response) => {
+                    self.address_responds = true;
+                    return Ok(response);
+                }
                 Err(error) => error,
             };
             // Resynchronizing is a normal part of SNMPv3, so it does not use up a retry. It is
@@ -436,6 +458,8 @@ impl Agent {
             self.session = None;
             resynced = false;
             if retries_left == 0 {
+                // The host may have moved to another of its addresses.
+                self.address_responds = false;
                 return Err(error);
             }
             retries_left -= 1;
@@ -481,7 +505,15 @@ impl Agent {
 
     async fn session(&mut self) -> Result<&mut AsyncSession, PollError> {
         if self.session.is_none() {
-            let destination = (self.host.as_str(), self.port);
+            let addresses: Vec<_> = lookup_host((self.host.as_str(), self.port))
+                .await
+                .map_err(|source| PollError::Connect { source })?
+                .collect();
+            let destination = select_address(&addresses, self.address, self.address_responds)
+                .ok_or_else(|| PollError::Connect {
+                    source: io::Error::new(io::ErrorKind::NotFound, "host has no addresses"),
+                })?;
+            self.address = Some(destination);
             let community = self.settings.community.inner().as_bytes();
             let request_id = self.next_request_id;
             // Start each new session at a different request ID, so a stale datagram addressed to a
@@ -508,6 +540,26 @@ impl Agent {
         }
         Ok(self.session.as_mut().expect("session was just created"))
     }
+}
+
+/// Picks the address for a new session.
+///
+/// A host can have addresses that the agent does not listen on, such as an IPv6 address for an
+/// IPv4-only agent. An address that responds is kept, otherwise the next one is tried.
+fn select_address(
+    addresses: &[SocketAddr],
+    current: Option<SocketAddr>,
+    responds: bool,
+) -> Option<SocketAddr> {
+    let position = addresses
+        .iter()
+        .position(|address| Some(*address) == current);
+    match position {
+        Some(position) if responds => addresses.get(position),
+        Some(position) => addresses.get(position + 1).or_else(|| addresses.first()),
+        None => addresses.first(),
+    }
+    .copied()
 }
 
 /// Splits the scalar fields into tags and named metric values.
@@ -611,7 +663,7 @@ impl MetricBuilder<'_> {
     /// The `up` gauge, reporting whether the agent responded during this poll.
     fn up(&self, reachable: bool) -> Metric {
         self.metric(
-            "up".to_string(),
+            UP_METRIC.to_string(),
             MetricValue::Gauge {
                 value: if reachable { 1.0 } else { 0.0 },
             },
@@ -640,6 +692,21 @@ mod tests {
             Ok(Resolved::Value(value)) => value,
             _ => panic!("expected a metric value"),
         }
+    }
+
+    #[test]
+    fn selects_addresses() {
+        let [first, second, other] =
+            ["[::1]:161", "127.0.0.1:161", "10.0.0.1:161"].map(|a| a.parse().unwrap());
+        let addresses = [first, second];
+
+        assert_eq!(select_address(&addresses, None, false), Some(first));
+        assert_eq!(select_address(&addresses, Some(first), true), Some(first));
+        assert_eq!(select_address(&addresses, Some(first), false), Some(second));
+        assert_eq!(select_address(&addresses, Some(second), false), Some(first));
+        // The host no longer resolves to the address that was in use.
+        assert_eq!(select_address(&addresses, Some(other), true), Some(first));
+        assert_eq!(select_address(&[], None, false), None);
     }
 
     #[test]

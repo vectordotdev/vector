@@ -3,43 +3,33 @@ package metadata
 _schemaDefinitions: "vector::sources::snmp::config::FieldConfig": object: options: {
 	conversion: {
 		description: """
-			Converts the value before it is used.
+			How to convert the value.
 
-			Without a conversion, octet strings that are printable UTF-8 text are used as is, and any
-			other octet strings are hex-encoded.
+			By default, text is used as is, and binary data is hex-encoded.
 			"""
 		required: false
 		type: string: enum: {
-			float: "Parses text as a floating-point number. Values that are already numbers are unchanged."
-			hwaddr: """
-				Formats an octet string as a colon-separated hardware address, such as
-				`00:1a:2b:3c:4d:5e`. An empty octet string produces no tag. Only allowed for tags.
-				"""
-			int: """
-				Parses text as a number and truncates it to an integer. Values that are already integers are
-				unchanged.
-				"""
-			ipaddr: """
-				Formats a 4-byte or 16-byte octet string as an IPv4 or IPv6 address.
-				An empty octet string produces no tag. Only allowed for tags.
-				"""
+			float:  "Converts text to a decimal number."
+			hwaddr: "Formats binary data as a MAC address, such as `00:1a:2b:3c:4d:5e`. Only allowed for tags."
+			int:    "Converts text to a whole number, dropping any fraction."
+			ipaddr: "Formats binary data as an IPv4 or IPv6 address. Only allowed for tags."
 		}
 	}
 	is_tag: {
-		description: "Whether the value is used as a tag instead of being emitted as a metric."
+		description: "Whether to use the value as a tag instead of a metric."
 		required:    false
 		type: bool: default: false
 	}
 	metric_type: {
 		description: """
-			Overrides the metric type derived from the SNMP type.
+			The type of metric to emit.
 
-			By default, `Counter32` and `Counter64` values become counters and all other numeric values
-			become gauges. Not allowed for tags.
+			By default, SNMP counters become counters, and all other numbers become gauges. Not allowed for
+			tags.
 			"""
 		required: false
 		type: string: enum: {
-			counter: "A monotonically increasing counter."
+			counter: "A counter, for values that only increase."
 			gauge:   "A gauge."
 		}
 	}
@@ -47,7 +37,7 @@ _schemaDefinitions: "vector::sources::snmp::config::FieldConfig": object: option
 		description: """
 			The name of the metric or tag.
 
-			For table columns, the metric name is prefixed with the table name.
+			Metrics from a table column also start with the table name, such as `interface_in_octets`.
 			"""
 		required: true
 		type: string: examples: [
@@ -56,21 +46,19 @@ _schemaDefinitions: "vector::sources::snmp::config::FieldConfig": object: option
 	}
 	oid: {
 		description: """
-			The object identifier in dotted numeric form.
+			The numeric OID of the value.
 
-			For scalar fields, this is the full OID of the instance, usually ending in `.0`.
-			For table columns, this is the OID of the column, and each row's index is the remainder
-			of the OIDs returned by the walk.
+			For a single value, use the full OID, which usually ends in `.0`. For a table column, use the
+			OID of the column.
 			"""
 		required: true
 		type: string: examples: ["1.3.6.1.2.1.1.3.0"]
 	}
 	scale: {
 		description: """
-			A factor that the value is multiplied by after any conversion.
+			A number to multiply the value by.
 
-			Use it for agents that report values in scaled units, such as hundredths of a second.
-			Not allowed for tags.
+			For example, use `0.01` to convert hundredths of a second to seconds. Not allowed for tags.
 			"""
 		required: false
 		type: float: examples: [

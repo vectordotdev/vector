@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
+use itertools::Itertools as _;
 use serde_with::serde_as;
 use snafu::Snafu;
 use vector_lib::{
@@ -10,7 +11,7 @@ use vector_lib::{
 
 use super::{
     convert::NumericOid,
-    poller::{Agent, PlannedField, PlannedTable, PollPlan, SessionSettings},
+    poller::{Agent, PlannedField, PlannedTable, PollPlan, SessionSettings, UP_METRIC},
 };
 use crate::config::{SourceConfig, SourceContext, SourceOutput};
 
@@ -69,6 +70,8 @@ pub struct SnmpConfig {
     #[serde(default = "default_max_repetitions")]
     pub max_repetitions: u32,
 
+    /// Security settings for SNMP `v3`.
+    ///
     /// Required when `version` is `v3`. Not allowed with other versions.
     pub usm: Option<UsmConfig>,
 
@@ -416,6 +419,11 @@ pub(super) enum BuildError {
     #[snafu(display("At least one endpoint must be configured."))]
     NoEndpoints,
 
+    #[snafu(display(
+        "The tag {tag:?} is already used for the endpoint. Rename the tag or set `endpoint_tag`."
+    ))]
+    EndpointTagConflict { tag: String },
+
     #[snafu(display("Invalid endpoint {endpoint:?}: {reason}"))]
     InvalidEndpoint { endpoint: String, reason: String },
 
@@ -525,7 +533,15 @@ impl SnmpConfig {
             .fields
             .iter()
             .enumerate()
-            .map(|(i, field)| plan_field(field, &format!("fields[{i}]")))
+            .map(|(i, field)| {
+                if !field.is_tag && field.name == UP_METRIC {
+                    return Err(BuildError::InvalidField {
+                        path: format!("fields[{i}].name"),
+                        reason: format!("`{UP_METRIC}` is reserved for the reachability metric"),
+                    });
+                }
+                plan_field(field, &format!("fields[{i}]"))
+            })
             .collect::<Result<Vec<_>, _>>()?;
 
         let scalar_tags: Vec<&str> = self
@@ -579,9 +595,21 @@ impl SnmpConfig {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
+        // Overwriting the endpoint tag would merge the metrics of different devices.
+        let endpoint_tag = Some(self.endpoint_tag.clone()).filter(|tag| !tag.is_empty());
+        if let Some(tag) = &endpoint_tag {
+            let mut table_tags = tables.iter().flat_map(|table| {
+                let columns = table.columns.iter().filter(|column| column.is_tag);
+                columns.map(|column| &column.name).chain(&table.index_tag)
+            });
+            if scalar_tags.contains(&tag.as_str()) || table_tags.contains(tag) {
+                return Err(BuildError::EndpointTagConflict { tag: tag.clone() });
+            }
+        }
+
         Ok(PollPlan {
             namespace: Some(self.namespace.clone()).filter(|ns| !ns.is_empty()),
-            endpoint_tag: Some(self.endpoint_tag.clone()).filter(|tag| !tag.is_empty()),
+            endpoint_tag,
             static_tags: self.tags.clone(),
             fields,
             tables,
@@ -753,6 +781,17 @@ impl From<KeyExtension> for snmp2::v3::KeyExtension {
 /// Endpoints are parsed as URIs, like the addresses of other UDP components. Accepted forms are
 /// `host`, `host:port`, `[v6]` and `[v6]:port`, each optionally prefixed with `udp://`.
 pub(super) fn parse_endpoint(endpoint: &str) -> Result<(String, u16), BuildError> {
+    // SNMP URLs (RFC 4088) carry the community before `@`. Reject it instead of ignoring it, so
+    // nobody polls with a different community than they think. This comes first and leaves out the
+    // endpoint, so that no error can reveal the community.
+    if endpoint.contains('@') {
+        return Err(BuildError::InvalidEndpoint {
+            endpoint: "<redacted>".to_string(),
+            reason: "credentials are not allowed in endpoints, set `community` or `usm` instead"
+                .to_string(),
+        });
+    }
+
     let invalid = |reason: &str| BuildError::InvalidEndpoint {
         endpoint: endpoint.to_string(),
         reason: reason.to_string(),
@@ -770,16 +809,6 @@ pub(super) fn parse_endpoint(endpoint: &str) -> Result<(String, u16), BuildError
     }
     if !matches!(uri.path(), "" | "/") || uri.query().is_some() {
         return Err(invalid("paths and query strings are not supported"));
-    }
-    // SNMP URLs (RFC 4088) carry the community before `@`. Reject it instead of ignoring it, so
-    // nobody polls with a different community than they think.
-    if uri
-        .authority()
-        .is_some_and(|authority| authority.as_str().contains('@'))
-    {
-        return Err(invalid(
-            "credentials are not allowed in endpoints, set `community` or `usm` instead",
-        ));
     }
     let host = uri
         .host()

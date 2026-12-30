@@ -69,7 +69,7 @@ components: sources: snmp: {
 				]
 				tables: [
 					{
-						name: "interface"
+						name:         "interface"
 						inherit_tags: ["sys_name"]
 						columns: [
 							{
@@ -119,7 +119,7 @@ components: sources: snmp: {
 						name:      "up"
 						namespace: "snmp"
 						tags: endpoint: "udp://192.168.1.1:161"
-						gauge: value: 1.0
+						gauge: value:   1.0
 					}
 				},
 			]

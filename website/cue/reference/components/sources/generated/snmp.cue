@@ -3,9 +3,9 @@ package metadata
 generated: components: sources: snmp: configuration: {
 	community: {
 		description: """
-			The community string used to authenticate with the agents.
+			The community string to use with SNMP `v1` and `v2c`.
 
-			Only allowed with SNMP versions `v1` and `v2c`. By default, `public` is used.
+			Defaults to `public`. Not allowed with `v3`.
 			"""
 		required: false
 		type: string: examples: [
@@ -14,9 +14,9 @@ generated: components: sources: snmp: configuration: {
 	}
 	endpoint_tag: {
 		description: """
-			The name of the tag that holds the endpoint of the polled agent.
+			The name of the tag that shows which device a metric came from.
 
-			The tag value is the endpoint exactly as configured. If set to an empty string, the tag is
+			The tag value is the endpoint, as written in `endpoints`. If set to an empty string, the tag is
 			not added.
 			"""
 		required: false
@@ -24,28 +24,20 @@ generated: components: sources: snmp: configuration: {
 	}
 	endpoints: {
 		description: """
-			SNMP agents to poll.
+			The devices to poll.
 
-			Each endpoint is a host name or IP address with an optional port, optionally prefixed with
-			`udp://`. The port defaults to `161`. Only UDP is supported. Credentials such as
-			`public@host` are rejected: set them in `community` or `usm`.
+			Each endpoint is a host name or IP address, with an optional port. The default port is `161`.
 			"""
 		required: true
 		type: array: items: type: string: examples: ["udp://192.168.1.1:161", "10.0.0.2", "[2001:db8::1]:1161"]
 	}
 	fields: {
 		description: """
-			Scalar values to fetch with SNMP GET.
+			Single values to collect from each device, such as its name or uptime.
 
-			Each value is emitted as a metric named after the field, unless the field is a tag.
-			Fields marked as tags are added to every scalar metric from the same agent, and to table
-			metrics that list them in `inherit_tags`.
-
-			Exactly one of `fields` or `tables` must be set.
+			Set `fields`, `tables`, or both.
 			"""
-		required:              false
-		required_one_of:       ["fields", "tables"]
-		required_one_of_group: "fields_or_tables"
+		required: false
 		type: array: {
 			default: []
 			items: type: _schemaDefinitions["vector::sources::snmp::config::FieldConfig"]
@@ -53,11 +45,10 @@ generated: components: sources: snmp: configuration: {
 	}
 	max_repetitions: {
 		description: """
-			The maximum number of variable bindings to request in each GETBULK request while walking a
-			table.
+			The number of values to request at a time when reading a table.
 
-			Only used with SNMP versions `v2c` and `v3`. Version `v1` walks tables with GETNEXT, which
-			returns one variable binding per request.
+			Higher values read large tables with fewer requests. Use a lower value if a device has trouble
+			with large responses. This has no effect with SNMP `v1`.
 			"""
 		required: false
 		type: uint: default: 10
@@ -72,13 +63,8 @@ generated: components: sources: snmp: configuration: {
 		type: string: default: "snmp"
 	}
 	retries: {
-		description: """
-			The number of times a failed request is retried.
-
-			If the agent does not respond to the first request of a poll or to any of its retries, it is
-			considered unreachable, and the rest of the poll is skipped.
-			"""
-		required: false
+		description: "The number of times to retry a failed request."
+		required:    false
 		type: uint: default: 3
 	}
 	scrape_interval_secs: {
@@ -90,12 +76,8 @@ generated: components: sources: snmp: configuration: {
 		}
 	}
 	scrape_timeout_secs: {
-		description: """
-			The timeout for each SNMP request.
-
-			A request that times out is retried up to `retries` times.
-			"""
-		required: false
+		description: "The time to wait for a response before a request is retried."
+		required:    false
 		type: float: {
 			default: 5.0
 			unit:    "seconds"
@@ -103,52 +85,57 @@ generated: components: sources: snmp: configuration: {
 	}
 	tables: {
 		description: """
-			Tables to walk.
+			Tables to collect from each device, such as its network interfaces.
 
-			Each table row produces one metric per non-tag column. Metric names are the table name and
-			the column name joined with an underscore.
+			Each table row produces one metric for every column that is not a tag.
 
-			Exactly one of `fields` or `tables` must be set.
+			Set `fields`, `tables`, or both.
 			"""
-		required:              false
-		required_one_of:       ["fields", "tables"]
-		required_one_of_group: "fields_or_tables"
+		required: false
 		type: array: {
 			default: []
 			items: type: object: options: {
 				columns: {
-					description: "The columns to walk."
+					description: "The columns to collect."
 					required:    true
 					type: array: items: type: _schemaDefinitions["vector::sources::snmp::config::FieldConfig"]
 				}
 				index_tag: {
 					description: """
-						The name of the tag that holds the row index.
+						The name of the tag that shows which table row a metric came from.
 
-						The index is the part of each returned OID after the column OID, in dotted form.
-						If set to an empty string, the tag is not added.
+						The tag value is the SNMP index of the row, such as an interface number. If set to an empty
+						string, the tag is not added.
 						"""
 					required: false
 					type: string: default: "index"
 				}
 				inherit_tags: {
-					description: "Names of scalar fields marked as tags to add to every metric of this table."
-					required:    false
+					description: """
+						Tags from `fields` to add to the metrics of this table.
+
+						List the names of fields that have `is_tag` set.
+						"""
+					required: false
 					type: array: {
 						default: []
 						items: type: string: examples: ["sys_name"]
 					}
 				}
 				name: {
-					description: "The name of the table, used as the prefix of its metric names."
-					required:    true
+					description: """
+						The name of the table.
+
+						Metric names start with the table name.
+						"""
+					required: true
 					type: string: examples: ["interface"]
 				}
 			}
 		}
 	}
 	tags: {
-		description: "Tags added to every metric emitted by the source."
+		description: "Tags to add to every metric."
 		required:    false
 		type: object: {
 			examples: [{site: "dc1"}]
@@ -161,9 +148,9 @@ generated: components: sources: snmp: configuration: {
 	}
 	usm: {
 		description: """
-			User-based Security Model (USM) settings for SNMP version 3.
+			Security settings for SNMP `v3`.
 
-			`SNMPv3` security settings.
+			Required when `version` is `v3`. Not allowed with other versions.
 			"""
 		required: false
 		type: object: options: {
@@ -184,37 +171,35 @@ generated: components: sources: snmp: configuration: {
 					"""
 				required: false
 				type: string: enum: {
-					md5:    "HMAC-MD5-96."
-					sha1:   "HMAC-SHA-96."
-					sha224: "HMAC-SHA-224."
-					sha256: "HMAC-SHA-256."
-					sha384: "HMAC-SHA-384."
-					sha512: "HMAC-SHA-512."
+					md5:    "MD5."
+					sha1:   "SHA-1."
+					sha224: "SHA-224."
+					sha256: "SHA-256."
+					sha384: "SHA-384."
+					sha512: "SHA-512."
 				}
 			}
 			context_name: {
-				description: "The context name."
+				description: "The context name. Only needed if the device requires one."
 				required:    false
 				type: string: examples: ["vlan-10"]
 			}
 			key_extension: {
 				description: """
-					The method used to extend a localized privacy key when it is shorter than the privacy
-					protocol requires.
+					The method for extending an encryption key that is too short for the encryption protocol.
 
 					Required for `aes192` with `md5` or `sha1`, and for `aes256` with `md5`, `sha1`, or `sha224`.
-					It has no effect with other protocols. Agents differ in which method they implement, so set
-					this to match the agent.
+					Set it to the method your device uses.
 					"""
 				required: false
 				type: string: enum: {
-					blumenthal: "The method from draft-blumenthal-aes-usm-04, used by Net-SNMP and most agents."
-					reeder:     "The method from draft-reeder-snmpv3-usm-3desede-00, used by some Cisco devices."
+					blumenthal: "The Blumenthal method, used by Net-SNMP and most devices."
+					reeder:     "The Reeder method, used by some Cisco devices."
 				}
 			}
 			privacy_password: {
 				description: """
-					The privacy (encryption) password.
+					The encryption password.
 
 					Required when `security_level` is `auth_priv`.
 					"""
@@ -223,20 +208,20 @@ generated: components: sources: snmp: configuration: {
 			}
 			privacy_protocol: {
 				description: """
-					The privacy (encryption) protocol.
+					The encryption protocol.
 
 					Required when `security_level` is `auth_priv`.
 					"""
 				required: false
 				type: string: enum: {
-					aes128: "AES-128 in CFB mode."
-					aes192: "AES-192 in CFB mode."
-					aes256: "AES-256 in CFB mode."
-					des:    "DES in CBC mode."
+					aes128: "AES-128."
+					aes192: "AES-192."
+					aes256: "AES-256."
+					des:    "DES."
 				}
 			}
 			security_level: {
-				description: "The security level."
+				description: "Whether to use authentication and encryption."
 				required:    false
 				type: string: {
 					default: "auth_no_priv"
@@ -255,14 +240,14 @@ generated: components: sources: snmp: configuration: {
 		}
 	}
 	version: {
-		description: "The SNMP protocol version to use."
+		description: "The SNMP version to use."
 		required:    false
 		type: string: {
 			default: "v2c"
 			enum: {
-				v1:  "SNMP version 1."
-				v2c: "SNMP version 2c."
-				v3:  "SNMP version 3, using the User-based Security Model configured in `usm`."
+				v1:  "SNMP v1."
+				v2c: "SNMP v2c."
+				v3:  "SNMP v3. Requires `usm`."
 			}
 		}
 	}

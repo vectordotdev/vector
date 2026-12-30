@@ -14,7 +14,7 @@ use vector_lib::EstimatedJsonEncodedSizeOf;
 
 use super::{
     SnmpConfig,
-    config::{BuildError, parse_endpoint},
+    config::{BuildError, FieldConfig, parse_endpoint},
     next_poll, poll_timer,
     poller::{PollError, PollOutcome},
 };
@@ -173,6 +173,36 @@ tables: [{ name: t, columns: [] }]
 ",
     );
     assert!(matches!(error, BuildError::InvalidTable { .. }));
+
+    let error = config_error(
+        r"
+endpoints: [a]
+fields: [{ name: up, oid: 1.3.6.1 }]
+",
+    );
+    assert!(matches!(error, BuildError::InvalidField { ref path, .. } if path == "fields[0].name"));
+}
+
+#[test]
+fn rejects_tags_that_overwrite_the_endpoint() {
+    for collection in [
+        "fields: [{ name: device, oid: 1.3.6.1, is_tag: true }]",
+        "tables: [{ name: t, index_tag: device, columns: [{ name: c, oid: 1.3.6.1 }] }]",
+        "tables: [{ name: t, columns: [{ name: device, oid: 1.3.6.1, is_tag: true }] }]",
+    ] {
+        assert_eq!(
+            config_error(&format!(
+                "endpoints: [a]\nendpoint_tag: device\n{collection}"
+            )),
+            BuildError::EndpointTagConflict {
+                tag: "device".to_string()
+            }
+        );
+        // Without an endpoint tag there is nothing to overwrite.
+        parse(&format!("endpoints: [a]\nendpoint_tag: ''\n{collection}"))
+            .prepare()
+            .expect("config should be valid");
+    }
 }
 
 #[test]
@@ -308,12 +338,21 @@ fn parses_endpoints() {
         assert!(parse_endpoint(bad).is_err(), "{bad} should be rejected");
     }
 
-    // The colon in user info must not be reported as a bad port.
-    let error = parse_endpoint("udp://user:pass@10.0.0.1").expect_err("credentials are rejected");
-    assert!(
-        error.to_string().contains("credentials are not allowed"),
-        "unexpected error: {error}"
-    );
+    // Credentials are rejected without repeating them, even if the endpoint is malformed.
+    for endpoint in [
+        "udp://user:s3cret@10.0.0.1",
+        "s3cret@10.0.0.1:x",
+        "tcp://s3cret@10.0.0.1/path",
+        "udp://s3cret @",
+    ] {
+        let error = parse_endpoint(endpoint)
+            .expect_err("credentials are rejected")
+            .to_string();
+        assert!(
+            error.contains("credentials are not allowed") && !error.contains("s3cret"),
+            "unexpected error: {error}"
+        );
+    }
 }
 
 // A minimal SNMP agent for end-to-end tests.
@@ -394,6 +433,9 @@ fn encode_response(
     response.to_bytes().expect("response should encode")
 }
 
+/// The fake agent answers `tooBig` to a GET for more OIDs than this.
+const MAX_OIDS_PER_RESPONSE: usize = 4;
+
 /// OIDs under this prefix make the fake agent answer with an error status.
 const ERROR_SUBTREE: &[u64] = &[1, 3, 6, 1, 4, 1, 66666];
 
@@ -422,6 +464,9 @@ fn answer(mib: &Mib, community: &[u8], request: &[u8]) -> Option<Vec<u8>> {
 
     let mut varbinds = Vec::new();
     match pdu.message_type {
+        MessageType::GetRequest if requested.len() > MAX_OIDS_PER_RESPONSE => {
+            return Some(encode_response(&pdu, snmp::ERRSTATUS_TOOBIG, 0, &[]));
+        }
         MessageType::GetRequest => {
             for (position, oid) in (1..).zip(&requested) {
                 match mib.get(oid) {
@@ -770,6 +815,44 @@ fields:
     ));
 
     assert_eq!(metric_names(&poll_once(&config).await), ["uptime", "up"]);
+}
+
+#[tokio::test]
+async fn splits_requests_that_are_too_big() {
+    let address = spawn_agent(b"secret").await;
+    let mut config = agent_config(address, "v2c");
+    config.tables.clear();
+    let mut expected = vec!["uptime".to_string(), "temperature".to_string()];
+    for index in 1..=2 {
+        for (column, name) in [(8, "status"), (6, "mac")] {
+            config.fields.push(FieldConfig {
+                name: format!("{name}_{index}"),
+                oid: format!("1.3.6.1.2.1.2.2.1.{column}.{index}"),
+                is_tag: name == "mac",
+                ..config.fields[0].clone()
+            });
+        }
+        expected.push(format!("status_{index}"));
+    }
+    expected.push("up".to_string());
+    assert!(config.fields.len() > MAX_OIDS_PER_RESPONSE);
+
+    let outcome = poll_once(&config).await;
+    assert_eq!(metric_names(&outcome), expected);
+    assert!(outcome.request_errors.is_empty());
+}
+
+#[tokio::test]
+async fn finds_the_address_that_responds() {
+    // `localhost` may resolve to `::1` first, where nothing listens.
+    let port = spawn_agent(b"secret").await.port();
+    let mut config = agent_config(SocketAddr::from(([127, 0, 0, 1], port)), "v2c");
+    config.endpoints = vec![format!("localhost:{port}")];
+    config.scrape_timeout = Duration::from_millis(500);
+    config.retries = 1;
+
+    let outcome = poll_once(&config).await;
+    assert!(outcome.request_errors.is_empty());
 }
 
 #[tokio::test]
