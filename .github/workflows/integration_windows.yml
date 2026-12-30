@@ -31,6 +31,7 @@ jobs:
               - "scripts/environment/binstall.sh"
               - "scripts/environment/download.sh"
               - "scripts/environment/install-protoc.sh"
+              - "tests/integration/windows.rs"
               - ".github/workflows/integration_windows.yml"
 
   run-test-integration-windows:
@@ -50,6 +51,9 @@ jobs:
 
       - name: Run Windows Event Log integration tests
         run: make test-integration-windows-event-log
+
+      - name: Run Windows service integration tests
+        run: make test-integration-windows-service
 
   test-integration-windows:
     if: always()
