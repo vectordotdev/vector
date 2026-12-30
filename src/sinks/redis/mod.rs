@@ -62,7 +62,7 @@ pub enum DataType {
 
     /// The Redis `string` type.
     ///
-    /// This resembles a sequence of bytes..
+    /// This resembles a sequence of bytes.
     String,
 }
 

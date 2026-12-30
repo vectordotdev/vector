@@ -1,3 +1,3 @@
-Adds support for the Redis SET command in the Redis sink.
+Added support for the Redis `SET` command in the `redis` sink.
 
 authors: potoo0
