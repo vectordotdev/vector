@@ -337,14 +337,14 @@ mod tests {
 
         assert_eq!(
             &MetricValue::Gauge { value: 2.0 },
-            output[gauge_name.as_str()].value()
+            output[gauge_name.into_str()].value()
         );
         assert_eq!(
             &MetricValue::Counter { value: 7.0 },
-            output[counter_name.as_str()].value()
+            output[counter_name.into_str()].value()
         );
 
-        match &output[histogram_name.as_str()].value() {
+        match &output[histogram_name.into_str()].value() {
             MetricValue::AggregatedHistogram {
                 buckets,
                 count,
@@ -361,7 +361,7 @@ mod tests {
             _ => panic!("wrong type"),
         }
 
-        match &output[histogram_tagged_name.as_str()].value() {
+        match &output[histogram_tagged_name.into_str()].value() {
             MetricValue::AggregatedHistogram {
                 buckets,
                 count,
@@ -380,7 +380,7 @@ mod tests {
         }
 
         let labels = metric_tags!("host" => "foo");
-        assert_eq!(Some(&labels), output[histogram_tagged_name.as_str()].tags());
+        assert_eq!(Some(&labels), output[histogram_tagged_name.into_str()].tags());
     }
 
     async fn event_from_config(config: InternalMetricsConfig) -> Event {
@@ -443,11 +443,11 @@ mod tests {
         })
         .await;
 
-        let counter = find(&metrics, counter_name.as_str());
+        let counter = find(&metrics, counter_name.into_str());
         assert_eq!(counter.kind(), MetricKind::Incremental);
         assert_eq!(counter.value(), &MetricValue::Counter { value: 3.0 });
 
-        let histogram = find(&metrics, histogram_name.as_str());
+        let histogram = find(&metrics, histogram_name.into_str());
         assert_eq!(histogram.kind(), MetricKind::Incremental);
         match histogram.value() {
             MetricValue::AggregatedHistogram { count, sum, .. } => {
@@ -467,7 +467,7 @@ mod tests {
         })
         .await;
 
-        let counter = find(&metrics, counter_name.as_str());
+        let counter = find(&metrics, counter_name.into_str());
         assert_eq!(counter.kind(), MetricKind::Absolute);
         assert_eq!(counter.value(), &MetricValue::Counter { value: 3.0 });
     }
@@ -478,7 +478,7 @@ mod tests {
 
         let metrics = scrape_once(incremental_config(), || gauge!(gauge_name).set(2.0)).await;
 
-        let gauge = find(&metrics, gauge_name.as_str());
+        let gauge = find(&metrics, gauge_name.into_str());
         assert_eq!(gauge.kind(), MetricKind::Absolute);
         assert_eq!(gauge.value(), &MetricValue::Gauge { value: 2.0 });
 
@@ -515,7 +515,7 @@ mod tests {
 
         // 5, not the 15 now held by the registry.
         assert_eq!(
-            find(&metrics, counter_name.as_str()).value(),
+            find(&metrics, counter_name.into_str()).value(),
             &MetricValue::Counter { value: 5.0 }
         );
     }
