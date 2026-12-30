@@ -7,7 +7,7 @@ use criterion::{
 };
 use indexmap::IndexMap;
 use vector::transforms::reduce::{config::ReduceConfig, transform::Reduce};
-use vector_lib::transform::Transform;
+use vector_lib::{lookup::lookup_v2::ConfigTargetPath, transform::Transform};
 
 use crate::common::{FixedLogStream, consume};
 
@@ -46,7 +46,7 @@ fn reduce(c: &mut Criterion) {
                 expire_after_ms: Duration::from_secs(30),
                 end_every_period_ms: None,
                 flush_period_ms: Duration::from_secs(1),
-                group_by: vec![String::from("message")],
+                group_by: vec![ConfigTargetPath::from("message")],
                 merge_strategies: IndexMap::default(),
                 ends_when: None,
                 starts_when: None,

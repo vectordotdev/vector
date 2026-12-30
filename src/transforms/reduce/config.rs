@@ -2,7 +2,7 @@ use std::{collections::HashMap, num::NonZeroUsize, time::Duration};
 
 use indexmap::IndexMap;
 use serde_with::serde_as;
-use vector_lib::configurable::configurable_component;
+use vector_lib::{configurable::configurable_component, lookup::lookup_v2::ConfigTargetPath};
 use vrl::{
     path::{OwnedSegment, PathPrefix, parse_target_path},
     prelude::{Collection, KeyString, Kind},
@@ -72,7 +72,7 @@ pub struct ReduceConfig {
         docs::examples = "user_id",
         docs::examples = "transaction_id",
     ))]
-    pub group_by: Vec<String>,
+    pub group_by: Vec<ConfigTargetPath>,
 
     /// A map of field names to custom merge strategies.
     ///
@@ -234,12 +234,6 @@ impl TransformConfig for ReduceConfig {
             errors.push("only one of `ends_when` and `starts_when` can be provided".to_string());
         }
 
-        for path in &self.group_by {
-            if parse_target_path(path).is_err() {
-                errors.push(format!("Could not parse `group_by` path: `{path}`"));
-            }
-        }
-
         for (path, _) in &self.merge_strategies {
             match parse_target_path(path) {
                 Err(_) => errors.push(format!("Could not parse path: `{path}`")),
@@ -289,19 +283,16 @@ mod test {
 
     #[test]
     fn validates_group_by_paths() {
-        let mut config = ReduceConfig {
-            group_by: vec![".request_id".to_string(), "%metadata[0]".to_string()],
-            ..Default::default()
-        };
-        assert_eq!(config.validate_structure(), Ok(()));
-
-        config.group_by.push(".request_id.".to_string());
-        assert_eq!(
-            config.validate_structure(),
-            Err(vec![
-                "Could not parse `group_by` path: `.request_id.`".to_string()
-            ])
+        let valid = serde_yaml::from_str::<ReduceConfig>(
+            "group_by:\n  - .request_id\n  - \"%metadata[0]\"\n",
         );
+        assert!(valid.is_ok());
+
+        let invalid = serde_yaml::from_str::<ReduceConfig>("group_by:\n  - .request_id.\n");
+        assert!(invalid.is_err());
+
+        let empty = serde_yaml::from_str::<ReduceConfig>("{}").unwrap();
+        assert!(empty.group_by.is_empty());
     }
 
     #[test]

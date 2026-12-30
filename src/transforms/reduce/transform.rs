@@ -199,7 +199,7 @@ impl Reduce {
         let group_by = config
             .group_by
             .iter()
-            .filter_map(|field| parse_target_path(field).ok())
+            .map(|field| field.0.clone())
             .collect();
         let max_events = config.max_events.map(std::convert::Into::into);
 
