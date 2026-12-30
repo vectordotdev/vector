@@ -380,7 +380,10 @@ mod tests {
         }
 
         let labels = metric_tags!("host" => "foo");
-        assert_eq!(Some(&labels), output[histogram_tagged_name.into_str()].tags());
+        assert_eq!(
+            Some(&labels),
+            output[histogram_tagged_name.into_str()].tags()
+        );
     }
 
     async fn event_from_config(config: InternalMetricsConfig) -> Event {
