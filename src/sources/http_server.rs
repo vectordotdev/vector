@@ -324,6 +324,12 @@ impl SimpleHttpConfig {
             .build()?
             .with_log_namespace(log_namespace);
 
+        let cors = self
+            .cors
+            .as_ref()
+            .map(|cors| cors.build(self.method.into()))
+            .transpose()?;
+
         let source = SimpleHttpSource {
             headers: build_param_matcher(&remove_duplicates(self.headers.clone(), "headers"))?,
             query_parameters: build_param_matcher(&remove_duplicates(
@@ -334,7 +340,7 @@ impl SimpleHttpConfig {
             host_key: self.host_key.clone(),
             decoder,
             log_namespace,
-            cors: self.cors.clone(),
+            cors,
         };
         source.run(
             self.address,
@@ -390,18 +396,12 @@ struct SimpleHttpSource {
     host_key: OptionalValuePath,
     decoder: Decoder,
     log_namespace: LogNamespace,
-    cors: Option<crate::sources::util::http::cors::CorsConfig>,
+    cors: Option<std::sync::Arc<crate::sources::util::http::CorsPolicy>>,
 }
 
 impl HttpSource for SimpleHttpSource {
-    fn cors(
-        &self,
-        method: HttpMethod,
-    ) -> crate::Result<Option<std::sync::Arc<crate::sources::util::http::CorsPolicy>>> {
-        self.cors
-            .as_ref()
-            .map(|cors| cors.build(method.into()))
-            .transpose()
+    fn cors(&self) -> Option<std::sync::Arc<crate::sources::util::http::CorsPolicy>> {
+        self.cors.clone()
     }
 
     fn log_namespace(&self) -> LogNamespace {

@@ -35,16 +35,10 @@ use crate::{
 };
 
 pub trait HttpSource: Clone + Send + Sync + 'static {
-    /// Build an optional CORS policy before starting the HTTP listener.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the CORS configuration is invalid.
-    fn cors(
-        &self,
-        _method: HttpMethod,
-    ) -> crate::Result<Option<std::sync::Arc<super::CorsPolicy>>> {
-        Ok(None)
+    /// Return an optional compiled CORS policy for the HTTP listener.
+    #[cfg(any(feature = "sources-http_server", feature = "sources-opentelemetry"))]
+    fn cors(&self) -> Option<std::sync::Arc<super::CorsPolicy>> {
+        None
     }
 
     // This function can be defined to enrich events with additional HTTP
@@ -161,7 +155,8 @@ pub trait HttpSource: Clone + Send + Sync + 'static {
             return Err(TlsError::ReloaderWithoutTls.into());
         }
         let protocol = tls.http_protocol_name();
-        let cors = self.cors(method)?;
+        #[cfg(any(feature = "sources-http_server", feature = "sources-opentelemetry"))]
+        let cors = self.cors();
         let auth_matcher = auth
             .map(|a| a.build(&cx.enrichment_tables, &cx.metrics_storage))
             .transpose()?;
@@ -296,7 +291,7 @@ pub trait HttpSource: Clone + Send + Sync + 'static {
                 cx.shutdown.map(|_| ()),
                 move |conn| {
                     let remote_addr = conn.peer_addr();
-                    ServiceBuilder::new()
+                    let service = ServiceBuilder::new()
                         .layer(build_http_trace_layer(span.clone()))
                         .option_layer(keepalive_settings.max_connection_age_secs.map(|secs| {
                             MaxConnectionAgeLayer::new(
@@ -304,8 +299,10 @@ pub trait HttpSource: Clone + Send + Sync + 'static {
                                 keepalive_settings.max_connection_age_jitter_factor,
                                 remote_addr,
                             )
-                        }))
-                        .option_layer(cors.clone().map(super::cors::CorsLayer))
+                        }));
+                    #[cfg(any(feature = "sources-http_server", feature = "sources-opentelemetry"))]
+                    let service = service.option_layer(cors.clone().map(super::cors::CorsLayer));
+                    service
                         .map_request(move |mut request: http::Request<_>| {
                             request.extensions_mut().insert(PeerAddr::new(remote_addr));
 

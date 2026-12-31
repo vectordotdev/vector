@@ -64,10 +64,7 @@ pub struct CorsPolicy {
 enum CorsDecision<ResBody> {
     NotCors,
     ShortCircuit(Response<ResBody>),
-    Allow {
-        allow_origin: HeaderValue,
-        vary_origin: bool,
-    },
+    Allow { allow_origin: HeaderValue },
 }
 
 impl CorsConfig {
@@ -105,6 +102,9 @@ impl CorsConfig {
         allowed_headers.insert(header::CONTENT_TYPE);
         allowed_headers.insert(header::CONTENT_ENCODING);
         for header in &self.allowed_headers {
+            if header == "*" {
+                return Err("cors.allowed_headers: wildcard `*` is not supported".into());
+            }
             let header = HeaderName::from_bytes(header.as_bytes())
                 .map_err(|_| format!("cors.allowed_headers: invalid header name `{header}`"))?;
             allowed_headers.insert(header);
@@ -130,12 +130,10 @@ impl CorsConfig {
 }
 
 impl CorsPolicy {
-    fn allow_origin_header(&self, origin: &HeaderValue) -> Option<(HeaderValue, bool)> {
+    fn allow_origin_header(&self, origin: &HeaderValue) -> Option<HeaderValue> {
         match &self.allowed_origins {
-            AllowedOrigins::Any => Some((HeaderValue::from_static("*"), false)),
-            AllowedOrigins::Exact(origins) => {
-                origins.contains(origin).then(|| (origin.clone(), true))
-            }
+            AllowedOrigins::Any => Some(HeaderValue::from_static("*")),
+            AllowedOrigins::Exact(origins) => origins.contains(origin).then(|| origin.clone()),
         }
     }
 
@@ -227,7 +225,7 @@ impl CorsPolicy {
             return CorsDecision::ShortCircuit(Self::forbidden_response(is_preflight));
         }
 
-        let Some((allow_origin, vary_origin)) = self.allow_origin_header(origin) else {
+        let Some(allow_origin) = self.allow_origin_header(origin) else {
             return CorsDecision::ShortCircuit(Self::forbidden_response(is_preflight));
         };
 
@@ -238,10 +236,7 @@ impl CorsPolicy {
             return CorsDecision::ShortCircuit(self.preflight_response(allow_origin));
         }
 
-        CorsDecision::Allow {
-            allow_origin,
-            vary_origin,
-        }
+        CorsDecision::Allow { allow_origin }
     }
 }
 
@@ -269,12 +264,10 @@ pub(crate) struct CorsService<S> {
 #[pin_project(project = CorsFutureProj)]
 pub(crate) enum CorsFuture<F, ResBody> {
     ShortCircuit(Option<Response<ResBody>>),
-    PassThrough(#[pin] F),
     WithHeaders {
         #[pin]
         inner: F,
         allow_origin: Option<HeaderValue>,
-        vary_origin: bool,
     },
 }
 
@@ -289,20 +282,18 @@ where
             CorsFutureProj::ShortCircuit(response) => Poll::Ready(Ok(response
                 .take()
                 .expect("CorsFuture polled after completion"))),
-            CorsFutureProj::PassThrough(inner) => inner.poll(cx),
             CorsFutureProj::WithHeaders {
                 inner,
                 allow_origin,
-                vary_origin,
             } => {
                 let mut response = std::task::ready!(inner.poll(cx))?;
                 let headers = response.headers_mut();
                 if let Some(allow_origin) = allow_origin.take() {
                     headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin);
                 }
-                if *vary_origin {
-                    headers.append(header::VARY, HeaderValue::from_static("Origin"));
-                }
+                // Response CORS headers depend on the request's `Origin` header,
+                // so caches must key on `Origin` even when `Origin` is absent.
+                headers.append(header::VARY, HeaderValue::from_static("Origin"));
                 Poll::Ready(Ok(response))
             }
         }
@@ -324,15 +315,14 @@ where
 
     fn call(&mut self, request: Request<ReqBody>) -> Self::Future {
         match self.policy.evaluate(request.method(), request.headers()) {
-            CorsDecision::NotCors => CorsFuture::PassThrough(self.inner.call(request)),
+            CorsDecision::NotCors => CorsFuture::WithHeaders {
+                inner: self.inner.call(request),
+                allow_origin: None,
+            },
             CorsDecision::ShortCircuit(response) => CorsFuture::ShortCircuit(Some(response)),
-            CorsDecision::Allow {
-                allow_origin,
-                vary_origin,
-            } => CorsFuture::WithHeaders {
+            CorsDecision::Allow { allow_origin } => CorsFuture::WithHeaders {
                 inner: self.inner.call(request),
                 allow_origin: Some(allow_origin),
-                vary_origin,
             },
         }
     }
@@ -734,7 +724,7 @@ mod tests {
                     .headers()
                     .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
             );
-            assert!(!response.headers().contains_key(header::VARY));
+            assert_eq!(response.headers()[header::VARY], "Origin");
         }
     }
 
@@ -749,7 +739,7 @@ mod tests {
                 .headers()
                 .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
         );
-        assert!(!response.headers().contains_key(header::VARY));
+        assert_eq!(response.headers()[header::VARY], "Origin");
 
         let preflight = request(
             config.clone(),
@@ -789,7 +779,9 @@ mod tests {
         config.allowed_origins.push("*".into());
         assert!(config.build(Method::POST).is_err());
         config.allowed_origins = vec![ORIGIN.into()];
-        config.allowed_headers = vec!["not a header".into()];
-        assert!(config.build(Method::POST).is_err());
+        for header in ["not a header", "*"] {
+            config.allowed_headers = vec![header.into()];
+            assert!(config.build(Method::POST).is_err(), "{header}");
+        }
     }
 }

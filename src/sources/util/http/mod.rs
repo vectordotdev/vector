@@ -1,7 +1,4 @@
-#[cfg(any(
-    feature = "sources-utils-http-prelude",
-    feature = "sources-opentelemetry"
-))]
+#[cfg(any(feature = "sources-http_server", feature = "sources-opentelemetry"))]
 pub(crate) mod cors;
 #[cfg(feature = "sources-utils-http-encoding")]
 mod encoding;
@@ -21,11 +18,8 @@ mod prelude;
 ))]
 mod query;
 
-#[cfg(any(
-    feature = "sources-utils-http-prelude",
-    feature = "sources-opentelemetry"
-))]
-pub use cors::CorsPolicy;
+#[cfg(any(feature = "sources-http_server", feature = "sources-opentelemetry"))]
+pub use cors::{CorsConfig, CorsPolicy};
 #[cfg(any(
     feature = "sources-aws_kinesis_firehose",
     feature = "sources-datadog_agent",
