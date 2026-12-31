@@ -117,7 +117,17 @@ components: sinks: elasticsearch: {
 				If multiple endpoints are specified in `endpoints` option, events will be distributed among them
 				according to their estimated load with failover.
 
-				Rate limit is applied to the sink as a whole, while concurrency settings manage each endpoint individually.
+				The rate limit applies to the whole sink. A fixed `request.concurrency` limits active bulk
+				requests per endpoint. Setting it to `none` allows one active request per endpoint.
+				Adaptive concurrency adjusts each endpoint's concurrency independently.
+
+				With fixed concurrency, the maximum number of unfinished bulk batches per sink equals the
+				per-endpoint limit multiplied by the number of configured endpoints. Each batch keeps its slot
+				while waiting to retry. This limit counts batches regardless of their size in bytes.
+
+				For example, with two endpoints and `request.concurrency: 2`, each endpoint can handle two
+				requests at once. If all four batches are waiting to retry, the sink waits for one to finish
+				before admitting another.
 
 				Health of endpoints is actively monitored and if an endpoint is deemed unhealthy, Vector will stop sending events to it
 				until it is healthy again. This is managed by a circuit breaker that monitors responses and triggers after a sufficient
