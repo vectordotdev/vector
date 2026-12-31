@@ -3,7 +3,14 @@
 //! as it flows through transforms, being duplicated and merged, and
 //! then report its status when the last copy is delivered or dropped.
 
-use std::{cmp, future::Future, mem, pin::Pin, sync::Arc, task::Poll};
+use std::{
+    cmp,
+    future::Future,
+    mem,
+    pin::Pin,
+    sync::{Arc, Weak},
+    task::Poll,
+};
 
 use crossbeam_utils::atomic::AtomicCell;
 use futures::future::FutureExt;
@@ -11,6 +18,25 @@ use tokio::sync::oneshot;
 
 #[cfg(feature = "byte_size_of")]
 use crate::byte_size_of::ByteSizeOf;
+
+/// Process-local identity of a batch. Keeping this key does not delay
+/// acknowledgement, and the allocation cannot be reused while the key exists.
+#[derive(Clone, Debug)]
+pub struct BatchId(Weak<OwnedBatchNotifier>);
+
+impl PartialEq for BatchId {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl Eq for BatchId {}
+
+impl std::hash::Hash for BatchId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.as_ptr().hash(state);
+    }
+}
 
 /// A collection of event finalizers.
 #[derive(Clone, Debug, Default)]
@@ -67,6 +93,17 @@ impl EventFinalizers {
     #[must_use]
     pub fn len(&self) -> usize {
         self.0.len()
+    }
+
+    /// Identifies the common source batch, if all finalizers share one.
+    /// Distinct events in a batch have distinct finalizers.
+    #[must_use]
+    pub fn batch_id(&self) -> Option<BatchId> {
+        let (first, rest) = self.0.split_first()?;
+        let batch = &first.batch.0;
+        rest.iter()
+            .all(|f| Arc::ptr_eq(&f.batch.0, batch))
+            .then(|| BatchId(Arc::downgrade(batch)))
     }
 
     /// Adds a new event finalizer to the collection.
@@ -507,6 +544,24 @@ mod tests {
     use tokio::sync::oneshot::error::TryRecvError::Empty;
 
     use super::*;
+
+    #[test]
+    fn batch_id_distinguishes_batches_without_holding_them_open() {
+        let (first, mut rx) = BatchNotifier::new_with_receiver();
+        let (second, _) = BatchNotifier::new_with_receiver();
+        let mut events = EventFinalizers::default();
+        assert_eq!(events.batch_id(), None);
+        events.add(EventFinalizer::new(first.clone()));
+        let id = events.batch_id().unwrap();
+        events.add(EventFinalizer::new(first));
+        assert_eq!(events.batch_id().as_ref(), Some(&id));
+        events.add(EventFinalizer::new(second.clone()));
+        assert_eq!(events.batch_id(), None);
+        drop(events);
+        assert_eq!(rx.try_recv(), Ok(BatchStatus::Delivered));
+        let other = EventFinalizers::new(EventFinalizer::new(second));
+        assert_ne!(other.batch_id(), Some(id));
+    }
 
     #[test]
     fn defaults() {

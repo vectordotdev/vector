@@ -1,0 +1,5 @@
+transforms:
+  my_transform_id:
+    type: service_graph
+    inputs:
+      - my-source-or-transform-id

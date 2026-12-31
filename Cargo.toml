@@ -885,6 +885,7 @@ transforms-logs = [
   "transforms-route",
   "transforms-exclusive_route",
   "transforms-sample",
+  "transforms-service_graph",
   "transforms-throttle",
   "transforms-trace_to_log"
 ]
@@ -916,6 +917,7 @@ transforms-remap = []
 transforms-route = []
 transforms-exclusive_route = []
 transforms-sample = ["transforms-impl-sample"]
+transforms-service_graph = ["vector-lib/typed-trace-model", "codecs-opentelemetry"]
 transforms-tag_cardinality_limit = ["dep:bloomy", "dep:hashbrown"]
 transforms-throttle = ["dep:governor"]
 transforms-trace_to_log = []

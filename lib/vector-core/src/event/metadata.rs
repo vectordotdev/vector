@@ -129,6 +129,11 @@ pub(super) struct Inner {
     #[serde(default)]
     pub(crate) datadog_metric_unit: Option<Arc<str>>,
 
+    /// Private duration data for the OTLP encoder. Native protobuf buffers
+    /// preserve this separately from user-editable event metadata.
+    #[serde(skip)]
+    pub(crate) duration_histogram: Option<Arc<super::proto::DurationHistogram>>,
+
     /// Which legacy trace key layout produced this event. `None` means unmarked.
     /// Meaningful only on traces; always `None` for logs and metrics.
     #[serde(default)]
@@ -332,6 +337,16 @@ impl EventMetadata {
         self.inner.datadog_origin_metadata.as_ref()
     }
 
+    /// Returns the original duration histogram, if this metric carries one.
+    pub fn duration_histogram(&self) -> Option<&super::proto::DurationHistogram> {
+        self.inner.duration_histogram.as_deref()
+    }
+
+    /// Marks a histogram in seconds, optionally with its adaptive buckets.
+    pub fn set_duration_histogram(&mut self, histogram: Arc<super::proto::DurationHistogram>) {
+        self.get_mut().duration_histogram = Some(histogram);
+    }
+
     /// Returns the Datadog metric unit.
     pub fn datadog_metric_unit(&self) -> Option<&str> {
         self.inner.datadog_metric_unit.as_deref()
@@ -377,6 +392,7 @@ impl Default for Inner {
             dropped_fields: ObjectMap::new(),
             datadog_origin_metadata: None,
             datadog_metric_unit: None,
+            duration_histogram: None,
             trace_layout: None,
             source_event_id: Some(Uuid::new_v4()),
         }
@@ -430,7 +446,12 @@ impl ByteSizeOf for EventMetadata {
             .as_ref()
             .map_or(0, |unit| unit.len());
 
-        self.inner.finalizers.allocated_bytes() + datadog_metric_unit_bytes
+        let histogram_bytes = self.duration_histogram().map_or(0, |h| {
+            std::mem::size_of_val(h)
+                + h.positive.capacity() * size_of::<u64>()
+                + h.explicit_buckets.capacity() * size_of::<super::proto::HistogramBucket3>()
+        });
+        self.inner.finalizers.allocated_bytes() + datadog_metric_unit_bytes + histogram_bytes
     }
 }
 
