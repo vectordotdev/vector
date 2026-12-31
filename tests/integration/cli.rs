@@ -158,6 +158,123 @@ fn validate_ignored_fields_honors_deny_warnings() {
 }
 
 #[test]
+fn validate_deny_warnings_vrl_transform_warnings() {
+    // Regression test for #24629: a VRL compilation warning (E900, unused
+    // variable) in a remap transform must fail validation when
+    // `--deny-warnings` is given, and pass without it.
+    const REMAP_CONFIG: &str = indoc! {r#"
+        sources:
+          in:
+            type: demo_logs
+            format: shuffle
+            lines: ["log"]
+        transforms:
+          remapped:
+            inputs: ["in"]
+            type: remap
+            source: |-
+              parsed, err = parse_json(.message)
+              .parsed = parsed
+        sinks:
+          out:
+            inputs: ["remapped"]
+            type: blackhole
+    "#};
+    // Same for a VRL condition warning in a filter transform.
+    const FILTER_CONFIG: &str = indoc! {r#"
+        sources:
+          in:
+            type: demo_logs
+            format: shuffle
+            lines: ["log"]
+        transforms:
+          filtered:
+            inputs: ["in"]
+            type: filter
+            condition: |-
+              unused = 1
+              true
+        sinks:
+          out:
+            inputs: ["filtered"]
+            type: blackhole
+    "#};
+    for config in [REMAP_CONFIG, FILTER_CONFIG] {
+        for (args, expected) in [
+            (vec!["--no-environment"], exitcode::OK),
+            (
+                vec!["--no-environment", "--deny-warnings"],
+                exitcode::CONFIG,
+            ),
+        ] {
+            let output = validate_output_with_args(config, &args);
+            assert_eq!(output.status.code(), Some(expected));
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(stdout.contains("E900"), "{stdout}");
+        }
+    }
+}
+
+#[test]
+fn validate_reports_transform_warnings_alongside_errors() {
+    // Warnings must not be dropped when another transform (or another route
+    // condition in the same transform) also fails validation.
+    const FILTER_AND_BROKEN_CONFIG: &str = indoc! {r#"
+        sources:
+          in:
+            type: demo_logs
+            format: shuffle
+            lines: ["log"]
+        transforms:
+          filtered:
+            inputs: ["in"]
+            type: filter
+            condition: |-
+              unused = 1
+              true
+          broken:
+            inputs: ["filtered"]
+            type: remap
+            source: ".foo = to_int(.bar)"
+        sinks:
+          out:
+            inputs: ["broken"]
+            type: blackhole
+    "#};
+    const ROUTE_CONFIG: &str = indoc! {r#"
+        sources:
+          in:
+            type: demo_logs
+            format: shuffle
+            lines: ["log"]
+        transforms:
+          split:
+            inputs: ["in"]
+            type: route
+            route:
+              warned: |-
+                unused = 1
+                true
+              broken: '.foo = "not a condition"'
+        sinks:
+          out_warned:
+            inputs: ["split.warned"]
+            type: blackhole
+          out_broken:
+            inputs: ["split.broken"]
+            type: blackhole
+    "#};
+    for config in [FILTER_AND_BROKEN_CONFIG, ROUTE_CONFIG] {
+        let output = validate_output_with_args(config, &["--no-environment"]);
+        assert_eq!(output.status.code(), Some(exitcode::CONFIG));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("Transform errors"), "{stdout}");
+        assert!(stdout.contains("Transform warnings"), "{stdout}");
+        assert!(stdout.contains("E900"), "{stdout}");
+    }
+}
+
+#[test]
 fn validate_failing_healthcheck() {
     assert_eq!(validate(FAILING_HEALTHCHECK), exitcode::CONFIG);
 }

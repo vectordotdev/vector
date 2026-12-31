@@ -11,7 +11,8 @@ use vrl::{
 use crate::{
     conditions::AnyCondition,
     config::{
-        DataType, Input, OutputId, TransformConfig, TransformContext, TransformOutput, schema,
+        DataType, Input, OutputId, TransformConfig, TransformContext, TransformOutput,
+        TransformValidation, schema,
     },
     schema::Definition,
     transforms::{
@@ -253,27 +254,30 @@ impl TransformConfig for ReduceConfig {
         }
     }
 
-    fn validate_with_context(&self, context: &TransformContext) -> Result<(), Vec<String>> {
+    fn validate_with_context(&self, context: &TransformContext) -> TransformValidation {
         let mut errors = Vec::new();
-        if let Some(Err(e)) = self
+        let mut warnings = Vec::new();
+        if let Some(result) = self
             .ends_when
             .as_ref()
             .map(|c| c.validate(&context.enrichment_tables, &context.metrics_storage))
         {
-            errors.push(format!("ends_when: {e}"));
+            match result {
+                Ok(w) => warnings.extend(w.into_iter().map(|w| format!("ends_when: {w}"))),
+                Err(e) => errors.push(format!("ends_when: {e}")),
+            }
         }
-        if let Some(Err(e)) = self
+        if let Some(result) = self
             .starts_when
             .as_ref()
             .map(|c| c.validate(&context.enrichment_tables, &context.metrics_storage))
         {
-            errors.push(format!("starts_when: {e}"));
+            match result {
+                Ok(w) => warnings.extend(w.into_iter().map(|w| format!("starts_when: {w}"))),
+                Err(e) => errors.push(format!("starts_when: {e}")),
+            }
         }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
-        }
+        TransformValidation { warnings, errors }
     }
 }
 

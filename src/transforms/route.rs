@@ -7,7 +7,7 @@ use crate::{
     conditions::{AnyCondition, Condition, ConditionConfig, VrlConfig},
     config::{
         DataType, GenerateConfig, Input, OutputId, TransformConfig, TransformContext,
-        TransformOutput,
+        TransformOutput, TransformValidation,
     },
     event::Event,
     schema,
@@ -145,23 +145,21 @@ impl TransformConfig for RouteConfig {
         }
     }
 
-    fn validate_with_context(&self, context: &TransformContext) -> Result<(), Vec<String>> {
-        let errors: Vec<String> = self
-            .route
-            .iter()
-            .filter_map(|(name, condition)| {
-                condition
-                    .validate(&context.enrichment_tables, &context.metrics_storage)
-                    .err()
-                    .map(|e| format!("route \"{name}\": {e}"))
-            })
-            .collect();
-
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
+    fn validate_with_context(&self, context: &TransformContext) -> TransformValidation {
+        let mut errors = Vec::new();
+        let mut warnings = Vec::new();
+        for (name, condition) in &self.route {
+            match condition.validate(&context.enrichment_tables, &context.metrics_storage) {
+                Ok(route_warnings) => warnings.extend(
+                    route_warnings
+                        .into_iter()
+                        .map(|w| format!("route \"{name}\": {w}")),
+                ),
+                Err(e) => errors.push(format!("route \"{name}\": {e}")),
+            }
         }
+
+        TransformValidation { warnings, errors }
     }
 
     fn outputs(

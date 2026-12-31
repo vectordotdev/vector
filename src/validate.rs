@@ -192,7 +192,7 @@ pub async fn validate(
         return exitcode::CONFIG;
     };
 
-    validated &= validate_transforms(&config, &mut fmt);
+    validated &= validate_transforms(opts, &config, &mut fmt);
     validated &= validate_sinks_with_context(&config, &mut fmt);
 
     if !opts.no_environment {
@@ -299,10 +299,11 @@ fn stub_enrichment_tables(config: &Config) -> TableRegistry {
     enrichment_tables
 }
 
-fn validate_transforms(config: &Config, fmt: &mut Formatter) -> bool {
+fn validate_transforms(opts: &Opts, config: &Config, fmt: &mut Formatter) -> bool {
     let enrichment_tables = stub_enrichment_tables(config);
     let mut definition_cache = HashMap::new();
     let mut errors = Vec::new();
+    let mut warnings = Vec::new();
 
     for (key, transform) in config.transforms() {
         let input_definitions = topology::schema::input_definitions(
@@ -329,24 +330,42 @@ fn validate_transforms(config: &Config, fmt: &mut Formatter) -> bool {
             ..Default::default()
         };
 
-        for err in transform
-            .inner
-            .validate_with_context(&context)
-            .err()
-            .into_iter()
-            .flatten()
-        {
-            errors.push(format!("Transform \"{key}\": {err}"));
-        }
+        let validation = transform.inner.validate_with_context(&context);
+        warnings.extend(
+            validation
+                .warnings
+                .into_iter()
+                .map(|warning| format!("Transform \"{key}\": {warning}")),
+        );
+        errors.extend(
+            validation
+                .errors
+                .into_iter()
+                .map(|err| format!("Transform \"{key}\": {err}")),
+        );
     }
 
-    if errors.is_empty() {
-        fmt.success("Transforms configuration");
-        true
-    } else {
+    if !errors.is_empty() {
         fmt.title("Transform errors");
         fmt.sub_error(errors);
+        if !warnings.is_empty() {
+            fmt.title("Transform warnings");
+            fmt.sub_warning(warnings);
+        }
+        return false;
+    }
+
+    if warnings.is_empty() {
+        fmt.success("Transforms configuration");
+        true
+    } else if opts.deny_warnings {
+        fmt.title("Transform warnings");
+        fmt.sub_error(warnings);
         false
+    } else {
+        fmt.title("Transforms configuration with warnings");
+        fmt.sub_warning(warnings);
+        true
     }
 }
 

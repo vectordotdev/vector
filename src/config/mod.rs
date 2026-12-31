@@ -68,7 +68,8 @@ pub use sink::{BoxedSink, SinkConfig, SinkContext, SinkHealthcheckOptions, SinkO
 pub use sink_validated::{DynValidatedSink, ValidatedSink};
 pub use source::{BoxedSource, SourceConfig, SourceContext, SourceOuter};
 pub use transform::{
-    BoxedTransform, TransformConfig, TransformContext, TransformOuter, get_transform_output_ids,
+    BoxedTransform, TransformConfig, TransformContext, TransformOuter, TransformValidation,
+    get_transform_output_ids,
 };
 pub use unit_test::{UnitTestResult, build_unit_tests, build_unit_tests_main};
 pub use unix::UnixOnly;

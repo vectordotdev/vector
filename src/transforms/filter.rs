@@ -8,7 +8,7 @@ use crate::{
     conditions::{AnyCondition, Condition},
     config::{
         DataType, GenerateConfig, Input, OutputId, TransformConfig, TransformContext,
-        TransformOutput,
+        TransformOutput, TransformValidation,
     },
     event::Event,
     internal_events::FilterEventsDropped,
@@ -49,10 +49,12 @@ impl TransformConfig for FilterConfig {
         )?)))
     }
 
-    fn validate_with_context(&self, context: &TransformContext) -> Result<(), Vec<String>> {
-        self.condition
-            .validate(&context.enrichment_tables, &context.metrics_storage)
-            .map_err(|e| vec![e.to_string()])
+    fn validate_with_context(&self, context: &TransformContext) -> TransformValidation {
+        TransformValidation::from_result(
+            self.condition
+                .validate(&context.enrichment_tables, &context.metrics_storage)
+                .map_err(|e| e.to_string()),
+        )
     }
 
     fn input(&self) -> Input {

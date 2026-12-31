@@ -7,7 +7,10 @@ use vector_lib::{config::clone_input_definitions, configurable::configurable_com
 use super::transform::Throttle;
 use crate::{
     conditions::AnyCondition,
-    config::{DataType, Input, OutputId, TransformConfig, TransformContext, TransformOutput},
+    config::{
+        DataType, Input, OutputId, TransformConfig, TransformContext, TransformOutput,
+        TransformValidation,
+    },
     schema,
     template::UnconfinedTemplate,
     transforms::Transform,
@@ -107,15 +110,24 @@ impl TransformConfig for ThrottleConfig {
         }
     }
 
-    fn validate_with_context(&self, context: &TransformContext) -> Result<(), Vec<String>> {
-        if let Some(Err(e)) = self
+    fn validate_with_context(&self, context: &TransformContext) -> TransformValidation {
+        match self
             .exclude
             .as_ref()
             .map(|c| c.validate(&context.enrichment_tables, &context.metrics_storage))
         {
-            Err(vec![format!("exclude: {e}")])
-        } else {
-            Ok(())
+            Some(Err(e)) => TransformValidation {
+                warnings: Vec::new(),
+                errors: vec![format!("exclude: {e}")],
+            },
+            Some(Ok(warnings)) => TransformValidation {
+                warnings: warnings
+                    .into_iter()
+                    .map(|w| format!("exclude: {w}"))
+                    .collect(),
+                errors: Vec::new(),
+            },
+            None => TransformValidation::default(),
         }
     }
 }

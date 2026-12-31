@@ -6,7 +6,7 @@ use crate::{
     conditions::{AnyCondition, ConditionConfig, VrlConfig},
     config::{
         DataType, GenerateConfig, Input, OutputId, TransformConfig, TransformContext,
-        TransformOutput,
+        TransformOutput, TransformValidation,
     },
     schema,
     sinks::prelude::configurable_component,
@@ -134,24 +134,24 @@ impl TransformConfig for ExclusiveRouteConfig {
         }
     }
 
-    fn validate_with_context(&self, context: &TransformContext) -> Result<(), Vec<String>> {
-        let errors: Vec<String> = self
-            .routes
-            .iter()
-            .filter_map(|route| {
-                route
-                    .condition
-                    .validate(&context.enrichment_tables, &context.metrics_storage)
-                    .err()
-                    .map(|e| format!("route \"{}\": {e}", route.name))
-            })
-            .collect();
-
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
+    fn validate_with_context(&self, context: &TransformContext) -> TransformValidation {
+        let mut errors = Vec::new();
+        let mut warnings = Vec::new();
+        for route in &self.routes {
+            match route
+                .condition
+                .validate(&context.enrichment_tables, &context.metrics_storage)
+            {
+                Ok(route_warnings) => warnings.extend(
+                    route_warnings
+                        .into_iter()
+                        .map(|w| format!("route \"{}\": {w}", route.name)),
+                ),
+                Err(e) => errors.push(format!("route \"{}\": {e}", route.name)),
+            }
         }
+
+        TransformValidation { warnings, errors }
     }
 
     fn outputs(

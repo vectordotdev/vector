@@ -138,6 +138,28 @@ impl ConditionConfig {
             ConditionConfig::DatadogSearch(x) => x.build(enrichment_tables, metrics_storage),
         }
     }
+
+    /// Builds the configured condition, returning any non-fatal compilation
+    /// warnings alongside it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a VRL condition fails to compile or does not return a boolean.
+    pub fn build_with_warnings(
+        &self,
+        enrichment_tables: &vector_lib::enrichment::TableRegistry,
+        metrics_storage: &MetricsStorage,
+    ) -> crate::Result<(Condition, Vec<String>)> {
+        match self {
+            ConditionConfig::IsLog => Ok((Condition::IsLog, Vec::new())),
+            ConditionConfig::IsMetric => Ok((Condition::IsMetric, Vec::new())),
+            ConditionConfig::IsTrace => Ok((Condition::IsTrace, Vec::new())),
+            ConditionConfig::Vrl(x) => x.build_with_warnings(enrichment_tables, metrics_storage),
+            ConditionConfig::DatadogSearch(x) => {
+                x.build_with_warnings(enrichment_tables, metrics_storage)
+            }
+        }
+    }
 }
 
 pub trait Conditional: std::fmt::Debug {
@@ -172,6 +194,22 @@ pub trait ConditionalConfig: std::fmt::Debug + Send + Sync + dyn_clone::DynClone
         enrichment_tables: &vector_lib::enrichment::TableRegistry,
         metrics_storage: &MetricsStorage,
     ) -> crate::Result<Condition>;
+
+    /// Builds the condition, returning any non-fatal compilation warnings
+    /// alongside it instead of only logging them. Used by `vector validate`
+    /// so `--deny-warnings` can fail on them.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`ConditionalConfig::build`].
+    fn build_with_warnings(
+        &self,
+        enrichment_tables: &vector_lib::enrichment::TableRegistry,
+        metrics_storage: &MetricsStorage,
+    ) -> crate::Result<(Condition, Vec<String>)> {
+        self.build(enrichment_tables, metrics_storage)
+            .map(|condition| (condition, Vec::new()))
+    }
 }
 
 dyn_clone::clone_trait_object!(ConditionalConfig);
@@ -234,17 +272,35 @@ impl AnyCondition {
         }
     }
 
-    /// Checks that the condition can be built, discarding the result.
+    /// Checks that the condition can be built, discarding the result and
+    /// returning any non-fatal compilation warnings.
     ///
     /// # Errors
     ///
     /// Returns an error if a VRL condition fails to compile or does not return a boolean.
+    #[allow(
+        clippy::default_trait_access,
+        reason = "Preserve inferred default types"
+    )]
     pub fn validate(
         &self,
         enrichment_tables: &vector_lib::enrichment::TableRegistry,
         metrics_storage: &MetricsStorage,
-    ) -> crate::Result<()> {
-        self.build(enrichment_tables, metrics_storage).map(|_| ())
+    ) -> crate::Result<Vec<String>> {
+        match self {
+            AnyCondition::String(s) => {
+                let vrl_config = VrlConfig {
+                    source: s.clone(),
+                    runtime: Default::default(),
+                };
+                vrl_config
+                    .build_with_warnings(enrichment_tables, metrics_storage)
+                    .map(|(_, warnings)| warnings)
+            }
+            AnyCondition::Map(m) => m
+                .build_with_warnings(enrichment_tables, metrics_storage)
+                .map(|(_, warnings)| warnings),
+        }
     }
 }
 

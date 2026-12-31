@@ -38,6 +38,18 @@ impl ConditionalConfig for VrlConfig {
         enrichment_tables: &vector_lib::enrichment::TableRegistry,
         metrics_storage: &MetricsStorage,
     ) -> crate::Result<Condition> {
+        let (condition, warnings) = self.build_with_warnings(enrichment_tables, metrics_storage)?;
+        for warnings in warnings {
+            warn!(message = "VRL compilation warning.", %warnings);
+        }
+        Ok(condition)
+    }
+
+    fn build_with_warnings(
+        &self,
+        enrichment_tables: &vector_lib::enrichment::TableRegistry,
+        metrics_storage: &MetricsStorage,
+    ) -> crate::Result<(Condition, Vec<String>)> {
         // TODO(jean): re-add this to VRL
         // let constraint = TypeConstraint {
         //     allow_any: false,
@@ -68,16 +80,20 @@ impl ConditionalConfig for VrlConfig {
             return Err("VRL conditions must return a boolean.".into());
         }
 
-        if !warnings.is_empty() {
-            let warnings = format_vrl_diagnostics(&self.source, warnings);
-            warn!(message = "VRL compilation warning.", %warnings);
-        }
+        let warnings = if warnings.is_empty() {
+            Vec::new()
+        } else {
+            vec![format_vrl_diagnostics(&self.source, warnings)]
+        };
 
         match self.runtime {
-            VrlRuntime::Ast => Ok(Condition::Vrl(Vrl {
-                program,
-                source: self.source.clone(),
-            })),
+            VrlRuntime::Ast => Ok((
+                Condition::Vrl(Vrl {
+                    program,
+                    source: self.source.clone(),
+                }),
+                warnings,
+            )),
         }
     }
 }
