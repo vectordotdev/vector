@@ -10,6 +10,7 @@ use vector_lib::{
     schema,
     sink::{StreamSink, VectorSink},
 };
+use vrl::value::Kind;
 
 use crate::{
     conditions::Condition,
@@ -20,6 +21,17 @@ use crate::{
     sinks::Healthcheck,
     sources,
 };
+
+/// The schema of events fed into a unit test, following the global log namespace.
+fn test_input_definition(log_namespace: LogNamespace) -> schema::Definition {
+    match log_namespace {
+        LogNamespace::Legacy => schema::Definition::default_legacy_namespace(),
+        // The root can be any type, so VRL is type checked as it is in a running topology.
+        LogNamespace::Vector => {
+            schema::Definition::new_with_default_metadata(Kind::any(), [log_namespace])
+        }
+    }
+}
 
 /// Configuration for the `unit_test` source.
 #[configurable_component(source("unit_test", "Unit test."))]
@@ -46,10 +58,10 @@ impl SourceConfig for UnitTestSourceConfig {
         }))
     }
 
-    fn outputs(&self, _global_log_namespace: LogNamespace) -> Vec<SourceOutput> {
+    fn outputs(&self, global_log_namespace: LogNamespace) -> Vec<SourceOutput> {
         vec![SourceOutput::new_maybe_logs(
             DataType::all_bits(),
-            schema::Definition::default_legacy_namespace(),
+            test_input_definition(global_log_namespace),
         )]
     }
 
