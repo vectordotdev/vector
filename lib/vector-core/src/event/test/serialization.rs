@@ -1034,3 +1034,35 @@ fn eventarray_encode_recoverable_returns_oversized_array() {
         .unwrap();
     assert_eq!(buffer, encoded);
 }
+
+#[test]
+fn proto_logs_match_generated_code() {
+    fn inner(logs: Vec<(Value, EventMetadata)>) {
+        let logs: Vec<_> = logs
+            .into_iter()
+            .map(|(value, metadata)| LogEvent::from_parts(value, metadata))
+            .collect();
+        let generated = proto::EventArray::from(EventArray::Logs(logs.clone())).encode_to_vec();
+        assert_eq!(proto::logs::encode(&logs, usize::MAX).unwrap(), generated);
+        assert_eq!(
+            EventArray::Logs(proto::logs::decode(&generated).unwrap()),
+            proto::EventArray::decode(&*generated)
+                .unwrap()
+                .try_into()
+                .unwrap()
+        );
+    }
+    QuickCheck::new().quickcheck(inner as fn(_));
+}
+
+#[test]
+fn proto_logs_decode_limits_nesting() {
+    let encode = |levels| {
+        let value = (0..levels).fold(Value::Null, |value, _| Value::Array(vec![value]));
+        let log = LogEvent::from_parts(value, EventMetadata::default());
+        proto::logs::encode(&[log], usize::MAX).unwrap()
+    };
+    let max = MAX_VALUE_NESTING_FRAMES / ARRAY_FRAME_COST;
+    assert!(proto::logs::decode(&encode(max)).is_some());
+    assert!(proto::logs::decode(&encode(max + 1)).is_none());
+}

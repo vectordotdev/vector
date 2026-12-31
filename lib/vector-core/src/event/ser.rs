@@ -291,6 +291,11 @@ impl Encodable for EventArray {
         B: Buf + Clone,
     {
         if metadata.contains(EventEncodableMetadataFlags::DiskBufferV1CompatibilityMode) {
+            if buffer.chunk().len() == buffer.remaining()
+                && let Some(logs) = proto::logs::decode(buffer.chunk())
+            {
+                return Ok(Self::Logs(logs));
+            }
             match proto::EventArray::decode(buffer.clone()) {
                 Ok(array) => array.try_into(),
                 Err(event_array) => match proto::EventWrapper::decode(buffer) {
@@ -324,6 +329,19 @@ impl Bufferable for EventArray {
         B: BufMut,
     {
         check_event_array_nesting_cost(&self).map_err(EncodeFailure::Other)?;
+
+        if let Self::Logs(logs) = &self {
+            return match proto::logs::encode(logs, buffer.remaining_mut()) {
+                Ok(encoded) => {
+                    buffer.put_slice(&encoded);
+                    Ok(())
+                }
+                Err(required_len) => Err(EncodeFailure::TooLarge {
+                    value: self,
+                    required_len,
+                }),
+            };
+        }
 
         let array = proto::EventArray::from(self);
         let required_len = match array.encode(buffer) {

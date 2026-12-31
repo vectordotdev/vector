@@ -8,7 +8,7 @@ use vector_core::{
 };
 use vrl::{path, value::Value};
 
-fn flat() -> serde_json::Value {
+pub(super) fn flat() -> serde_json::Value {
     let mut map = serde_json::Map::new();
     for i in 0..10 {
         map.insert(
@@ -23,7 +23,7 @@ fn flat() -> serde_json::Value {
     serde_json::Value::Object(map)
 }
 
-fn nested() -> serde_json::Value {
+pub(super) fn nested() -> serde_json::Value {
     json!({
         "message": "GET /api/v1/users?page=2 HTTP/1.1 200 1534 13ms",
         "host": "ip-10-0-0-1.ec2.internal",
@@ -70,7 +70,7 @@ fn nested() -> serde_json::Value {
 }
 
 /// 20 copies of `nested` under distinct keys, ~25KB of JSON.
-fn large() -> serde_json::Value {
+pub(super) fn large() -> serde_json::Value {
     let mut map = serde_json::Map::new();
     for i in 0..20 {
         map.insert(format!("service_{i}"), nested());
