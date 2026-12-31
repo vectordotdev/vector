@@ -10,7 +10,7 @@ use snafu::Snafu;
 use stream_cancel::Trigger;
 use tokio::{
     sync::{mpsc, watch},
-    time::{Duration, Instant, interval, sleep_until},
+    time::{Duration, Instant, interval, sleep_until, timeout_at},
 };
 use tracing::Instrument;
 use vector_lib::{
@@ -84,6 +84,9 @@ pub struct RunningTopology {
     pending_reload: Option<HashSet<ComponentKey>>,
     sink_confinement_gauges: HashMap<ComponentKey, Gauge>,
     orphaned_disk_buffer_scanner: OrphanedDiskBufferScanner,
+    /// How long a reload waits for a removed sink's changing or removed upstreams to drain into it
+    /// before abandoning it.
+    removed_sink_drain_timeout: Duration,
 }
 
 /// How long each wait for disk buffer locks can delay a reload.
@@ -137,7 +140,13 @@ impl RunningTopology {
             pending_reload: None,
             sink_confinement_gauges: HashMap::new(),
             orphaned_disk_buffer_scanner: OrphanedDiskBufferScanner::new(),
+            removed_sink_drain_timeout: Duration::from_secs(30),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn set_removed_sink_drain_timeout(&mut self, timeout: Duration) {
+        self.removed_sink_drain_timeout = timeout;
     }
 
     /// Gets the configuration that represents this running topology.
@@ -493,6 +502,32 @@ impl RunningTopology {
         diff: &ConfigDiff,
         new_config: &Config,
     ) -> HashMap<ComponentKey, BuiltBuffer> {
+        let removed_sinks = diff
+            .sinks
+            .to_remove
+            .iter()
+            .chain(diff.enrichment_tables.sinks.to_remove.iter())
+            .collect::<Vec<_>>();
+
+        // A changing or removed upstream keeps a removed sink's input sender until it drains, so
+        // that sink can still receive the upstream's queued events. That drain can stall on a
+        // sibling sink's full reused buffer until `spawn_diff`, deadlocking a reload that waits for
+        // the removed sink to shut down. Keep those upstreams' control channels past
+        // `remove_outputs` so a stalled upstream can be told to abandon the sink. `remove_inputs`
+        // does not send these upstreams a `Remove` below, because their outputs are already gone.
+        let mut destroyed_upstreams = removed_sinks
+            .iter()
+            .map(|&key| {
+                let old_inputs = self.config.inputs_for_node(key).expect("node exists");
+                let controls = old_inputs
+                    .iter()
+                    .filter(|input| producer_destroyed(diff, &input.component))
+                    .filter_map(|input| Some((input.clone(), self.outputs.get(input)?.clone())))
+                    .collect::<Vec<_>>();
+                (key.clone(), controls)
+            })
+            .collect::<HashMap<_, _>>();
+
         // First, we shutdown any changed/removed sources. This ensures that we can allow downstream
         // components to terminate naturally by virtue of the flow of events stopping.
         if diff.sources.any_changed_or_removed()
@@ -694,12 +729,6 @@ impl RunningTopology {
             .collect::<HashSet<_>>();
 
         // First, we remove any inputs to removed sinks so they can naturally shut down.
-        let removed_sinks = diff
-            .sinks
-            .to_remove
-            .iter()
-            .chain(diff.enrichment_tables.sinks.to_remove.iter())
-            .collect::<Vec<_>>();
         for key in &removed_sinks {
             debug!(component_id = %key, "Removing sink.");
 
@@ -809,11 +838,13 @@ impl RunningTopology {
         //
         // If a sink we're removing isn't tying up any resource that a changed/added sink depends
         // on, we don't bother waiting for it to shutdown.
+        let abandon_deadline = Instant::now() + self.removed_sink_drain_timeout;
         for key in &removed_sinks {
             let previous = self.tasks.remove(key).unwrap();
             if wait_for_sinks.contains(key) {
                 debug!(message = "Waiting for sink to shutdown.", component_id = %key);
-                previous.await.unwrap().unwrap();
+                let upstreams = destroyed_upstreams.remove(*key).unwrap_or_default();
+                wait_for_removed_sink(key, previous, upstreams, abandon_deadline).await;
             } else {
                 drop(previous); // detach and forget
             }
@@ -1560,6 +1591,46 @@ impl RunningTopology {
     }
 }
 
+/// Waits for a removed sink to shut down.
+///
+/// If the sink is still running at `deadline`, every changing or removed upstream in `upstreams`
+/// abandons it, so a stalled upstream drops the sink's input sender and fails the acknowledgements
+/// of events it would have sent there.
+async fn wait_for_removed_sink(
+    key: &ComponentKey,
+    mut task: TaskHandle,
+    upstreams: Vec<(OutputId, ControlChannel)>,
+    deadline: Instant,
+) {
+    let output = if upstreams.is_empty() {
+        task.await
+    } else if let Ok(output) = timeout_at(deadline, &mut task).await {
+        output
+    } else {
+        for (input, control) in upstreams {
+            warn!(
+                message = "Abandoning removed sink still waiting on its upstream to drain.",
+                component_id = %key,
+                fanout_id = %input,
+            );
+            _ = control.send(ControlMessage::Abandon(key.clone()));
+        }
+        task.await
+    };
+    output.unwrap().unwrap();
+}
+
+/// Returns whether this reload destroys `key`'s fanout, because the producer is changing or being
+/// removed.
+fn producer_destroyed(diff: &ConfigDiff, key: &ComponentKey) -> bool {
+    diff.sources.to_change.contains(key)
+        || diff.sources.to_remove.contains(key)
+        || diff.transforms.to_change.contains(key)
+        || diff.transforms.to_remove.contains(key)
+        || diff.enrichment_tables.sources.to_change.contains(key)
+        || diff.enrichment_tables.sources.to_remove.contains(key)
+}
+
 /// Returns the subset of `output_ids` whose upstream fanout was replaced during this reload and so
 /// must be reattached to the still-running downstream consumer.
 ///
@@ -1568,14 +1639,6 @@ impl RunningTopology {
 /// source removed while a regular source with the same key was added, or a transform removed while
 /// a source with the same key was added).
 fn get_changed_outputs(diff: &ConfigDiff, output_ids: &Inputs<OutputId>) -> Vec<OutputId> {
-    let producer_destroyed = |key: &ComponentKey| {
-        diff.sources.to_change.contains(key)
-            || diff.sources.to_remove.contains(key)
-            || diff.transforms.to_change.contains(key)
-            || diff.transforms.to_remove.contains(key)
-            || diff.enrichment_tables.sources.to_change.contains(key)
-            || diff.enrichment_tables.sources.to_remove.contains(key)
-    };
     let producer_recreated = |key: &ComponentKey| {
         diff.sources.to_change.contains(key)
             || diff.sources.to_add.contains(key)
@@ -1587,7 +1650,7 @@ fn get_changed_outputs(diff: &ConfigDiff, output_ids: &Inputs<OutputId>) -> Vec<
 
     output_ids
         .iter()
-        .filter(|id| producer_destroyed(&id.component) && producer_recreated(&id.component))
+        .filter(|id| producer_destroyed(diff, &id.component) && producer_recreated(&id.component))
         .cloned()
         .collect()
 }
