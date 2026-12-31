@@ -351,8 +351,11 @@ fn parses_endpoints() {
         ok("udp://router.example.com:162/"),
         ("router.example.com".into(), 162)
     );
-    assert_eq!(ok("[2001:db8::1]"), ("2001:db8::1".into(), 161));
-    assert_eq!(ok("udp://[2001:db8::1]:1161"), ("2001:db8::1".into(), 1161));
+    assert_eq!(ok("[2001:db8::1]"), ("[2001:db8::1]".into(), 161));
+    assert_eq!(
+        ok("udp://[2001:db8::1]:1161"),
+        ("[2001:db8::1]".into(), 1161)
+    );
 
     for bad in [
         "tcp://10.0.0.1",
@@ -423,8 +426,11 @@ fn test_mib() -> Mib {
     mib.insert(oid("1.3.6.1.2.1.2.2.1.10.1"), Value::Counter32(1));
     // The second row of this column cannot be decoded.
     mib.insert(oid("1.3.6.1.4.1.1.3.1"), Value::OctetString(b"a"));
-    mib.insert(oid("1.3.6.1.4.1.1.3.2"), Value::IpAddress([0; 4]));
+    mib.insert(oid("1.3.6.1.4.1.1.3.2"), Value::OctetString(UNREADABLE));
     mib.insert(oid("1.3.6.1.4.1.1.3.3"), Value::OctetString(b"c"));
+    // This column can be read completely, but the object after it cannot.
+    mib.insert(oid("1.3.6.1.4.1.1.4.1"), Value::Integer(1));
+    mib.insert(oid("1.3.6.1.4.1.1.5.1"), Value::OctetString(UNREADABLE));
     mib
 }
 
@@ -446,8 +452,6 @@ fn encode_varbind(oid: &[u64], value: &Value<'_>) -> Vec<u8> {
         Value::Counter32(n) => field(snmp::TYPE_COUNTER32, &i64::from(*n).to_be_bytes()),
         Value::Timeticks(n) => field(snmp::TYPE_TIMETICKS, &i64::from(*n).to_be_bytes()),
         Value::Counter64(n) => field(snmp::TYPE_COUNTER64, &n.to_be_bytes()),
-        // Some agents send an address without its bytes, which `snmp2` does not accept.
-        Value::IpAddress(_) => field(snmp::TYPE_IPADDRESS, &[]),
         Value::EndOfMibView => field(snmp::SNMP_ENDOFMIBVIEW, &[]),
         Value::NoSuchObject => field(snmp::SNMP_NOSUCHOBJECT, &[]),
         other => panic!("the fake agent cannot encode {other:?}"),
@@ -467,8 +471,25 @@ fn encode_response(
     response.error_status = error_status;
     response.error_index = error_index;
     response.varbinds = snmp2::Varbinds::from_bytes(varbinds);
-    response.to_bytes().expect("response should encode")
+    let mut bytes = response.to_bytes().expect("response should encode");
+    // Change the type here, because `Pdu` cannot encode a value that it cannot decode.
+    let mut position = 0;
+    while let Some(found) = bytes[position..]
+        .windows(UNREADABLE.len())
+        .position(|window| window == UNREADABLE)
+    {
+        position += found;
+        bytes[position - 2] = UNSUPPORTED_TYPE;
+        position += UNREADABLE.len();
+    }
+    bytes
 }
+
+/// The fake agent sends this value with a type that `snmp2` does not support.
+const UNREADABLE: &[u8] = b"unreadable";
+
+/// The obsolete `UInteger32` type.
+const UNSUPPORTED_TYPE: u8 = 0x47;
 
 /// The fake agent answers `tooBig` to a GET for more OIDs than this.
 const MAX_OIDS_PER_RESPONSE: usize = 4;
@@ -546,7 +567,7 @@ fn answer(mib: &Mib, community: &[u8], request: &[u8]) -> Option<Vec<u8>> {
     Some(encode_response(&pdu, snmp::ERRSTATUS_NOERROR, 0, &varbinds))
 }
 
-async fn spawn_agent(community: &'static [u8]) -> SocketAddr {
+pub(super) async fn spawn_agent(community: &'static [u8]) -> SocketAddr {
     spawn_counting_agent(community).await.0
 }
 
@@ -935,6 +956,28 @@ tables:
 }
 
 #[tokio::test]
+async fn keeps_columns_that_are_followed_by_an_unreadable_value() {
+    let address = spawn_agent(b"secret").await;
+    for version in ["v1", "v2c"] {
+        let config = parse(&format!(
+            r#"
+endpoints: ["udp://{address}"]
+version: {version}
+community: secret
+tables:
+  - name: readable
+    columns: [{{ name: value, oid: 1.3.6.1.4.1.1.4 }}]
+"#
+        ));
+
+        let outcome = poll_once(&config).await;
+
+        assert_eq!(metric_names(&outcome), ["readable_value", "up"]);
+        assert!(outcome.request_errors.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn ignores_duplicate_responses() {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut config = agent_config(socket.local_addr().unwrap(), "v2c");
@@ -1062,13 +1105,10 @@ async fn counts_the_bytes_of_every_datagram() {
 }
 
 #[tokio::test]
-async fn finds_the_address_that_responds() {
-    // `localhost` may resolve to `::1` first, where nothing listens.
+async fn polls_localhost() {
     let port = spawn_agent(b"secret").await.port();
     let mut config = agent_config(SocketAddr::from(([127, 0, 0, 1], port)), "v2c");
     config.endpoints = vec![format!("localhost:{port}")];
-    config.scrape_timeout = Duration::from_millis(500);
-    config.retries = 1;
 
     let outcome = poll_once(&config).await;
     assert!(outcome.request_errors.is_empty());

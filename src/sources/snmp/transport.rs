@@ -2,7 +2,7 @@
 
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -11,6 +11,8 @@ use std::{
 
 use snmp2::DatagramTransport;
 use tokio::net::UdpSocket;
+
+use crate::sinks::util::udp::find_bind_address;
 
 /// A connected UDP socket that counts the bytes it receives.
 pub(super) struct CountingSocket {
@@ -24,11 +26,7 @@ impl CountingSocket {
         address: SocketAddr,
         received_bytes: Arc<AtomicUsize>,
     ) -> io::Result<Self> {
-        let local: IpAddr = match address {
-            SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
-            SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
-        };
-        let socket = UdpSocket::bind((local, 0)).await?;
+        let socket = UdpSocket::bind(find_bind_address(&address)).await?;
         socket.connect(address).await?;
         Ok(Self {
             socket,

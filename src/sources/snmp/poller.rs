@@ -2,7 +2,8 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fmt, io, iter,
+    fmt, iter,
+    net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -15,18 +16,20 @@ use itertools::Itertools as _;
 use snafu::Snafu;
 use snmp2::{
     Oid, TransportSession,
-    snmp::{ERRSTATUS_NOERROR, ERRSTATUS_NOSUCHNAME},
+    snmp::{ERRSTATUS_NOERROR, ERRSTATUS_NOSUCHNAME, ERRSTATUS_TOOBIG},
 };
-use tokio::{net::lookup_host, time::timeout};
+use tokio::time::timeout;
 use vector_lib::sensitive_string::SensitiveString;
 
 use super::{
-    address::AddressSelector,
     config::{Conversion, MetricTypeOverride, SnmpVersion},
     convert::{Datum, NumericOid},
     transport::CountingSocket,
 };
-use crate::event::metric::{Metric, MetricKind, MetricTags, MetricValue};
+use crate::{
+    dns,
+    event::metric::{Metric, MetricKind, MetricTags, MetricValue},
+};
 
 /// Maximum number of OIDs requested in a single GET.
 ///
@@ -95,6 +98,12 @@ pub(super) enum PollError {
     #[snafu(display("Request timed out after {timeout:?}."))]
     Timeout { timeout: Duration },
 
+    #[snafu(display("Failed to resolve host: {source}"))]
+    Dns { source: dns::DnsError },
+
+    #[snafu(display("Host has no addresses."))]
+    NoAddresses,
+
     #[snafu(display("Failed to open session: {source}"))]
     Connect { source: std::io::Error },
 
@@ -123,6 +132,8 @@ impl PollError {
         matches!(
             self,
             Self::Timeout { .. }
+                | Self::Dns { .. }
+                | Self::NoAddresses
                 | Self::Connect { .. }
                 // The host rejected the request, for example because nothing listens on the port.
                 // `Send` is left out, because it can be about a single request, such as a large one.
@@ -132,13 +143,14 @@ impl PollError {
         )
     }
 
-    /// Whether the agent responded, but without the requested values. This may be caused by one of
-    /// them, or by their total size.
-    const fn is_missing_values(&self) -> bool {
-        matches!(
-            self,
-            Self::ErrorStatus { .. } | Self::UnreadableValue { .. }
-        )
+    /// Whether a request for fewer values can succeed, because the error is about one of the values
+    /// or about their total size. Errors about the whole request have no index.
+    const fn is_about_values(&self) -> bool {
+        match self {
+            Self::ErrorStatus { status, index } => *status == ERRSTATUS_TOOBIG || *index != 0,
+            Self::UnreadableValue { .. } => true,
+            _ => false,
+        }
     }
 
     /// Whether the agent's engine boots or time changed. The session has already been updated to
@@ -199,6 +211,16 @@ enum Request<'a> {
     GetBulk(&'a NumericOid),
 }
 
+/// The values of a table column.
+#[derive(Default)]
+struct Column {
+    /// The index of each row, with its value.
+    cells: Vec<(Vec<u64>, Datum)>,
+    /// Whether the walk ended at a value that cannot be decoded. `snmp2` does not tell its OID, so
+    /// it is unknown whether it belongs to this column or comes after it.
+    ends_unreadable: bool,
+}
+
 struct Response {
     error_status: u32,
     error_index: u32,
@@ -215,7 +237,8 @@ pub(super) struct Agent {
     /// Bytes received during the current poll, over all of its sessions.
     received_bytes: Arc<AtomicUsize>,
     next_request_id: i32,
-    addresses: AddressSelector,
+    /// The address of the host. It is resolved again after a poll without any response.
+    address: Option<SocketAddr>,
 }
 
 impl Agent {
@@ -233,7 +256,7 @@ impl Agent {
             session: None,
             received_bytes: Arc::default(),
             next_request_id: 1,
-            addresses: AddressSelector::default(),
+            address: None,
         }
     }
 
@@ -245,7 +268,6 @@ impl Agent {
         // Do not reuse the session of the previous poll. SNMPv3 agents reject requests that carry an
         // engine time from more than 150 seconds ago.
         self.session = None;
-        self.addresses.start_poll();
         let mut outcome = PollOutcome::default();
         let endpoint = self.endpoint.clone();
         let builder = MetricBuilder {
@@ -286,6 +308,9 @@ impl Agent {
                 .await;
         }
 
+        if !outcome.reachable {
+            self.address = None;
+        }
         outcome.metrics.push(builder.up(outcome.reachable));
         outcome.bytes = self.received_bytes.swap(0, Ordering::Relaxed);
         outcome
@@ -301,7 +326,7 @@ impl Agent {
                 Ok(values) => scalars.values.extend(values),
                 // Ask for fewer values at a time, so that one bad value does not affect the others,
                 // and responses that are too big get smaller.
-                Err(error) if error.is_missing_values() && batch.len() > 1 => {
+                Err(error) if error.is_about_values() && batch.len() > 1 => {
                     let (first, second) = batch.split_at(batch.len() / 2);
                     batches.extend([second, first]);
                 }
@@ -365,9 +390,18 @@ impl Agent {
         outcome: &mut PollOutcome,
     ) {
         let mut rows: BTreeMap<Vec<u64>, Vec<(&PlannedField, Datum)>> = BTreeMap::new();
+        // The columns that ended at an unreadable value, with the index of their last row.
+        let mut unreadable = Vec::new();
         for column in &table.columns {
             match self.walk(&column.oid, outcome).await {
-                Ok(cells) => {
+                Ok(Column {
+                    cells,
+                    ends_unreadable,
+                }) => {
+                    if ends_unreadable {
+                        let last_row = cells.last().map(|(index, _)| index.clone());
+                        unreadable.push((column, last_row));
+                    }
                     for (index, datum) in cells {
                         rows.entry(index).or_default().push((column, datum));
                     }
@@ -377,6 +411,16 @@ impl Agent {
                     return;
                 }
             }
+        }
+
+        // The unreadable value belongs to the column if other columns have more rows.
+        let last_row = rows.keys().next_back();
+        if let Some((column, _)) = unreadable
+            .iter()
+            .find(|(_, column_end)| column_end.as_ref() < last_row)
+        {
+            outcome.record_failure(PollError::unreadable(&column.oid));
+            return;
         }
 
         let inherited = table
@@ -423,7 +467,7 @@ impl Agent {
         }
     }
 
-    /// Walks the subtree under `root`, returning the index below `root` and value of every varbind
+    /// Walks the column at `root`, returning the index below `root` and value of every varbind
     /// inside it.
     ///
     /// Every response is recorded in `outcome` as it arrives, so a walk that fails part-way still
@@ -432,8 +476,8 @@ impl Agent {
         &mut self,
         root: &NumericOid,
         outcome: &mut PollOutcome,
-    ) -> Result<Vec<(Vec<u64>, Datum)>, PollError> {
-        let mut cells = Vec::new();
+    ) -> Result<Column, PollError> {
+        let mut column = Column::default();
         let mut cursor = root.clone();
         let use_bulk = self.settings.version != SnmpVersion::V1;
 
@@ -447,7 +491,7 @@ impl Agent {
             outcome.reachable = true;
             if response.error_status == ERRSTATUS_NOSUCHNAME && !use_bulk {
                 // SNMPv1 end of MIB.
-                return Ok(cells);
+                return Ok(column);
             }
             if response.error_status != ERRSTATUS_NOERROR {
                 return Err(PollError::ErrorStatus {
@@ -457,20 +501,21 @@ impl Agent {
             }
             // Even at the end of the MIB there is a varbind, unless `snmp2` cannot decode it.
             if response.varbinds.is_empty() {
-                return Err(PollError::unreadable(root));
+                column.ends_unreadable = true;
+                return Ok(column);
             }
 
             for (oid, datum) in response.varbinds {
                 let index = match oid.index_under(root) {
                     Some(index) if datum != Datum::EndOfMibView => index.to_vec(),
-                    _ => return Ok(cells),
+                    _ => return Ok(column),
                 };
                 if oid.arcs() <= cursor.arcs() {
                     return Err(PollError::WalkNotIncreasing {
                         root: root.encoded().to_id_string(),
                     });
                 }
-                cells.push((index, datum));
+                column.cells.push((index, datum));
                 cursor = oid;
             }
         }
@@ -482,10 +527,7 @@ impl Agent {
         let mut resynced = false;
         loop {
             let error = match self.attempt(&request).await {
-                Ok(response) => {
-                    self.addresses.record_response();
-                    return Ok(response);
-                }
+                Ok(response) => return Ok(response),
                 Err(error) => error,
             };
             // Resynchronizing is a normal part of SNMPv3, so it does not use up a retry. It is
@@ -498,8 +540,6 @@ impl Agent {
             // response to the next one.
             self.session = None;
             resynced = false;
-            self.addresses
-                .record_failure(retries_left, self.settings.retries);
             if retries_left == 0 {
                 return Err(error);
             }
@@ -542,26 +582,24 @@ impl Agent {
 
     async fn session(&mut self) -> Result<&mut TransportSession<CountingSocket>, PollError> {
         if self.session.is_none() {
-            let destination = if let Some(address) = self.addresses.pinned() {
-                address
-            } else {
-                let addresses: Vec<_> = lookup_host((self.host.as_str(), self.port))
+            let address = match self.address {
+                Some(address) => address,
+                None => dns::Resolver
+                    .lookup_ip(self.host.clone())
                     .await
-                    .map_err(|source| PollError::Connect { source })?
-                    .unique()
-                    .collect();
-                self.addresses
-                    .select(&addresses)
-                    .ok_or_else(|| PollError::Connect {
-                        source: io::Error::new(io::ErrorKind::NotFound, "host has no addresses"),
-                    })?
+                    .map_err(|source| PollError::Dns { source })?
+                    .next()
+                    .map(|ip| SocketAddr::new(ip, self.port))
+                    .ok_or(PollError::NoAddresses)?,
             };
+            self.address = Some(address);
             let community = self.settings.community.inner().as_bytes();
             let request_id = self.next_request_id;
             // Start each new session at a different request ID, so a stale datagram addressed to a
             // previous session can never validate.
-            self.next_request_id = self.next_request_id.wrapping_add(1 << 20);
-            let socket = CountingSocket::connect(destination, Arc::clone(&self.received_bytes))
+            // Negative IDs are left out, because not every agent handles them.
+            self.next_request_id = self.next_request_id.wrapping_add(1 << 20) & i32::MAX;
+            let socket = CountingSocket::connect(address, Arc::clone(&self.received_bytes))
                 .await
                 .map_err(|source| PollError::Connect { source })?;
             let mut session = match self.settings.version {
@@ -686,10 +724,7 @@ struct MetricBuilder<'a> {
 impl MetricBuilder<'_> {
     /// Combines static tags, the endpoint tag and `extra`, in increasing order of precedence.
     fn base_tags<'t>(&self, extra: impl IntoIterator<Item = (&'t str, &'t str)>) -> MetricTags {
-        let mut tags = MetricTags::default();
-        for (key, value) in &self.plan.static_tags {
-            tags.replace(key.clone(), value.clone());
-        }
+        let mut tags = MetricTags::from(self.plan.static_tags.clone());
         if let Some(endpoint_tag) = &self.plan.endpoint_tag {
             tags.replace(endpoint_tag.clone(), self.endpoint.to_string());
         }
@@ -720,7 +755,9 @@ impl MetricBuilder<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use snmp2::snmp::{ERRSTATUS_AUTHORIZATIONERROR, ERRSTATUS_GENERR};
+
+    use super::{super::tests::spawn_agent, *};
 
     fn field(name: &str) -> PlannedField {
         PlannedField {
@@ -740,38 +777,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn splits_requests_only_for_errors_about_values() {
+        let error = |status, index| PollError::ErrorStatus { status, index };
+        assert!(error(ERRSTATUS_TOOBIG, 0).is_about_values());
+        assert!(error(ERRSTATUS_GENERR, 2).is_about_values());
+        assert!(!error(ERRSTATUS_AUTHORIZATIONERROR, 0).is_about_values());
+    }
+
     #[tokio::test]
-    async fn opens_a_new_session_for_every_poll() {
+    async fn resolves_the_host_again_only_after_a_poll_without_response() {
         let settings = SessionSettings {
             version: SnmpVersion::V2c,
-            community: "public".to_string().into(),
+            community: "secret".to_string().into(),
             security: None,
-            timeout: Duration::from_millis(100),
-            retries: 1,
+            timeout: Duration::from_millis(500),
+            retries: 0,
             max_repetitions: 10,
         };
-        // Every request fails, because nothing listens on this port.
-        let mut agent = Agent::new(String::new(), "127.0.0.1".to_string(), 1, settings);
-        let responding = "127.0.0.2:1".parse().expect("address should parse");
-        agent.addresses.select(&[responding]);
-        agent.addresses.record_response();
-        let oids = [NumericOid::parse("1.3.6.1").expect("OID should parse")];
-        assert!(agent.request(Request::Get(&oids)).await.is_err());
-
-        // The rest of the poll stays on the address that responded.
-        agent.session().await.expect("session should open");
-        assert_eq!(agent.addresses.pinned(), Some(responding));
-
-        // The next poll does not reuse the session.
         let plan = PollPlan {
             namespace: None,
             endpoint_tag: None,
             static_tags: BTreeMap::new(),
-            fields: Vec::new(),
+            fields: vec![field("missing")],
             tables: Vec::new(),
         };
-        agent.poll(&plan).await;
-        assert!(agent.session.is_none());
+        let mut agent = Agent::new(String::new(), "agent.invalid".to_string(), 161, settings);
+
+        // The name does not exist, so polls only work as long as it is not resolved.
+        let address = spawn_agent(b"secret").await;
+        agent.address = Some(address);
+        for _ in 0..2 {
+            assert!(agent.poll(&plan).await.reachable);
+            assert_eq!(agent.address, Some(address));
+        }
+
+        agent.address = Some(spawn_agent(b"other").await);
+        assert!(!agent.poll(&plan).await.reachable);
+        assert_eq!(agent.address, None);
     }
 
     #[test]

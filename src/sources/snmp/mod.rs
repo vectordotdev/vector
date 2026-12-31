@@ -18,7 +18,6 @@ use crate::{
     sources::{Source, source_with_error},
 };
 
-mod address;
 mod config;
 mod convert;
 mod poller;

@@ -1,10 +1,8 @@
 //! Conversion of SNMP values into the numbers and strings that make up Vector metrics.
 
-use std::{
-    fmt::Write as _,
-    net::{Ipv4Addr, Ipv6Addr},
-};
+use std::net::{Ipv4Addr, Ipv6Addr};
 
+use itertools::Itertools as _;
 use snmp2::{Oid, Value};
 
 use super::config::Conversion;
@@ -128,9 +126,9 @@ impl Datum {
     fn into_number(self) -> Result<Self, String> {
         match self {
             Self::Integer { .. } | Self::Float(_) => Ok(self),
-            Self::Bytes(bytes) => std::str::from_utf8(trim_nul(&bytes))
+            Self::Bytes(bytes) => std::str::from_utf8(&bytes)
                 .map_err(|_| "octet string is not valid UTF-8".to_string())
-                .and_then(parse_number),
+                .and_then(|text| parse_number(text.trim_end_matches('\0'))),
             Self::Text(text) => parse_number(&text),
             other => Err(format!("expected a number, got {}", other.describe())),
         }
@@ -164,8 +162,7 @@ impl Datum {
 /// Anything else is hex-encoded, which keeps the value lossless so that VRL can decode it with
 /// `decode_base16`.
 pub(super) fn render_bytes(bytes: &[u8]) -> String {
-    let trimmed = trim_nul(bytes);
-    match std::str::from_utf8(trimmed) {
+    match std::str::from_utf8(bytes).map(|text| text.trim_end_matches('\0')) {
         Ok(text)
             if text
                 .chars()
@@ -177,20 +174,8 @@ pub(super) fn render_bytes(bytes: &[u8]) -> String {
     }
 }
 
-fn trim_nul(bytes: &[u8]) -> &[u8] {
-    let end = bytes.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
-    &bytes[..end]
-}
-
 fn format_hwaddr(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 3);
-    for (i, byte) in bytes.iter().enumerate() {
-        if i > 0 {
-            out.push(':');
-        }
-        write!(out, "{byte:02x}").expect("writing to a String cannot fail");
-    }
-    out
+    bytes.iter().map(|byte| format!("{byte:02x}")).join(":")
 }
 
 /// Parses text as a number.

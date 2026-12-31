@@ -830,11 +830,6 @@ pub(super) fn parse_endpoint(endpoint: &str) -> Result<(String, u16), BuildError
         .host()
         .filter(|host| !host.is_empty())
         .ok_or_else(|| invalid("host is missing"))?;
-    // `http::Uri` keeps the brackets around IPv6 addresses.
-    let host = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host);
     // `http::Uri` drops a port it cannot parse, such as `host:abc`, instead of failing.
     let authority = uri.authority().map_or("", |authority| authority.as_str());
     let after_host = authority
