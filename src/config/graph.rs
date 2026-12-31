@@ -106,6 +106,13 @@ struct Edge {
 pub(super) struct Graph {
     nodes: HashMap<ComponentKey, NodeSpec>,
     edges: Vec<Edge>,
+    /// Reverse edge index keyed by target node runtime ID (`edge.to`), storing indices into
+    /// `edges` in insertion order.
+    edges_by_to: HashMap<ComponentKey, Vec<usize>>,
+    /// Reverse edge index keyed by target configured component ID (`nodes[&edge.to].component_id`),
+    /// storing indices into `edges` in insertion order across all runtime nodes owned by the
+    /// component.
+    edges_by_component: HashMap<ComponentKey, Vec<usize>>,
     input_errors: Vec<String>,
 }
 
@@ -142,6 +149,21 @@ impl Graph {
         Ok(graph)
     }
 
+    /// Appends an edge and maintains both reverse edge indices in insertion order.
+    fn push_edge(&mut self, from: OutputId, to: ComponentKey) {
+        let edge_idx = self.edges.len();
+        let component_id = self.nodes[&to].component_id.clone();
+        self.edges_by_to
+            .entry(to.clone())
+            .or_default()
+            .push(edge_idx);
+        self.edges_by_component
+            .entry(component_id)
+            .or_default()
+            .push(edge_idx);
+        self.edges.push(Edge { from, to });
+    }
+
     /// Reports unresolved inputs after construction. Partial graphs used while
     /// preparing config unit tests can be inspected before this check.
     pub(super) fn check_inputs(&self) -> Result<(), Vec<String>> {
@@ -160,10 +182,7 @@ impl Graph {
         wildcard_matching: WildcardMatching,
     ) -> Result<(), String> {
         if let Some(output_id) = available_outputs.get(from) {
-            self.edges.push(Edge {
-                from: output_id.clone(),
-                to: to.clone(),
-            });
+            self.push_edge(output_id.clone(), to.clone());
             Ok(())
         } else {
             let component_kind = self.nodes[to].kind;
@@ -273,27 +292,25 @@ impl Graph {
                     visited.insert(n.clone());
                     stack.insert(n.clone());
                 }
-                let inputs = self
-                    .edges
-                    .iter()
-                    .filter(|e| e.to == n)
-                    .map(|e| e.from.clone());
-                for input in inputs {
-                    if !visited.contains(&input.component) {
-                        traversal.push_back(input.component);
-                    } else if stack.contains(&input.component) {
-                        // we reached the node while it is on the current stack - it's a cycle
-                        let path = stack
-                            .iter()
-                            .skip(1) // skip the sink
-                            .rev()
-                            .map(std::string::ToString::to_string)
-                            .collect::<Vec<_>>();
-                        return Err(format!(
-                            "Cyclic dependency detected in the chain [ {} -> {} ]",
-                            input.component.id(),
-                            path.join(" -> ")
-                        ));
+                if let Some(edge_indices) = self.edges_by_to.get(&n) {
+                    for &edge_idx in edge_indices {
+                        let input = &self.edges[edge_idx].from;
+                        if !visited.contains(&input.component) {
+                            traversal.push_back(input.component.clone());
+                        } else if stack.contains(&input.component) {
+                            // we reached the node while it is on the current stack - it's a cycle
+                            let path = stack
+                                .iter()
+                                .skip(1) // skip the sink
+                                .rev()
+                                .map(std::string::ToString::to_string)
+                                .collect::<Vec<_>>();
+                            return Err(format!(
+                                "Cyclic dependency detected in the chain [ {} -> {} ]",
+                                input.component.id(),
+                                path.join(" -> ")
+                            ));
+                        }
                     }
                 }
             }
@@ -335,11 +352,14 @@ impl Graph {
 
     /// Resolves inputs belonging to a configured component, including its table tasks.
     pub(super) fn inputs_for_component(&self, component: &ComponentKey) -> Vec<OutputId> {
-        self.edges
-            .iter()
-            .filter(|edge| &self.nodes[&edge.to].component_id == component)
-            .map(|edge| edge.from.clone())
-            .collect()
+        self.edges_by_component
+            .get(component)
+            .map_or_else(Vec::new, |edge_indices| {
+                edge_indices
+                    .iter()
+                    .map(|&idx| self.edges[idx].from.clone())
+                    .collect()
+            })
     }
 
     /// From a given root node, get all paths from the root node to leaf nodes
@@ -553,10 +573,7 @@ mod test {
                 ),
             );
             for from in inputs {
-                self.edges.push(Edge {
-                    from,
-                    to: id.clone(),
-                });
+                self.push_edge(from, id.clone());
             }
         }
 
@@ -580,10 +597,7 @@ mod test {
             let inputs = clean_inputs(inputs);
             self.nodes.insert(id.clone(), NodeSpec::sink(id.id(), ty));
             for from in inputs {
-                self.edges.push(Edge {
-                    from,
-                    to: id.clone(),
-                });
+                self.push_edge(from, id.clone());
             }
         }
 
@@ -640,6 +654,23 @@ mod test {
         // This isn't really a cyclic dependency but let me have this one.
         assert_eq!(
             Err("Cyclic dependency detected in the chain [ in -> in ]".into()),
+            graph.check_for_cycles()
+        );
+    }
+
+    #[test]
+    fn cycle_error_follows_edge_order() {
+        // The sink reaches two independent cycles; which one is reported depends on
+        // the order in which incoming edges are visited.
+        let mut graph = Graph::default();
+        graph.add_transform("a1", DataType::Log, DataType::Log, vec!["a2"]);
+        graph.add_transform("a2", DataType::Log, DataType::Log, vec!["a1"]);
+        graph.add_transform("b1", DataType::Log, DataType::Log, vec!["b2"]);
+        graph.add_transform("b2", DataType::Log, DataType::Log, vec!["b1"]);
+        graph.add_sink("out", DataType::Log, vec!["a2", "b2"]);
+
+        assert_eq!(
+            Err("Cyclic dependency detected in the chain [ b2 -> b1 -> b2 ]".into()),
             graph.check_for_cycles()
         );
     }
@@ -982,5 +1013,133 @@ mod test {
         assert_eq!(paths.len(), 2);
         assert_eq!(paths[0], vec!["source", "t1", "t3", "sink1"]);
         assert_eq!(paths[1], vec!["source", "t1", "t2", "sink1"]);
+    }
+
+    fn assert_reverse_indices_match_linear_scan(graph: &Graph, keys: &[&str]) {
+        for key in keys {
+            let ck = ComponentKey::from(*key);
+            let linear_comp: Vec<OutputId> = graph
+                .edges
+                .iter()
+                .filter(|e| graph.nodes[&e.to].component_id == ck)
+                .map(|e| e.from.clone())
+                .collect();
+            assert_eq!(
+                graph.inputs_for_component(&ck),
+                linear_comp,
+                "inputs_for_component mismatch for {key}"
+            );
+
+            let linear_to: Vec<OutputId> = graph
+                .edges
+                .iter()
+                .filter(|e| e.to == ck)
+                .map(|e| e.from.clone())
+                .collect();
+            let indexed_to: Vec<OutputId> =
+                graph.edges_by_to.get(&ck).map_or_else(Vec::new, |indices| {
+                    indices
+                        .iter()
+                        .map(|&idx| graph.edges[idx].from.clone())
+                        .collect()
+                });
+            assert_eq!(indexed_to, linear_to, "edges_by_to mismatch for {key}");
+        }
+    }
+
+    #[test]
+    fn reverse_edge_indices_match_linear_scan() {
+        let mut alpha_first = NodeSpec::sink("alpha_task_1", DataType::Log);
+        alpha_first.component_id = "alpha".into();
+        alpha_first.input.as_mut().unwrap().upstream = vec!["s1".into(), "s2".into(), "s1".into()];
+
+        let mut beta_only = NodeSpec::sink("beta_task", DataType::Log);
+        beta_only.component_id = "beta".into();
+        beta_only.input.as_mut().unwrap().upstream = vec!["s2".into()];
+
+        let mut alpha_second = NodeSpec::sink("alpha_task_2", DataType::Log);
+        alpha_second.component_id = "alpha".into();
+        alpha_second.input.as_mut().unwrap().upstream = vec!["s3".into(), "s1".into()];
+
+        // Duplicate runtime ID: later node replaces ownership while retaining both
+        // upstream lists in insertion order.
+        let mut shared_first = NodeSpec::sink("shared", DataType::Log);
+        shared_first.component_id = "owner_old".into();
+        shared_first.input.as_mut().unwrap().upstream = vec!["s1".into()];
+
+        let mut shared_second = NodeSpec::sink("shared", DataType::Log);
+        shared_second.component_id = "owner_new".into();
+        shared_second.input.as_mut().unwrap().upstream = vec!["s2".into(), "s1".into()];
+
+        let log_source = |id: &str| {
+            NodeSpec::source(
+                id,
+                vec![SourceOutput::new_maybe_logs(
+                    DataType::Log,
+                    Definition::any(),
+                )],
+            )
+        };
+
+        let graph = Graph::new(
+            [
+                log_source("s1"),
+                log_source("s2"),
+                log_source("s3"),
+                alpha_first,
+                beta_only,
+                alpha_second,
+                shared_first,
+                shared_second,
+            ],
+            WildcardMatching::Strict,
+        )
+        .unwrap();
+        graph.check_inputs().unwrap();
+        graph.check_for_cycles().unwrap();
+
+        // Component index aggregates interleaved runtime nodes in insertion order,
+        // while the runtime-node index remains distinct per runtime ID.
+        assert_eq!(
+            graph.inputs_for_component(&"alpha".into()),
+            vec![
+                OutputId::from("s1"),
+                OutputId::from("s2"),
+                OutputId::from("s1"),
+                OutputId::from("s3"),
+                OutputId::from("s1"),
+            ]
+        );
+        assert!(!graph.edges_by_to.contains_key(&ComponentKey::from("alpha")));
+        assert_eq!(
+            graph.inputs_for_component(&"owner_old".into()),
+            Vec::<OutputId>::new()
+        );
+        assert_eq!(
+            graph.inputs_for_component(&"owner_new".into()),
+            vec![
+                OutputId::from("s1"),
+                OutputId::from("s2"),
+                OutputId::from("s1"),
+            ]
+        );
+
+        assert_reverse_indices_match_linear_scan(
+            &graph,
+            &[
+                "s1",
+                "s2",
+                "s3",
+                "alpha",
+                "alpha_task_1",
+                "alpha_task_2",
+                "beta",
+                "beta_task",
+                "shared",
+                "owner_old",
+                "owner_new",
+                "nonexistent",
+            ],
+        );
     }
 }
