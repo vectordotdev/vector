@@ -7,7 +7,7 @@
 use std::{fs, net::IpAddr, path::PathBuf, sync::Arc, time::SystemTime};
 
 use maxminddb::{
-    Reader,
+    MaxMindDbError, Reader,
     geoip2::{AnonymousIp, City, ConnectionType, Isp, Names},
 };
 use ordered_float::NotNan;
@@ -123,8 +123,14 @@ pub struct Geoip {
 fn lookup_value<'de, A: Deserialize<'de>>(
     dbreader: &'de Reader<Vec<u8>>,
     address: IpAddr,
-) -> crate::Result<Option<(A, String)>> {
-    let result = dbreader.lookup(address)?;
+) -> Result<Option<(A, String)>, MaxMindDbError> {
+    let result = match dbreader.lookup(address) {
+        Ok(result) => result,
+        // Looking up an IPv6 address in an IPv4-only database returns InvalidInput;
+        // treat that as a miss rather than a runtime error.
+        Err(MaxMindDbError::InvalidInput { .. }) => return Ok(None),
+        Err(error) => return Err(error),
+    };
     match result.decode::<A>()? {
         Some(data) => {
             let network = result.network()?.to_string();
@@ -145,10 +151,10 @@ impl Geoip {
     pub fn new(config: GeoipConfig) -> crate::Result<Self> {
         let dbreader = Arc::new(Reader::open_readfile(&config.path)?);
         let dbkind =
-            DatabaseKind::try_from(dbreader.metadata.database_type.as_str()).map_err(|()| {
+            DatabaseKind::try_from(dbreader.metadata().database_type.as_str()).map_err(|()| {
                 format!(
                     "Unsupported MMDB database type ({}). Use `mmdb` enrichment table instead.",
-                    dbreader.metadata.database_type
+                    dbreader.metadata().database_type
                 )
             })?;
 
@@ -172,7 +178,7 @@ impl Geoip {
         })
     }
 
-    fn lookup(&self, ip: IpAddr, select: Option<&[String]>) -> Option<ObjectMap> {
+    fn lookup(&self, ip: IpAddr, select: Option<&[String]>) -> Result<Option<ObjectMap>, Error> {
         let mut map = ObjectMap::new();
         let mut add_field = |key: &str, value: Option<Value>| {
             if select.is_none_or(|fields| fields.iter().any(|field| field == key)) {
@@ -186,9 +192,17 @@ impl Geoip {
             };
         }
 
+        let map_err = |error: MaxMindDbError| Error::FailedToDecodeValue {
+            details: error.to_string(),
+        };
+
         match self.dbkind {
             DatabaseKind::Asn | DatabaseKind::Isp => {
-                let (data, network) = lookup_value::<Isp>(&self.dbreader, ip).ok()??;
+                let Some((data, network)) =
+                    lookup_value::<Isp>(&self.dbreader, ip).map_err(map_err)?
+                else {
+                    return Ok(None);
+                };
 
                 add_field!("autonomous_system_number", data.autonomous_system_number);
                 add_field!(
@@ -200,8 +214,11 @@ impl Geoip {
                 add_field!("network", Some(network));
             }
             DatabaseKind::City => {
-                let (data, network): (City, String) =
-                    lookup_value::<City>(&self.dbreader, ip).ok()??;
+                let Some((data, network)) =
+                    lookup_value::<City>(&self.dbreader, ip).map_err(map_err)?
+                else {
+                    return Ok(None);
+                };
 
                 add_field!("city_name", self.take_translation(&data.city.names));
 
@@ -242,13 +259,21 @@ impl Geoip {
                 add_field!("network", Some(network));
             }
             DatabaseKind::ConnectionType => {
-                let (data, network) = lookup_value::<ConnectionType>(&self.dbreader, ip).ok()??;
+                let Some((data, network)) =
+                    lookup_value::<ConnectionType>(&self.dbreader, ip).map_err(map_err)?
+                else {
+                    return Ok(None);
+                };
 
                 add_field!("connection_type", data.connection_type);
                 add_field!("network", Some(network));
             }
             DatabaseKind::AnonymousIp => {
-                let (data, network) = lookup_value::<AnonymousIp>(&self.dbreader, ip).ok()??;
+                let Some((data, network)) =
+                    lookup_value::<AnonymousIp>(&self.dbreader, ip).map_err(map_err)?
+                else {
+                    return Ok(None);
+                };
 
                 add_field!("is_anonymous", data.is_anonymous);
                 add_field!("is_anonymous_vpn", data.is_anonymous_vpn);
@@ -260,7 +285,7 @@ impl Geoip {
             }
         }
 
-        Some(map)
+        Ok(Some(map))
     }
 
     fn take_translation<'a>(&self, translations: &'a Names<'a>) -> Option<&'a str> {
@@ -320,7 +345,7 @@ impl Table for Geoip {
                     .parse::<IpAddr>()
                     .map_err(|source| Error::InvalidAddress { source })?;
                 Ok(self
-                    .lookup(ip, select)
+                    .lookup(ip, select)?
                     .map(|values| vec![values])
                     .unwrap_or_default())
             }
@@ -351,7 +376,7 @@ impl Table for Geoip {
     fn needs_reload(&self) -> bool {
         matches!(fs::metadata(&self.config.path)
             .and_then(|metadata| metadata.modified()),
-            Ok(modified) if modified > self.last_modified)
+            Ok(modified) if modified != self.last_modified)
     }
 }
 
@@ -368,7 +393,42 @@ impl std::fmt::Debug for Geoip {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+
+    #[test]
+    fn needs_reload_on_mtime_change_in_either_direction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.mmdb");
+        fs::copy("tests/data/GeoIP2-City-Test.mmdb", &path).unwrap();
+
+        let table = Geoip::new(GeoipConfig {
+            path: path.clone(),
+            locale: default_locale(),
+        })
+        .unwrap();
+        assert!(!table.needs_reload());
+
+        let set_mtime = |time: SystemTime| {
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|f| f.set_modified(time))
+                .unwrap();
+        };
+        let loaded = table.last_modified;
+
+        // wall clock stepped backwards before the file was rewritten
+        set_mtime(loaded - Duration::from_secs(300));
+        assert!(table.needs_reload());
+
+        set_mtime(loaded + Duration::from_secs(300));
+        assert!(table.needs_reload());
+
+        set_mtime(loaded);
+        assert!(!table.needs_reload());
+    }
 
     #[test]
     fn city_lookup() {
@@ -530,6 +590,81 @@ mod tests {
         assert!(values.is_none());
     }
 
+    fn build_ipv4_city_mmdb(data_section: &[u8], root_offset: usize) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let right = u32::try_from(1 + 16 + root_offset).unwrap();
+        buf.extend_from_slice(&[0x00, 0x00, 0x01]);
+        buf.extend_from_slice(&right.to_be_bytes()[1..]);
+        buf.extend_from_slice(&[0u8; 16]);
+        buf.extend_from_slice(data_section);
+        buf.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            assert!(s.len() < 29);
+            b.push(0x40 | u8::try_from(s.len()).unwrap());
+            b.extend_from_slice(s.as_bytes());
+        };
+        buf.push(0xE8);
+        push_str(&mut buf, "node_count");
+        buf.extend_from_slice(&[0xC1, 1]);
+        push_str(&mut buf, "record_size");
+        buf.extend_from_slice(&[0xA1, 24]);
+        push_str(&mut buf, "ip_version");
+        buf.extend_from_slice(&[0xA1, 4]);
+        push_str(&mut buf, "database_type");
+        push_str(&mut buf, "GeoIP2-City");
+        push_str(&mut buf, "binary_format_major_version");
+        buf.extend_from_slice(&[0xA1, 2]);
+        push_str(&mut buf, "binary_format_minor_version");
+        buf.push(0xA0);
+        push_str(&mut buf, "build_epoch");
+        buf.extend_from_slice(&[0x00, 0x02]);
+        push_str(&mut buf, "description");
+        buf.push(0xE0);
+        buf
+    }
+
+    #[test]
+    fn decode_error_is_reported_and_ipv6_in_ipv4_db_is_miss() {
+        // City record with 33 subdivisions (exceeds MAX_SUBDIVISIONS = 32).
+        let mut data = Vec::new();
+        data.push(0xE1); // 1-entry map
+        data.push(0x4C); // 12-byte UTF-8 string
+        data.extend_from_slice(b"subdivisions");
+        data.extend_from_slice(&[0x1D, 0x04, 33 - 29]); // 33-element array
+        data.resize(data.len() + 33, 0xE0); // 33 empty subdivision maps
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oversized-subdivisions.mmdb");
+        fs::write(&path, build_ipv4_city_mmdb(&data, 0)).unwrap();
+
+        let table = Geoip::new(GeoipConfig {
+            path,
+            locale: default_locale(),
+        })
+        .unwrap();
+
+        let condition = [Condition::Equals {
+            field: "ip",
+            value: "128.0.0.1".into(),
+        }];
+        let err = table
+            .find_table_rows(Case::Insensitive, &condition, None, None, None)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::FailedToDecodeValue { ref details } if details.contains("subdivisions exceeds maximum length")),
+            "expected subdivision limit decode error, got: {err:?}"
+        );
+
+        // IPv6 lookup in an IPv4-only DB returns a miss, not an error.
+        let ipv6_condition = [Condition::Equals {
+            field: "ip",
+            value: "::1".into(),
+        }];
+        let rows = table
+            .find_table_rows(Case::Insensitive, &ipv6_condition, None, None, None)
+            .unwrap();
+        assert_eq!(rows, Vec::<ObjectMap>::new());
+    }
     fn find(ip: &str, database: &str) -> Option<ObjectMap> {
         find_select(ip, database, None)
     }

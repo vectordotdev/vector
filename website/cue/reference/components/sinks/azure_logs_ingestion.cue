@@ -14,11 +14,11 @@ components: sinks: azure_logs_ingestion: {
 		"""
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "beta"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "beta"
+		egress_method:     "batch"
 		service_providers: ["Azure"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -31,7 +31,12 @@ components: sinks: azure_logs_ingestion: {
 				max_bytes:    10_000_000
 				timeout_secs: 1.0
 			}
-			compression: enabled: false
+			compression: {
+				enabled:    true
+				default:    "none"
+				algorithms: ["none", "gzip"]
+				levels:     ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+			}
 			encoding: {
 				enabled: true
 				codec: enabled: false
@@ -56,7 +61,7 @@ components: sinks: azure_logs_ingestion: {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}
@@ -65,7 +70,7 @@ components: sinks: azure_logs_ingestion: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.azure_logs_ingestion.configuration

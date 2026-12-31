@@ -12,7 +12,7 @@ use crate::{
     aws::{auth::AwsAuthentication, create_client, region::RegionOrEndpoint},
     codecs::DecodingConfig,
     common::sqs::SqsClientBuilder,
-    config::{SourceAcknowledgementsConfig, SourceConfig, SourceContext, SourceOutput},
+    config::{SourceConfig, SourceContext, SourceOutput},
     serde::{default_decoding, default_framing_message_based},
     sources::aws_sqs::source::SqsSource,
     tls::TlsConfig,
@@ -42,12 +42,22 @@ pub struct AwsSqsConfig {
     ///
     /// Generally, this should not be changed unless instructed to do so, as if messages are available,
     /// they are always consumed, regardless of the value of `poll_secs`.
+    ///
+    /// Maps to the SQS `ReceiveMessage` `WaitTimeSeconds` parameter, which is
+    /// [capped at 20 seconds by AWS][aws_docs]. Values above 20 are rejected by AWS and result in
+    /// silent ingestion failure, so this field is constrained to the same range.
+    ///
+    /// [aws_docs]: https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_ReceiveMessage.html
     // NOTE: We restrict this to u32 for safe conversion to i32 later.
     // NOTE: This value isn't used as a `Duration` downstream, so we don't bother using `serde_with`
-    #[serde(default = "default_poll_secs")]
+    #[serde(
+        default = "default_poll_secs",
+        deserialize_with = "crate::common::sqs::deserialize_poll_secs"
+    )]
     #[derivative(Default(value = "default_poll_secs()"))]
     #[configurable(metadata(docs::type_unit = "seconds"))]
     #[configurable(metadata(docs::human_name = "Poll Wait Time"))]
+    #[configurable(validation(range(max = 20)))]
     pub poll_secs: u32,
 
     /// The visibility timeout to use for messages, in seconds.
@@ -90,9 +100,6 @@ pub struct AwsSqsConfig {
     #[derivative(Default(value = "default_decoding()"))]
     pub decoding: DeserializerConfig,
 
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    pub acknowledgements: SourceAcknowledgementsConfig,
-
     pub tls: Option<TlsConfig>,
 
     /// The namespace to use for logs. This overrides the global setting.
@@ -111,7 +118,7 @@ impl SourceConfig for AwsSqsConfig {
         let decoder =
             DecodingConfig::new(self.framing.clone(), self.decoding.clone(), log_namespace)
                 .build()?;
-        let acknowledgements = cx.do_acknowledgements(self.acknowledgements);
+        let acknowledgements = cx.acknowledgements;
 
         Ok(crate::sources::opaque_source(
             SqsSource {
@@ -183,3 +190,59 @@ const fn default_true() -> bool {
 }
 
 impl_generate_config_from_default!(AwsSqsConfig);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_poll_secs() {
+        let config: AwsSqsConfig = toml::from_str(
+            r#"
+                queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+                region = "us-east-1"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.poll_secs, 15);
+
+        let config: AwsSqsConfig = toml::from_str(
+            r#"
+                queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+                region = "us-east-1"
+                poll_secs = 0
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.poll_secs, 0);
+
+        let config: AwsSqsConfig = toml::from_str(
+            r#"
+                queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+                region = "us-east-1"
+                poll_secs = 20
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.poll_secs, 20);
+
+        let err = toml::from_str::<AwsSqsConfig>(
+            r#"
+                queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+                region = "us-east-1"
+                poll_secs = 21
+            "#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("an integer between 0 and 20"));
+
+        let err = toml::from_str::<AwsSqsConfig>(
+            r#"
+                queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+                region = "us-east-1"
+                poll_secs = -1
+            "#,
+        );
+        assert!(err.is_err());
+    }
+}

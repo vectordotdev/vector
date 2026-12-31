@@ -10,21 +10,21 @@ remap: {
 
 		grammar?:         #Grammar
 		characteristics?: remap.#Characteristics
-		examples: [remap.#Example, ...remap.#Example]
+		examples:         [remap.#Example, ...remap.#Example]
 	}
 
 	#Grammar: {
 		source: string
-		definitions: [Name=string]: {
+		definitions: [string]~(Name,_): {
 			name:             Name
 			description:      string
 			characteristics?: remap.#Characteristics
 			enum?:            #Enum
-			examples?: [string, ...string]
+			examples?:        [string, ...string]
 		}
 	}
 
-	expressions: [Name=string]: #Expression & {
+	expressions: [string]~(Name,_): #Expression & {
 		name: Name
 	}
 }

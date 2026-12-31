@@ -1,5 +1,10 @@
 {{ $homeJs := "js/home.tsx" }}
-{{ $jsOpts := dict "defines" (dict "process.env.NODE_ENV" "\"development\"") "sourceMap" "inline" }}
-{{ $babelOpts := dict "noComments" true }}
+{{ $development := eq hugo.Environment "development" }}
+{{ $nodeEnv := cond $development "development" "production" | jsonify }}
+{{ $jsOpts := dict "defines" (dict "process.env.NODE_ENV" $nodeEnv)
+  "minify" (not $development)
+  "sourceMap" (cond $development "inline" "none") }}
+{{ $babelOpts := dict "noComments" true "compact" (not $development) }}
 {{ $compiled := resources.Get $homeJs | js.Build $jsOpts | babel $babelOpts | fingerprint "sha256" }}
-<script src="{{ $compiled.RelPermalink }}"></script>
+<script defer src="{{ $compiled.RelPermalink }}"
+  onerror="document.getElementById('diagram').hidden = true; document.getElementById('globe').hidden = true;"></script>

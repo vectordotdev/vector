@@ -26,7 +26,7 @@ releases: "0.62.0": {
 				because that setup contradicts the documented TLS configuration.
 				For more information, see the [`amqp` source docs](https://vector.dev/docs/reference/configuration/sources/amqp/#tls) and [`amqp` sink docs](https://vector.dev/docs/reference/configuration/sinks/amqp/#tls).
 				"""#
-			pr_numbers: [27130]
+			pr_numbers:   [27130]
 			contributors: ["Captain1653"]
 		},
 		{
@@ -34,7 +34,7 @@ releases: "0.62.0": {
 			description: #"""
 				Fixed an issue in the `amqp` sink where configuring a DER or inline PEM certificate in `tls.ca_file` caused initialization errors.
 				"""#
-			pr_numbers: [27100]
+			pr_numbers:   [27100]
 			contributors: ["Captain1653"]
 		},
 		{
@@ -42,7 +42,7 @@ releases: "0.62.0": {
 			description: #"""
 				The `http_client` source now sends `Accept: application/json` when `decoding.codec` is `json`, `native_json` or `gelf` and the default `bytes` framing is used. Previously it sent `Accept: text/plain`.
 				"""#
-			pr_numbers: [27147]
+			pr_numbers:   [27147]
 			contributors: ["anpawo"]
 		},
 		{
@@ -50,7 +50,7 @@ releases: "0.62.0": {
 			description: #"""
 				Messages that are not valid UTF-8 no longer fail `octet_counting`, the framing the `syslog` source uses, in either its octet-counted or newline-delimited mode. UTF-8 handling is now done by the configured deserializer. `syslog` decoding replaces invalid sequences with U+FFFD by default (`lossy`). Because framing no longer errors, the `syslog` source no longer closes a connection that carried a non UTF-8 message. Previously the framing error ended the connection, losing every message after it on that connection.
 				"""#
-			pr_numbers: [26993]
+			pr_numbers:   [26993]
 			contributors: ["yackushevas"]
 		},
 		{
@@ -58,7 +58,7 @@ releases: "0.62.0": {
 			description: #"""
 				The `log_to_metric` transform with `all_metrics: true` now accepts integer values wherever it expects a float (for example `counter.value`, `gauge.value`, histogram `upper_limit` and `sum`, summary `quantile`, `value` and `sum`). Previously a value such as `42` was rejected with a "Failed to parse field as float" error and the event was dropped, while `42.0` worked.
 				"""#
-			pr_numbers: [27142]
+			pr_numbers:   [27142]
 			contributors: ["anpawo"]
 		},
 		{
@@ -66,7 +66,7 @@ releases: "0.62.0": {
 			description: #"""
 				`vector tap` now exits cleanly when its output pipe is closed, for example `vector tap | head -1`, instead of panicking with "failed printing to stdout: Broken pipe".
 				"""#
-			pr_numbers: [27146]
+			pr_numbers:   [27146]
 			contributors: ["anpawo"]
 		},
 		{
@@ -74,7 +74,7 @@ releases: "0.62.0": {
 			description: #"""
 				Added a `GetCapabilities` RPC to the Vector observability gRPC API. Clients such as `vector top` can call this once at connection time to discover whether allocation tracing is active and the full set of metric names (counters, gauges, histograms) available on the running instance.
 				"""#
-			pr_numbers: [25427]
+			pr_numbers:   [25427]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -82,7 +82,7 @@ releases: "0.62.0": {
 			description: #"""
 				Fixed `sum`/`avg` reported by the DDSketch generated when converting an `AggregatedHistogram` (used by the `datadog_metrics` sink, among others). Both were previously reconstructed purely from bucket-boundary interpolation, which breaks down badly when a bucket's true values sit far from its edges. `sum`/`avg` are now taken directly from the histogram's own exact running totals instead (skipped if the buckets don't fully account for the histogram's true count — e.g. Prometheus dropping its cumulative `+Inf` bucket — or if that exact sum is not a finite number).
 				"""#
-			pr_numbers: [25752]
+			pr_numbers:   [25752]
 			contributors: ["vladimir-dd", "gwenaskell"]
 		},
 		{
@@ -90,7 +90,7 @@ releases: "0.62.0": {
 			description: #"""
 				The sketch conversion used by the `datadog_metrics` sink no longer reports a sum and average of zero for a histogram that reports no sum, keeping its bucket-derived estimate instead. Previously such a histogram arrived with a fabricated sum of zero, which the conversion then trusted as exact.
 				"""#
-			pr_numbers: [25752]
+			pr_numbers:   [25752]
 			contributors: ["gwenaskell"]
 		},
 		{
@@ -98,7 +98,7 @@ releases: "0.62.0": {
 			description: #"""
 				The `remap` transform's "Event mapping aborted." debug log now includes the message given to `abort` in its `error` field, so the reason for a dropped event is no longer lost when `reroute_dropped` is not enabled.
 				"""#
-			pr_numbers: [27148]
+			pr_numbers:   [27148]
 			contributors: ["anpawo"]
 		},
 		{
@@ -106,7 +106,7 @@ releases: "0.62.0": {
 			description: #"""
 				The `mqtt` source now subscribes to its topics again after reconnecting when the broker reports that the session is no longer present (for example after a broker restart, an expired session, or a deleted subscription queue). Previously the source stayed connected but silently stopped receiving messages until Vector was restarted.
 				"""#
-			pr_numbers: [26731]
+			pr_numbers:   [26731]
 			contributors: ["florissmit10"]
 		},
 		{
@@ -116,7 +116,7 @@ releases: "0.62.0": {
 				looking like normal stream completion. This affects handling of truncated responses, including
 				proxy or load-balancer resets.
 				"""#
-			pr_numbers: [27044]
+			pr_numbers:   [27044]
 			contributors: ["pront"]
 		},
 		{
@@ -129,7 +129,7 @@ releases: "0.62.0": {
 				auto-routed destinations. Existing component prefix restrictions and routing
 				behavior for previously supported configurations are preserved.
 				"""#
-			pr_numbers: [27166]
+			pr_numbers:   [27166]
 			contributors: ["pront"]
 		},
 		{
@@ -137,7 +137,7 @@ releases: "0.62.0": {
 			description: #"""
 				AWS components now preserve request-body size hints, end-of-stream state, and trailers. This avoids unnecessary HTTP/1.1 chunked encoding for known-length bodies without an explicit `Content-Length` header and removes redundant empty HTTP/2 DATA frames, saving nine bytes per affected HTTP/2 request.
 				"""#
-			pr_numbers: [27093]
+			pr_numbers:   [27093]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -145,7 +145,7 @@ releases: "0.62.0": {
 			description: #"""
 				Reduced CPU usage of metric batching in the `aws_cloudwatch_metrics`, `sematext_metrics` and `influxdb_metrics` sinks. Since 0.50.0, these sinks did LRU cache bookkeeping on every metric, but they never evicted metrics from the cache.
 				"""#
-			pr_numbers: [27128]
+			pr_numbers:   [27128]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -153,7 +153,7 @@ releases: "0.62.0": {
 			description: #"""
 				The `aggregate` transform now supports an `event_time.late_events` option to control metrics that arrive after their bucket's cutoff. Setting `strategy` to `forward` sends them downstream unchanged instead of dropping them, and the optional `metric_types` list restricts forwarding to incremental metrics of the listed types (for example `distribution` and `sketch`). The default strategy, `drop`, keeps the existing behavior.
 				"""#
-			pr_numbers: [27045]
+			pr_numbers:   [27045]
 			contributors: ["dd-sebastien-lb"]
 		},
 		{
@@ -161,7 +161,7 @@ releases: "0.62.0": {
 			description: #"""
 				Adds multi-value tags support for `log_to_metric` transform when using `all_metrics: true`.
 				"""#
-			pr_numbers: [27103]
+			pr_numbers:   [27103]
 			contributors: ["tchanturia"]
 		},
 		{
@@ -171,7 +171,7 @@ releases: "0.62.0": {
 				`group_name` values, avoiding invalid CloudWatch requests during startup and
 				`vector validate`.
 				"""#
-			pr_numbers: [25128]
+			pr_numbers:   [25128]
 			contributors: ["iandelahorne"]
 		},
 		{
@@ -179,7 +179,7 @@ releases: "0.62.0": {
 			description: #"""
 				AWS components now send the configured proxy credentials to an HTTP forward proxy for plain `http://` AWS endpoints, for example a custom `endpoint` or the EC2 instance metadata service. Before, these requests reached the proxy without a `Proxy-Authorization` header. HTTPS requests through a `CONNECT` proxy are unchanged.
 				"""#
-			pr_numbers: [26998]
+			pr_numbers:   [26998]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -189,7 +189,7 @@ releases: "0.62.0": {
 				
 				This affects the `appsignal`, `aws_kinesis_firehose`, `aws_kinesis_streams`, `azure_logs_ingestion`, `databend`, `databricks_zerobus`, `elasticsearch`, `gcp_stackdriver_logs`, `gcp_stackdriver_metrics`, `greptimedb_metrics`, `honeycomb`, `keep`, `new_relic`, `postgres`, `redis`, `statsd`, and `vector` sinks.
 				"""#
-			pr_numbers: [26958]
+			pr_numbers:   [26958]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -197,7 +197,7 @@ releases: "0.62.0": {
 			description: #"""
 				The `datadog_agent` source now accepts `apm_stats` (alpha) in `enabled_data_types`, which emits the APM stats sent by the Datadog Agent unmodified on a new `apm_stats` output instead of dropping them. It requires `multiple_outputs` and is not enabled when `enabled_data_types` is omitted.
 				"""#
-			pr_numbers: [26940]
+			pr_numbers:   [26940]
 			contributors: ["antoninferrand"]
 		},
 		{
@@ -207,7 +207,7 @@ releases: "0.62.0": {
 				This replaces the (now deprecated) `disable_logs`, `disable_metrics`, `disable_traces`, and `disable_llmobs` options.
 				Please see the [dedicated migration notice](https://vector.dev/deprecations/#datadog_agent-disable_options).
 				"""#
-			pr_numbers: [27000]
+			pr_numbers:   [27000]
 			contributors: ["antoninferrand"]
 		},
 		{
@@ -215,7 +215,7 @@ releases: "0.62.0": {
 			description: #"""
 				The `datadog_traces` sink now supports a `disable_apm_stats` option, which stops the sink from computing APM stats from the traces it receives, for example when the Datadog Agent's stats are forwarded separately.
 				"""#
-			pr_numbers: [26939]
+			pr_numbers:   [26939]
 			contributors: ["antoninferrand"]
 		},
 		{
@@ -231,7 +231,7 @@ releases: "0.62.0": {
 				skip the `<name>_sum` series, `influxdb_metrics` omits the `sum` field, `greptimedb_metrics` omits
 				the `sum` column, and a `lua` transform sees `aggregated_histogram.sum` as `nil`.
 				"""#
-			pr_numbers: [25752]
+			pr_numbers:   [25752]
 			contributors: ["gwenaskell"]
 		},
 		{
@@ -239,7 +239,7 @@ releases: "0.62.0": {
 			description: #"""
 				The `http_client` and `prometheus_scrape` sources now apply the configured timeout to the whole request, including reading the response body. Before, the timeout only covered sending the request and receiving the response headers, so an endpoint that sent headers and then stalled the body kept the request open indefinitely. Such requests now fail with a timeout error.
 				"""#
-			pr_numbers: [27139]
+			pr_numbers:   [27139]
 			contributors: ["JinchengCao"]
 		},
 		{
@@ -255,7 +255,7 @@ releases: "0.62.0": {
 				
 				Response-body transport failures remain retriable for both compressed and uncompressed responses. Malformed compressed responses are not retried.
 				"""#
-			pr_numbers: [27094]
+			pr_numbers:   [27094]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -267,7 +267,7 @@ releases: "0.62.0": {
 				
 				This does not apply to the `http` sink's `uri`, the `opentelemetry` sink's `protocol.uri`, or the `axiom` sink's `url`. Vector treats these as templates, and they must still contain only ASCII characters, both as written in the config and after event fields are filled in.
 				"""#
-			pr_numbers: [27012, 26977]
+			pr_numbers:   [27012, 26977]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -275,7 +275,7 @@ releases: "0.62.0": {
 			description: #"""
 				The `influxdb_metrics` sink now reports the result of each write to end-to-end acknowledgements. Before, metrics were acknowledged as delivered even when InfluxDB rejected the write or all retries failed, so sources with acknowledgements enabled could drop metrics that InfluxDB never stored. Rejected writes now mark their events as rejected, and writes that fail after retries mark them as errored.
 				"""#
-			pr_numbers: [26952]
+			pr_numbers:   [26952]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -288,7 +288,7 @@ releases: "0.62.0": {
 				was deprecated in 0.24.0 in favor of the `internal_metrics_cardinality` gauge, which reports the
 				same value: the current number of metrics in the registry.
 				"""#
-			pr_numbers: [27074]
+			pr_numbers:   [27074]
 			contributors: ["JinchengCao"]
 		},
 		{
@@ -299,7 +299,7 @@ releases: "0.62.0": {
 				`datadog_metrics` from dropping histograms observed within a single scrape interval and the first
 				scrape of each counter.
 				"""#
-			pr_numbers: [26080]
+			pr_numbers:   [26080]
 			contributors: ["gwenaskell"]
 		},
 		{
@@ -313,7 +313,7 @@ releases: "0.62.0": {
 				`transform_buffer_max_event_size` gauge metrics have been removed. They were deprecated in 0.53.0
 				in favor of the `*_max_size_bytes` and `*_max_size_events` gauges, which report the same values.
 				"""#
-			pr_numbers: [27076]
+			pr_numbers:   [27076]
 			contributors: ["JinchengCao"]
 		},
 		{
@@ -325,7 +325,7 @@ releases: "0.62.0": {
 				The `host_metrics` source no longer emits the `process_runtime` counter. It was deprecated in
 				0.59.0 in favor of `process_runtime_total`, which reports the same value with the same tags.
 				"""#
-			pr_numbers: [27073]
+			pr_numbers:   [27073]
 			contributors: ["JinchengCao"]
 		},
 		{
@@ -339,7 +339,7 @@ releases: "0.62.0": {
 				Connections to MongoDB 4.2 or older servers now fail with an incompatible server error. MongoDB 4.2
 				reached end of life on April 30, 2023.
 				"""#
-			pr_numbers: [26878]
+			pr_numbers:   [26878]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -350,7 +350,7 @@ releases: "0.62.0": {
 				Stream-based `socket` sources (`tcp` and `unix_stream` modes) require an explicit `framing` method
 				when using `message_pack`.
 				"""#
-			pr_numbers: [27119]
+			pr_numbers:   [27119]
 			contributors: ["Keuin", "byronwolfman"]
 		},
 		{
@@ -359,7 +359,7 @@ releases: "0.62.0": {
 				Retry logs now include the retry attempt number. Sustained retryable sink failures are logged at
 				error level every 10 attempts so persistent destination outages can trigger monitoring.
 				"""#
-			pr_numbers: [27081]
+			pr_numbers:   [27081]
 			contributors: ["20agbekodo"]
 		},
 		{
@@ -378,7 +378,7 @@ releases: "0.62.0": {
 				`--dangerously-allow-env-var-interpolation` or
 				`VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION=true`.
 				"""#
-			pr_numbers: [26475]
+			pr_numbers:   [26475]
 			contributors: ["pront"]
 		},
 		{
@@ -386,7 +386,7 @@ releases: "0.62.0": {
 			description: #"""
 				The `prometheus_exporter` sink now sends `Content-Length` on uncompressed responses instead of `Transfer-Encoding: chunked`. It also sends `Vary: Accept-Encoding` on responses that can be compressed, and it compresses responses for clients that send `Accept-Encoding: x-gzip`. Status codes and response bodies are unchanged.
 				"""#
-			pr_numbers: [27034]
+			pr_numbers:   [27034]
 			contributors: ["thomasqueirozb"]
 		},
 		{
@@ -396,7 +396,7 @@ releases: "0.62.0": {
 				
 				Like other disallowed metric changes, assigning any other value to `.type`, or changing the type of a set, distribution, histogram, summary, or sketch metric, is ignored and leaves the metric unchanged.
 				"""#
-			pr_numbers: [27080]
+			pr_numbers:   [27080]
 			contributors: ["sghall"]
 		},
 		{
@@ -406,7 +406,7 @@ releases: "0.62.0": {
 				dropping the affected batch. You can configure retry behavior and other
 				outbound request settings through the `request` options.
 				"""#
-			pr_numbers: [27159]
+			pr_numbers:   [27159]
 			contributors: ["zaugust4891"]
 		},
 		{
@@ -414,7 +414,7 @@ releases: "0.62.0": {
 			description: #"""
 				The `websocket` source and `websocket` sink now fail the handshake when the server returns a `Sec-WebSocket-Protocol` header, because these components do not request a subprotocol (RFC 6455). Before, the header was ignored. The `websocket_server` sink now rejects clients that send a `Sec-WebSocket-Key` that is not a base64-encoded 16-byte value.
 				"""#
-			pr_numbers: [27028]
+			pr_numbers:   [27028]
 			contributors: ["thomasqueirozb"]
 		},
 	]

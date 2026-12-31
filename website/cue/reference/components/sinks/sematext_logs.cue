@@ -4,11 +4,11 @@ components: sinks: sematext_logs: {
 	title: "Sematext Logs"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "batch"
 		service_providers: ["Sematext"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -38,7 +38,7 @@ components: sinks: sematext_logs: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.sematext_logs.configuration
@@ -52,7 +52,7 @@ components: sinks: sematext_logs: {
 	how_it_works: {
 		setup: {
 			title: "Setup"
-			body:  """
+			body: """
 				1. Register for a free account at [Sematext.com](\(urls.sematext_registration))
 
 				2. [Create a Logs App](\(urls.sematext_create_logs_app)) to get a Logs Token

@@ -61,7 +61,7 @@ use crate::{
     shutdown::ShutdownSignal,
     sources,
     sources::kubernetes_logs::partial_events_merger::merge_partial_events,
-    transforms::{FunctionTransform, OutputBuffer},
+    transforms::OutputBuffer,
 };
 
 mod k8s_paths_provider;
@@ -77,7 +77,8 @@ mod util;
 
 use self::{
     namespace_metadata_annotator::NamespaceMetadataAnnotator,
-    node_metadata_annotator::NodeMetadataAnnotator, parser::Parser,
+    node_metadata_annotator::NodeMetadataAnnotator,
+    parser::{Parser, ParserState},
     pod_metadata_annotator::PodMetadataAnnotator,
 };
 
@@ -163,6 +164,9 @@ pub struct Config {
     ///
     /// [global_data_dir]: https://vector.dev/docs/reference/configuration/global-options/#data_dir
     #[configurable(metadata(docs::examples = "/var/local/lib/vector/"))]
+    #[configurable(
+        deprecated = "Use the global `data_dir` and [migrate existing checkpoints](https://vector.dev/deprecations/#source-data-dir)."
+    )]
     #[configurable(metadata(docs::human_name = "Data Directory"))]
     data_dir: Option<PathBuf>,
 
@@ -347,7 +351,7 @@ impl Default for Config {
             ingestion_timestamp_field: None,
             timezone: None,
             kube_config_file: None,
-            use_apiserver_cache: false,
+            use_apiserver_cache: true,
             delay_deletion_ms: default_delay_deletion_ms(),
             log_namespace: None,
             internal_metrics: FileInternalMetricsConfig::default(),
@@ -688,7 +692,8 @@ impl Source {
         }
         let client = Client::try_from(client_config)?;
 
-        let data_dir = globals.resolve_and_make_data_subdir(config.data_dir.as_ref(), key.id())?;
+        let data_dir =
+            super::util::resolve_checkpoint_data_dir(globals, config.data_dir.as_ref(), key)?;
 
         let include_paths = prepare_include_paths(config)?;
 
@@ -993,10 +998,11 @@ impl Source {
             event
         });
 
-        let mut parser = Parser::new(log_namespace);
+        let parser = Parser::new(log_namespace);
+        let mut parser_state = ParserState::default();
         let events = events.flat_map(move |event| {
             let mut buf = OutputBuffer::with_capacity(1);
-            parser.transform(&mut buf, event);
+            parser.transform(&mut parser_state, &mut buf, event);
             futures::stream::iter(buf.into_events())
         });
 

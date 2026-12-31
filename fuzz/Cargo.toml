@@ -1,0 +1,24 @@
+[package]
+name = "vector-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+codecs = { path = "../lib/codecs", default-features = false }
+libfuzzer-sys = "0.4"
+vector-core = { path = "../lib/vector-core", default-features = false }
+
+[[bin]]
+name = "native_event"
+path = "fuzz_targets/native_event.rs"
+test = false
+doc = false
+bench = false

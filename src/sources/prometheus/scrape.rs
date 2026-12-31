@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::{collections::HashMap, time::Duration};
 
 use bytes::Bytes;
@@ -71,10 +73,9 @@ pub(crate) enum TargetConfig {
 #[derive(Clone, Debug)]
 pub struct PrometheusScrapeConfig {
     /// Endpoints to scrape metrics from.
-    #[configurable(metadata(docs::examples = "http://localhost:9090/metrics"))]
     #[configurable(required_one_of = "targets")]
     #[serde(alias = "hosts", default)]
-    endpoints: Vec<String>,
+    endpoints: Vec<PrometheusEndpoint>,
 
     /// Targets to scrape metrics from: fixed URLs, or Pods discovered automatically in Kubernetes.
     ///
@@ -101,14 +102,16 @@ pub struct PrometheusScrapeConfig {
     #[configurable(metadata(docs::human_name = "Scrape Timeout"))]
     timeout: Duration,
 
-    /// The tag name added to each event representing the scraped instance's `host:port`.
+    /// The tag name added to each event representing the scraped instance.
     ///
-    /// The tag value is the host and port of the scraped instance.
+    /// The tag value is the host and port of the scraped instance, or the socket path for a Unix
+    /// socket.
     instance_tag: Option<String>,
 
     /// The tag name added to each event representing the scraped instance's endpoint.
     ///
-    /// The tag value is the endpoint of the scraped instance.
+    /// The tag value is the endpoint of the scraped instance. For a Unix socket, it is
+    /// `unix:<socket_path>:<metrics_path>`, plus any query parameters.
     endpoint_tag: Option<String>,
 
     /// Controls how tag conflicts are handled if the scraped source has tags to be added.
@@ -144,6 +147,77 @@ pub struct PrometheusScrapeConfig {
     auth: Option<Auth>,
 }
 
+/// A Unix socket to scrape metrics from over HTTP.
+#[cfg(unix)]
+#[configurable_component]
+#[derive(Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UnixEndpoint {
+    /// The Unix socket path.
+    #[configurable(metadata(docs::examples = "/path/to/socket"))]
+    socket_path: PathBuf,
+
+    /// The HTTP path to scrape.
+    ///
+    /// A leading `/` is added if missing.
+    #[serde(default = "default_metrics_path")]
+    #[configurable(metadata(docs::examples = "/metrics"))]
+    metrics_path: String,
+}
+
+/// An endpoint to scrape metrics from.
+#[configurable_component]
+#[serde(untagged)]
+#[derive(Clone, Debug)]
+pub(crate) enum PrometheusEndpoint {
+    /// A URL to scrape metrics from.
+    #[configurable(metadata(docs::examples = "http://localhost:9090/metrics"))]
+    Url(String),
+
+    /// A Unix socket to scrape metrics from over HTTP. Only supported on Unix-like systems.
+    #[cfg(unix)]
+    Unix(UnixEndpoint),
+}
+
+impl From<std::string::String> for PrometheusEndpoint {
+    fn from(str: std::string::String) -> Self {
+        Self::Url(str)
+    }
+}
+
+impl From<&str> for PrometheusEndpoint {
+    fn from(value: &str) -> Self {
+        Self::Url(value.to_owned())
+    }
+}
+
+impl PrometheusEndpoint {
+    fn uri(&self) -> std::result::Result<Uri, sources::BuildError> {
+        match self {
+            Self::Url(url) => url.parse().context(sources::UriParseSnafu),
+            #[cfg(unix)]
+            Self::Unix(unix) => {
+                // The HTTP client's Unix connector reads the socket path, hex-encoded, from the
+                // URI host.
+                let host = hex::encode(unix.socket_path.to_string_lossy().as_bytes());
+                let path = if unix.metrics_path.starts_with('/') {
+                    unix.metrics_path.clone()
+                } else {
+                    format!("/{}", unix.metrics_path)
+                };
+                format!("unix://{host}:0{path}")
+                    .parse()
+                    .context(sources::UriParseSnafu)
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn default_metrics_path() -> String {
+    "/metrics".to_string()
+}
+
 fn query_example() -> serde_json::Value {
     serde_json::json! ({
         "match[]": [
@@ -168,7 +242,7 @@ fn headers_example() -> serde_json::Value {
 impl GenerateConfig for PrometheusScrapeConfig {
     fn generate_config() -> serde_json::Value {
         serde_json::to_value(Self {
-            endpoints: vec!["http://localhost:9090/metrics".to_string()],
+            endpoints: vec!["http://localhost:9090/metrics".to_string().into()],
             targets: vec![],
             interval: default_interval(),
             timeout: default_timeout(),
@@ -190,6 +264,9 @@ enum ConfigError {
     EndpointsAndTargetsConflict,
     #[snafu(display("only one Kubernetes target group is currently supported"))]
     MultipleKubernetesTargetGroups,
+    #[cfg(unix)]
+    #[snafu(display("the `socket_path` of an endpoint must not be empty"))]
+    EmptySocketPath,
 }
 
 #[async_trait::async_trait]
@@ -200,9 +277,8 @@ impl SourceConfig for PrometheusScrapeConfig {
 
         // Collect static URLs
         let mut static_urls: Vec<Uri> = Vec::new();
-        for s in &self.endpoints {
-            let uri = s.parse::<Uri>().context(sources::UriParseSnafu)?;
-            static_urls.push(uri);
+        for endpoint in &self.endpoints {
+            static_urls.push(endpoint.uri()?);
         }
         for target in &self.targets {
             match target {
@@ -256,6 +332,13 @@ impl SourceConfig for PrometheusScrapeConfig {
         // nothing. The schema rejects a config that sets neither option.
         if !self.endpoints.is_empty() && self.has_any_targets() {
             errors.push(ConfigError::EndpointsAndTargetsConflict.to_string());
+        }
+
+        #[cfg(unix)]
+        if self.endpoints.iter().any(
+            |endpoint| matches!(endpoint, PrometheusEndpoint::Unix(unix) if unix.socket_path.as_os_str().is_empty()),
+        ) {
+            errors.push(ConfigError::EmptySocketPath.to_string());
         }
 
         #[cfg(feature = "kubernetes")]
@@ -415,7 +498,7 @@ struct PrometheusScrapeBuilder {
 
 impl PrometheusScrapeBuilder {
     /// Builds the context with the instance info and endpoint info for the current request.
-    fn context(&self, url: &Uri, instance: String) -> PrometheusScrapeContext {
+    fn context(&self, instance: String, endpoint: String) -> PrometheusScrapeContext {
         let instance_info = self.instance_tag.as_ref().map(|tag| InstanceInfo {
             tag: tag.clone(),
             instance,
@@ -423,7 +506,7 @@ impl PrometheusScrapeBuilder {
         });
         let endpoint_info = self.endpoint_tag.as_ref().map(|tag| EndpointInfo {
             tag: tag.clone(),
-            endpoint: url.to_string(),
+            endpoint,
             honor_label: self.honor_labels,
         });
         PrometheusScrapeContext {
@@ -439,6 +522,12 @@ impl HttpClientBuilder for PrometheusScrapeBuilder {
     type Context = PrometheusScrapeContext;
 
     fn build(&self, url: &Uri) -> Self::Context {
+        #[cfg(unix)]
+        if let Some(socket_path) = unix_socket_path(url) {
+            let path = url.path_and_query().map_or("/", |path| path.as_str());
+            let endpoint = format!("unix:{socket_path}:{path}");
+            return self.context(socket_path, endpoint);
+        }
         let instance = format!(
             "{}:{}",
             url.host().unwrap_or_default(),
@@ -448,8 +537,18 @@ impl HttpClientBuilder for PrometheusScrapeBuilder {
                 _ => 0,
             })
         );
-        self.context(url, instance)
+        self.context(instance, url.to_string())
     }
+}
+
+/// Decodes the socket path of a Unix socket URI, which carries it hex-encoded as the host.
+#[cfg(unix)]
+fn unix_socket_path(url: &Uri) -> Option<String> {
+    if url.scheme_str() != Some("unix") {
+        return None;
+    }
+    let path = hex::decode(url.host()?).ok()?;
+    Some(String::from_utf8_lossy(&path).into_owned())
 }
 
 /// The requests for discovered Pods: on every tick, one request per current target.
@@ -477,7 +576,7 @@ impl PrometheusScrapeBuilder {
         &self,
         target: &kubernetes_service_discovery::Target,
     ) -> PrometheusScrapeContext {
-        let mut context = self.context(&target.uri, target.instance.clone());
+        let mut context = self.context(target.instance.clone(), target.uri.to_string());
         context.discovery_tags = target.discovery_tags();
         context
     }
@@ -558,7 +657,10 @@ mod validation_tests {
     use super::*;
     use crate::config;
 
-    fn config_with(endpoints: Vec<String>, targets: Vec<TargetConfig>) -> PrometheusScrapeConfig {
+    fn config_with(
+        endpoints: Vec<PrometheusEndpoint>,
+        targets: Vec<TargetConfig>,
+    ) -> PrometheusScrapeConfig {
         PrometheusScrapeConfig {
             endpoints,
             targets,
@@ -583,7 +685,7 @@ mod validation_tests {
     #[test]
     fn rejects_endpoints_and_targets_together_during_config_compilation() {
         let errors = compilation_errors(config_with(
-            vec!["http://localhost:9090/metrics".to_string()],
+            vec!["http://localhost:9090/metrics".into()],
             vec![TargetConfig::Static {
                 urls: vec!["http://localhost:9091/metrics".to_string()],
             }],
@@ -654,6 +756,106 @@ mod validation_tests {
             errors.iter().any(|error| error
                 == "Source prom exactly one of `endpoints` or `targets` must be specified"),
             "{errors:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_endpoints_load() {
+        let targets =
+            "    endpoints: [http://localhost:9090/metrics, {socket_path: /var/run/app.sock}]\n";
+        if let Err(errors) = load(targets) {
+            panic!("`{targets}` should load: {errors:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loader_rejects_unknown_unix_socket_fields() {
+        let errors =
+            load("    endpoints: [{socket_path: /var/run/app.sock, metrics_pat: /federate}]\n")
+                .expect_err("a misspelled `metrics_path`");
+        assert!(
+            errors.iter().any(|error| error
+                .contains("data did not match any variant of untagged enum PrometheusEndpoint")),
+            "{errors:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_endpoints_default_to_metrics_and_add_a_leading_slash() {
+        let endpoints: Vec<PrometheusEndpoint> = serde_json::from_value(serde_json::json!([
+            "http://localhost:9090/metrics",
+            { "socket_path": "/var/run/app.sock" },
+            { "socket_path": "/var/run/app.sock", "metrics_path": "api/metrics" },
+        ]))
+        .unwrap();
+        let paths: Vec<_> = endpoints
+            .iter()
+            .map(|endpoint| endpoint.uri().unwrap().path().to_owned())
+            .collect();
+        assert_eq!(paths, ["/metrics", "/metrics", "/api/metrics"]);
+    }
+
+    // `hyperlocal::Uri::new` panics on a malformed path, so `uri()` builds the URI itself.
+    #[cfg(unix)]
+    #[test]
+    fn malformed_unix_socket_metrics_path_is_an_error() {
+        let endpoint: PrometheusEndpoint = serde_json::from_value(serde_json::json!(
+            { "socket_path": "/var/run/app.sock", "metrics_path": "/bad path" }
+        ))
+        .unwrap();
+        assert!(endpoint.uri().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_empty_unix_socket_path_during_config_compilation() {
+        let errors = compilation_errors(config_with(
+            vec![PrometheusEndpoint::Unix(UnixEndpoint {
+                socket_path: PathBuf::new(),
+                metrics_path: default_metrics_path(),
+            })],
+            Vec::new(),
+        ));
+        assert!(errors.iter().any(|error| {
+            error == "Source prometheus the `socket_path` of an endpoint must not be empty"
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_tags_use_the_socket_path() {
+        use vector_lib::event::{Metric, MetricKind, MetricValue};
+
+        let builder = PrometheusScrapeBuilder {
+            honor_labels: false,
+            instance_tag: Some("instance".to_owned()),
+            endpoint_tag: Some("endpoint".to_owned()),
+        };
+        let endpoint = PrometheusEndpoint::Unix(UnixEndpoint {
+            socket_path: "/var/run/app.sock".into(),
+            metrics_path: "/metrics".to_owned(),
+        });
+        let mut events = vec![Event::Metric(Metric::new(
+            "up",
+            MetricKind::Absolute,
+            MetricValue::Gauge { value: 1.0 },
+        ))];
+
+        builder
+            .build(&endpoint.uri().unwrap())
+            .enrich_events(&mut events);
+
+        let metric = events[0].as_metric();
+        assert_eq!(
+            metric.tag_value("instance").as_deref(),
+            Some("/var/run/app.sock")
+        );
+        assert_eq!(
+            metric.tag_value("endpoint").as_deref(),
+            Some("unix:/var/run/app.sock:/metrics")
         );
     }
 
@@ -771,7 +973,7 @@ mod test {
         wait_for_tcp(in_addr).await;
 
         let config = PrometheusScrapeConfig {
-            endpoints: vec![format!("http://{in_addr}/metrics")],
+            endpoints: vec![format!("http://{in_addr}/metrics").into()],
             targets: vec![],
             interval: Duration::from_secs(1),
             timeout: default_timeout(),
@@ -813,7 +1015,59 @@ mod test {
         wait_for_tcp(in_addr).await;
 
         let config = PrometheusScrapeConfig {
-            endpoints: vec![stalled.to_string(), format!("http://{in_addr}/metrics")],
+            endpoints: vec![
+                stalled.to_string().into(),
+                format!("http://{in_addr}/metrics").into(),
+            ],
+            targets: Vec::new(),
+            interval: Duration::from_secs(1),
+            timeout: Duration::from_secs(1),
+            instance_tag: Some("instance".to_string()),
+            endpoint_tag: Some("endpoint".to_string()),
+            honor_labels: false,
+            query: HashMap::new(),
+            headers: HashMap::new(),
+            auth: None,
+            tls: None,
+        };
+
+        let events =
+            run_and_assert_source_error(config, Duration::from_secs(3), &COMPONENT_ERROR_TAGS)
+                .await;
+        assert_ne!(events, [] as [vector_lib::event::Event; 0]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_prometheus_unix_stalled_body_times_out_without_blocking_other_endpoints() {
+        use crate::test_util::wait_for_unix_socket;
+        use tempfile::tempdir;
+        use tokio::net::UnixListener;
+
+        let stalled = spawn_slow_body_http_server(SlowBody::Stall).await;
+
+        let healthy_endpoint = warp::path!("metrics").map(|| {
+            r#"
+                promhttp_metric_handler_requests_total{code="200"} 100 1612411516789
+                "#
+        });
+
+        // Clean up once dropped
+        let dir = tempdir().unwrap();
+        let addr = dir.path().join("stalled_body_blocks.sock");
+        let listener = UnixListener::bind(&addr).unwrap();
+
+        tokio::spawn(warp::serve(healthy_endpoint).incoming(listener).run());
+        wait_for_unix_socket(addr.clone()).await;
+
+        let config = PrometheusScrapeConfig {
+            endpoints: vec![
+                stalled.to_string().into(),
+                sources::prometheus::scrape::PrometheusEndpoint::Unix(UnixEndpoint {
+                    socket_path: addr.clone(),
+                    metrics_path: "/metrics".to_string(),
+                }),
+            ],
             targets: Vec::new(),
             interval: Duration::from_secs(1),
             timeout: Duration::from_secs(1),
@@ -846,7 +1100,7 @@ mod test {
         wait_for_tcp(in_addr).await;
 
         let config = PrometheusScrapeConfig {
-            endpoints: vec![format!("http://{in_addr}/metrics")],
+            endpoints: vec![format!("http://{in_addr}/metrics").into()],
             targets: vec![],
             interval: Duration::from_secs(1),
             timeout: default_timeout(),
@@ -897,7 +1151,7 @@ mod test {
         wait_for_tcp(in_addr).await;
 
         let config = PrometheusScrapeConfig {
-            endpoints: vec![format!("http://{in_addr}/metrics")],
+            endpoints: vec![format!("http://{in_addr}/metrics").into()],
             targets: vec![],
             interval: Duration::from_secs(1),
             timeout: default_timeout(),
@@ -962,7 +1216,7 @@ mod test {
         wait_for_tcp(in_addr).await;
 
         let config = PrometheusScrapeConfig {
-            endpoints: vec![format!("http://{in_addr}/metrics")],
+            endpoints: vec![format!("http://{in_addr}/metrics").into()],
             targets: vec![],
             interval: Duration::from_secs(1),
             timeout: default_timeout(),
@@ -1016,7 +1270,7 @@ mod test {
         wait_for_tcp(in_addr).await;
 
         let config = PrometheusScrapeConfig {
-            endpoints: vec![format!("http://{in_addr}/metrics?key1=val1")],
+            endpoints: vec![format!("http://{in_addr}/metrics?key1=val1").into()],
             targets: vec![],
             interval: Duration::from_secs(1),
             timeout: default_timeout(),
@@ -1128,7 +1382,7 @@ mod test {
         config.add_source(
             "in",
             PrometheusScrapeConfig {
-                endpoints: vec![format!("http://{in_addr}")],
+                endpoints: vec![format!("http://{in_addr}").into()],
                 targets: vec![],
                 instance_tag: None,
                 endpoint_tag: None,
