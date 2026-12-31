@@ -7,9 +7,17 @@ receivers:
     protocols:
       grpc:
         endpoint: 0.0.0.0:4317
+  # TLS endpoint for the sink tests. The test certificate has CN=localhost, so the
+  # sink connects with `tls.server_name: localhost`.
+  otlp/sink_tls:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4319
+        tls:
+          cert_file: /certs/localhost-chain.cert.pem
+          key_file: /certs-private/localhost.key.pem
 
 exporters:
-  logging: {}
   otlp:
     endpoint: runner:4317
     tls:
@@ -18,26 +26,31 @@ exporters:
     endpoint: http://runner:4318
     tls:
       insecure: true
-
-extensions:
-  health_check:
+  # Sink-test records go to the shared volume so the tests can read what the
+  # Collector decoded. `prepare-output` clears the directory before startup.
+  file/logs:
+    path: /output/opentelemetry-sink/collector-logs.log
+  file/metrics:
+    path: /output/opentelemetry-sink/collector-metrics.log
 
 service:
   telemetry:
     logs:
       level: debug
-  extensions: [health_check]
   pipelines:
     logs:
       receivers: [otlp]
       exporters: [otlp, otlphttp]
     # Keep sink-test records out of the source tests' receiver.
     logs/sink:
-      receivers: [otlp/sink]
-      exporters: [logging]
+      receivers: [otlp/sink, otlp/sink_tls]
+      exporters: [file/logs]
     traces:
       receivers: [otlp]
       exporters: [otlp, otlphttp]
     metrics:
       receivers: [otlp]
       exporters: [otlp, otlphttp]
+    metrics/sink:
+      receivers: [otlp/sink, otlp/sink_tls]
+      exporters: [file/metrics]

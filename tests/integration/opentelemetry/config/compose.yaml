@@ -1,10 +1,33 @@
 version: "3"
 
 services:
+  # Clear stale sink-test captures before the Collector opens the output files.
+  prepare-output:
+    image: alpine:3.20
+    command:
+      - /bin/sh
+      - -c
+      - rm -rf /output/opentelemetry-sink && mkdir -p /output/opentelemetry-sink && chmod 0777 /output/opentelemetry-sink
+    volumes:
+      - capture:/output
+
   opentelemetry-collector:
     image: docker.io/otel/opentelemetry-collector-contrib:${CONFIG_VERSION}
+    depends_on:
+      prepare-output:
+        condition: service_completed_successfully
     volumes:
-      - ../data/config.yaml:/etc/otelcol-contrib/config.yaml
+      - ../data/config.yaml:/etc/otelcol-contrib/config.yaml:ro
+      - ../../../data/ca/intermediate_server/certs:/certs:ro
+      - ../../../data/ca/intermediate_server/private/localhost.key.pem:/certs-private/localhost.key.pem:ro
+      - capture:/output
+
+volumes:
+  # Created by vdev from `runner.volumes` in test.yaml, which also mounts it at
+  # /capture in the test runner. `COLLECTOR_OUTPUT_DIR` in the sink tests must match.
+  capture:
+    external: true
+    name: opentelemetry_capture
 
 networks:
   default:
