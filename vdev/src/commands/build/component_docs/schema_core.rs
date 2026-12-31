@@ -83,16 +83,20 @@ impl SchemaContext {
             schema = new_schema;
         }
 
-        if let Some(items) = schema.get("items").cloned()
-            && items.get("$ref").is_some()
-        {
+        if let Some(items) = schema.get("items").cloned() {
             let expanded_items = self.expand_schema_references(&items)?;
-            let items_mut = schema.get_mut("items").unwrap().as_object_mut().unwrap();
-            items_mut.shift_remove("$ref");
+            if items.get("$ref").is_some() {
+                let items_mut = schema.get_mut("items").unwrap().as_object_mut().unwrap();
+                items_mut.shift_remove("$ref");
 
-            let mut new_items = expanded_items;
-            nested_merge(&mut new_items, &Value::Object(items_mut.clone()));
-            *schema.get_mut("items").unwrap() = new_items;
+                let mut new_items = expanded_items;
+                nested_merge(&mut new_items, &Value::Object(items_mut.clone()));
+                *schema.get_mut("items").unwrap() = new_items;
+            } else {
+                // Items content that is not itself a reference still needs its nested
+                // references expanded, the same as any other subschema.
+                *schema.get_mut("items").unwrap() = expanded_items;
+            }
         }
 
         if let Some(Value::Object(properties)) = schema.get_mut("properties") {
