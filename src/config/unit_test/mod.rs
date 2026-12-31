@@ -37,6 +37,8 @@ use super::{
     OutputId, compiler::expand_globs, graph::Graph, graph_builder,
     transform::get_transform_output_ids,
 };
+#[cfg(feature = "enrichment-tables-memory")]
+use crate::enrichment_tables::EnrichmentTables;
 use crate::{
     conditions::Condition,
     config::{
@@ -388,6 +390,38 @@ impl UnitTestBuildMetadata {
     }
 }
 
+/// A memory table that is also a source runs until shutdown, so a test would never finish.
+/// Filtered tables are never sources, and keep their settings so they are still validated.
+#[cfg(feature = "enrichment-tables-memory")]
+fn disable_table_sources(config: &mut ConfigBuilder) {
+    use crate::config::SourceConfig;
+
+    let log_namespace = config.schema.log_namespace();
+    let mut exports = HashSet::new();
+    for table in config.enrichment_tables.values_mut() {
+        if let EnrichmentTables::Memory(memory) = &mut table.inner
+            && memory.filter.is_none()
+            && let Some(source) = &memory.source_config
+        {
+            let key = &source.source_key;
+            exports.extend(
+                SourceConfig::outputs(memory, log_namespace)
+                    .into_iter()
+                    .map(|output| OutputId::from((key.clone(), output.port)).to_string()),
+            );
+            memory.source_config = None;
+        }
+    }
+
+    // Drop the inputs that read the exports, which no longer exist.
+    for table in config.enrichment_tables.values_mut() {
+        table.inputs = std::mem::take(&mut table.inputs)
+            .into_iter()
+            .filter(|input| !exports.contains(input))
+            .collect();
+    }
+}
+
 // Find all components that participate in the test
 fn get_relevant_test_components(
     sources: &[&ComponentKey],
@@ -439,6 +473,8 @@ async fn build_unit_test(
 
     config_builder.sources = sources;
     config_builder.sinks = sinks;
+    #[cfg(feature = "enrichment-tables-memory")]
+    disable_table_sources(&mut config_builder);
     expand_globs(&mut config_builder);
 
     // Original inputs may reference sources or transforms outside this test.

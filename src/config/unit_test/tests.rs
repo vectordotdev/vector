@@ -1447,3 +1447,153 @@ async fn metric_value_assertions() {
     let mut tests = build_unit_tests(config).await.unwrap();
     assert_eq!(tests.remove(0).run().await.errors, [] as [String; 0]);
 }
+
+/// Regression test for vectordotdev/vector#24542: a memory table that is also a source must not
+/// keep the test running forever.
+#[cfg(feature = "enrichment-tables-memory")]
+#[tokio::test]
+async fn memory_table_source_does_not_hang() {
+    crate::test_util::trace_init();
+
+    let config: ConfigBuilder = serde_yaml::from_str(indoc! {r#"
+        enrichment_tables:
+          memory_table:
+            type: memory
+            inputs: ["foo"]
+            source_config:
+              source_key: table_export
+              export_interval: 3
+        transforms:
+          foo:
+            inputs: []
+            type: remap
+            source: |
+              .my_string_field = "string value"
+        tests:
+          - name: "memory table source"
+            input:
+              insert_at: foo
+              value: "nah this doesnt matter"
+            outputs:
+              - extract_from: foo
+                conditions:
+                  - type: vrl
+                    source: |
+                      assert_eq!(.my_string_field, "string value")
+    "#})
+    .unwrap();
+
+    let mut tests = build_unit_tests(config).await.unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), tests.remove(0).run())
+        .await
+        .expect("unit test did not finish");
+    assert_eq!(result.errors, [] as [String; 0]);
+}
+
+/// A table that can't be a source must still be rejected, as it is when Vector starts.
+#[cfg(feature = "enrichment-tables-memory")]
+#[tokio::test]
+async fn memory_table_filter_with_source_is_rejected() {
+    crate::test_util::trace_init();
+
+    let config: ConfigBuilder = serde_yaml::from_str(indoc! {r#"
+        enrichment_tables:
+          memory_table:
+            type: memory
+            inputs: ["foo"]
+            filter:
+              type: bloom
+              max_entries: 100
+            source_config:
+              source_key: table_export
+        transforms:
+          foo:
+            inputs: []
+            type: remap
+            source: ""
+        tests:
+          - name: "filtered table with a source"
+            input:
+              insert_at: foo
+              value: "nah this doesnt matter"
+            outputs:
+              - extract_from: foo
+    "#})
+    .unwrap();
+
+    let errors = build_unit_tests(config).await.err().unwrap();
+    assert!(
+        errors[0].contains("Source functionality is not supported for bloom filter"),
+        "{errors:?}"
+    );
+}
+
+/// A table may read the export of another table.
+#[cfg(feature = "enrichment-tables-memory")]
+#[tokio::test]
+async fn memory_table_fed_by_another_table_export() {
+    crate::test_util::trace_init();
+
+    let config: ConfigBuilder = serde_yaml::from_str(indoc! {r#"
+        enrichment_tables:
+          first_table:
+            type: memory
+            inputs: ["foo"]
+            source_config:
+              source_key: first_export
+              export_interval: 3
+          second_table:
+            type: memory
+            inputs: ["foo", "first_export"]
+          third_table:
+            type: memory
+            inputs: ["first_export"]
+        transforms:
+          foo:
+            inputs: []
+            type: remap
+            source: ""
+        tests:
+          - name: "table fed by an export"
+            input:
+              insert_at: foo
+              value: "nah this doesnt matter"
+            outputs:
+              - extract_from: foo
+    "#})
+    .unwrap();
+
+    let mut tests = build_unit_tests(config).await.unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), tests.remove(0).run())
+        .await
+        .expect("unit test did not finish");
+    assert_eq!(result.errors, [] as [String; 0]);
+}
+
+/// Only the outputs a disabled export really has are removed from table inputs. `router.cache.hit`
+/// is an output of another component, even though it starts with the export's name.
+#[cfg(feature = "enrichment-tables-memory")]
+#[test]
+fn memory_table_keeps_inputs_that_are_not_export_outputs() {
+    let mut config: ConfigBuilder = serde_yaml::from_str(indoc! {r#"
+        enrichment_tables:
+          first_table:
+            type: memory
+            inputs: ["foo"]
+            source_config:
+              source_key: router.cache
+              export_expired_items: true
+          second_table:
+            type: memory
+            inputs: ["router.cache", "router.cache.expired", "router.cache.hit"]
+    "#})
+    .unwrap();
+
+    disable_table_sources(&mut config);
+
+    let inputs = &config.enrichment_tables[&ComponentKey::from("second_table")].inputs;
+    assert_eq!(
+        inputs.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["router.cache.hit"]
+    );
+}
