@@ -725,6 +725,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn response_reports_uncompressed_size() {
+        let uncompressed = "repeated log ".repeat(100);
+        let mut encoder = GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(uncompressed.as_bytes()).unwrap();
+        let body = Bytes::from(encoder.finish().unwrap());
+        let wire_size = body.len();
+        assert!(wire_size < uncompressed.len());
+
+        let uri = spawn_blackhole_http_server(move |request| async move {
+            let body = request.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body.len(), wire_size);
+            Ok::<_, Infallible>(Response::new(Full::default()))
+        })
+        .await;
+        let request = HttpRequest::new(
+            body,
+            EventFinalizers::default(),
+            RequestMetadata::new(
+                1,
+                uncompressed.len(),
+                uncompressed.len(),
+                wire_size,
+                GroupedCountByteSize::default(),
+            ),
+            (),
+        );
+        let response = HttpService::new(client(), request_builder(&uri))
+            .call(request)
+            .await
+            .unwrap();
+        assert_eq!(response.bytes_sent(), Some(uncompressed.len()));
+    }
+
+    #[tokio::test]
     async fn decompresses_retry_response() {
         let message = b"retry after the service has recovered";
         let mut encoder = GzEncoder::new(Vec::new(), flate2::Compression::default());

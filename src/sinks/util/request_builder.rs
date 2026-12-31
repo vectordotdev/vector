@@ -107,15 +107,15 @@ pub trait RequestBuilder<Input> {
         // of clash-y with `Self::Metadata`.
         let mut compressor = Compressor::from(self.compression());
         let is_compressed = compressor.is_compressed();
-        let (_, json_size) = encode_to_writer(self.encoder(), events, &mut compressor)?;
+        let (uncompressed_byte_size, json_size) =
+            encode_to_writer(self.encoder(), events, &mut compressor)?;
 
         let payload = compressor
             .finish()
             .map_err(|error| PreparationError::Transient(error.into()))?
             .freeze();
         let result = if is_compressed {
-            let compressed_byte_size = payload.len();
-            EncodeResult::compressed(payload.into(), compressed_byte_size, json_size)
+            EncodeResult::compressed(payload.into(), uncompressed_byte_size, json_size)
         } else {
             EncodeResult::uncompressed(payload.into(), json_size)
         };
