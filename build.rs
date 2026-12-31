@@ -136,6 +136,9 @@ fn main() {
 
     #[cfg(feature = "protobuf-build")]
     {
+        println!(
+            "cargo:rerun-if-changed=proto/third-party/google/cloud/bigquery/storage/v1/storage.proto"
+        );
         println!("cargo:rerun-if-changed=proto/third-party/google/pubsub/v1/pubsub.proto");
         println!("cargo:rerun-if-changed=proto/third-party/google/rpc/status.proto");
         println!("cargo:rerun-if-changed=proto/vector/ddsketch_full.proto");
@@ -167,11 +170,26 @@ fn main() {
                     "proto/vector/observability.proto",
                 ],
                 &[
-                    "proto",
                     "proto/third-party",
                     "proto/vector",
                     "lib/vector-core/proto/",
                 ],
+            )
+            .unwrap();
+
+        // The BigQuery client is compiled separately so its services stay out of the descriptor set
+        // above, which the API advertises through gRPC reflection. It references `google.rpc`,
+        // which is generated above.
+        let mut prost_build = prost_build::Config::new();
+        prost_build
+            .btree_map(["."])
+            // Rows are cloned for retries, so use `Bytes` to make that a refcount bump instead of a copy.
+            .bytes([".google.cloud.bigquery.storage.v1.ProtoRows.serialized_rows"]);
+        tonic_prost_build::configure()
+            .compile_with_config(
+                prost_build,
+                &["proto/third-party/google/cloud/bigquery/storage/v1/storage.proto"],
+                &["proto/third-party"],
             )
             .unwrap();
     }
