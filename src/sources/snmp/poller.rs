@@ -15,7 +15,7 @@ use itertools::Itertools as _;
 use snafu::Snafu;
 use snmp2::{
     Oid, TransportSession,
-    snmp::{ERRSTATUS_NOERROR, ERRSTATUS_NOSUCHNAME, ERRSTATUS_TOOBIG},
+    snmp::{ERRSTATUS_NOERROR, ERRSTATUS_NOSUCHNAME},
 };
 use tokio::{net::lookup_host, time::timeout};
 use vector_lib::sensitive_string::SensitiveString;
@@ -32,6 +32,9 @@ use crate::event::metric::{Metric, MetricKind, MetricTags, MetricValue};
 ///
 /// Many agents reject or truncate large requests, so scalar fields are fetched in chunks.
 const MAX_OIDS_PER_GET: usize = 32;
+
+/// Maximum number of duplicate responses to skip while waiting for the response to a request.
+const MAX_SKIPPED_RESPONSES: usize = 16;
 
 /// Name of the gauge that shows whether an agent responded.
 pub(super) const UP_METRIC: &str = "up";
@@ -101,11 +104,20 @@ pub(super) enum PollError {
     #[snafu(display("Agent returned error status {status} for variable binding {index}."))]
     ErrorStatus { status: u32, index: u32 },
 
+    #[snafu(display("Agent returned no readable value for {oid}."))]
+    UnreadableValue { oid: String },
+
     #[snafu(display("Agent returned OIDs out of order while walking {root}."))]
     WalkNotIncreasing { root: String },
 }
 
 impl PollError {
+    fn unreadable(oid: &NumericOid) -> Self {
+        Self::UnreadableValue {
+            oid: oid.encoded().to_id_string(),
+        }
+    }
+
     /// Whether the request got no response at all.
     const fn is_no_response(&self) -> bool {
         matches!(
@@ -117,6 +129,15 @@ impl PollError {
                 | Self::Protocol {
                     source: snmp2::Error::Receive
                 }
+        )
+    }
+
+    /// Whether the agent responded, but without the requested values. This may be caused by one of
+    /// them, or by their total size.
+    const fn is_missing_values(&self) -> bool {
+        matches!(
+            self,
+            Self::ErrorStatus { .. } | Self::UnreadableValue { .. }
         )
     }
 
@@ -221,9 +242,10 @@ impl Agent {
     /// Failures of individual requests are collected in the outcome instead of aborting the poll,
     /// unless the agent does not respond at all.
     pub(super) async fn poll(&mut self, plan: &PollPlan) -> PollOutcome {
-        if self.addresses.start_poll() {
-            self.session = None;
-        }
+        // Do not reuse the session of the previous poll. SNMPv3 agents reject requests that carry an
+        // engine time from more than 150 seconds ago.
+        self.session = None;
+        self.addresses.start_poll();
         let mut outcome = PollOutcome::default();
         let endpoint = self.endpoint.clone();
         let builder = MetricBuilder {
@@ -277,11 +299,9 @@ impl Agent {
         while let Some(batch) = batches.pop() {
             match self.get(batch.to_vec(), outcome).await {
                 Ok(values) => scalars.values.extend(values),
-                // The response does not fit in one message, so ask for less at a time.
-                Err(PollError::ErrorStatus {
-                    status: ERRSTATUS_TOOBIG,
-                    ..
-                }) if batch.len() > 1 => {
+                // Ask for fewer values at a time, so that one bad value does not affect the others,
+                // and responses that are too big get smaller.
+                Err(error) if error.is_missing_values() && batch.len() > 1 => {
                     let (first, second) = batch.split_at(batch.len() / 2);
                     batches.extend([second, first]);
                 }
@@ -310,6 +330,12 @@ impl Agent {
             match response.error_status {
                 ERRSTATUS_NOERROR => {
                     response.varbinds.retain(|(oid, _)| oids.contains(oid));
+                    // A response has a varbind for every OID, also for those that do not exist.
+                    // `snmp2` stops at the first one that it cannot decode.
+                    let is_answered = |oid| response.varbinds.iter().any(|(other, _)| other == oid);
+                    if let Some(oid) = oids.iter().find(|oid| !is_answered(*oid)) {
+                        return Err(PollError::unreadable(oid));
+                    }
                     return Ok(response.varbinds);
                 }
                 // SNMPv1 agents fail the whole request when one OID does not exist, and point at it
@@ -429,8 +455,9 @@ impl Agent {
                     index: response.error_index,
                 });
             }
+            // Even at the end of the MIB there is a varbind, unless `snmp2` cannot decode it.
             if response.varbinds.is_empty() {
-                return Ok(cells);
+                return Err(PollError::unreadable(root));
             }
 
             for (oid, datum) in response.varbinds {
@@ -521,6 +548,7 @@ impl Agent {
                 let addresses: Vec<_> = lookup_host((self.host.as_str(), self.port))
                     .await
                     .map_err(|source| PollError::Connect { source })?
+                    .unique()
                     .collect();
                 self.addresses
                     .select(&addresses)
@@ -552,6 +580,8 @@ impl Agent {
                     TransportSession::from_transport_v3(socket, request_id, security)
                 }
             };
+            // UDP can deliver a response twice. The second one must not fail the next request.
+            session.set_max_skipped_responses(MAX_SKIPPED_RESPONSES);
             session
                 .init()
                 .await
@@ -711,7 +741,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replaces_the_session_to_change_the_address() {
+    async fn opens_a_new_session_for_every_poll() {
         let settings = SessionSettings {
             version: SnmpVersion::V2c,
             community: "public".to_string().into(),

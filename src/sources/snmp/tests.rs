@@ -421,6 +421,10 @@ fn test_mib() -> Mib {
         );
     }
     mib.insert(oid("1.3.6.1.2.1.2.2.1.10.1"), Value::Counter32(1));
+    // The second row of this column cannot be decoded.
+    mib.insert(oid("1.3.6.1.4.1.1.3.1"), Value::OctetString(b"a"));
+    mib.insert(oid("1.3.6.1.4.1.1.3.2"), Value::IpAddress([0; 4]));
+    mib.insert(oid("1.3.6.1.4.1.1.3.3"), Value::OctetString(b"c"));
     mib
 }
 
@@ -442,6 +446,8 @@ fn encode_varbind(oid: &[u64], value: &Value<'_>) -> Vec<u8> {
         Value::Counter32(n) => field(snmp::TYPE_COUNTER32, &i64::from(*n).to_be_bytes()),
         Value::Timeticks(n) => field(snmp::TYPE_TIMETICKS, &i64::from(*n).to_be_bytes()),
         Value::Counter64(n) => field(snmp::TYPE_COUNTER64, &n.to_be_bytes()),
+        // Some agents send an address without its bytes, which `snmp2` does not accept.
+        Value::IpAddress(_) => field(snmp::TYPE_IPADDRESS, &[]),
         Value::EndOfMibView => field(snmp::SNMP_ENDOFMIBVIEW, &[]),
         Value::NoSuchObject => field(snmp::SNMP_NOSUCHOBJECT, &[]),
         other => panic!("the fake agent cannot encode {other:?}"),
@@ -843,13 +849,14 @@ tables:
 #[tokio::test]
 async fn skips_scalars_with_unknown_tags() {
     let address = spawn_agent(b"secret").await;
-    // The failing tag fills up the first GET request, and `uptime` is fetched by the second one.
-    let failing = "\n  - { name: failing, oid: 1.3.6.1.4.1.66666.1, is_tag: true }".repeat(32);
     let config = parse(&format!(
         r#"
 endpoints: ["udp://{address}"]
 community: secret
-fields:{failing}
+fields:
+  - name: failing
+    oid: 1.3.6.1.4.1.66666.1
+    is_tag: true
   - name: uptime
     oid: 1.3.6.1.2.1.1.3.0
 "#
@@ -859,6 +866,97 @@ fields:{failing}
 
     assert_eq!(outcome.request_errors.len(), 1);
     assert_eq!(metric_names(&outcome), ["up"]);
+}
+
+#[tokio::test]
+async fn one_bad_scalar_does_not_affect_the_others() {
+    let address = spawn_agent(b"secret").await;
+    // The agent answers the first bad OID with an error. The value of the second one cannot be
+    // decoded.
+    for bad_oid in ["1.3.6.1.4.1.66666.1", "1.3.6.1.4.1.1.3.2"] {
+        let config = parse(&format!(
+            r#"
+endpoints: ["udp://{address}"]
+community: secret
+fields:
+  - {{ name: uptime, oid: 1.3.6.1.2.1.1.3.0 }}
+  - {{ name: bad, oid: {bad_oid} }}
+  - {{ name: temperature, oid: 1.3.6.1.4.1.1.1.0 }}
+  - {{ name: sys_name, oid: 1.3.6.1.2.1.1.5.0, is_tag: true }}
+"#
+        ));
+
+        let outcome = poll_once(&config).await;
+
+        assert_eq!(metric_names(&outcome), ["uptime", "temperature", "up"]);
+        assert_eq!(
+            outcome.metrics[0].tag_value("sys_name").as_deref(),
+            Some("router1")
+        );
+        assert_eq!(outcome.request_errors.len(), 1, "{bad_oid}");
+    }
+}
+
+#[tokio::test]
+async fn skips_tables_with_unreadable_values() {
+    let address = spawn_agent(b"secret").await;
+    for version in ["v1", "v2c"] {
+        // Without the error, the status of the second row would lose its `label`.
+        let config = parse(&format!(
+            r#"
+endpoints: ["udp://{address}"]
+version: {version}
+community: secret
+tables:
+  - name: unreadable
+    columns:
+      - {{ name: label, oid: 1.3.6.1.4.1.1.3, is_tag: true }}
+      - {{ name: status, oid: 1.3.6.1.2.1.2.2.1.8 }}
+  - name: independent
+    columns: [{{ name: status, oid: 1.3.6.1.2.1.2.2.1.8 }}]
+"#
+        ));
+
+        let outcome = poll_once(&config).await;
+
+        assert_eq!(
+            metric_names(&outcome),
+            ["independent_status", "independent_status", "up"]
+        );
+        assert!(
+            matches!(
+                outcome.request_errors[..],
+                [PollError::UnreadableValue { .. }]
+            ),
+            "{:?}",
+            outcome.request_errors
+        );
+    }
+}
+
+#[tokio::test]
+async fn ignores_duplicate_responses() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut config = agent_config(socket.local_addr().unwrap(), "v2c");
+    config.retries = 0;
+    let mib = test_mib();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 65_535];
+        while let Ok((len, peer)) = socket.recv_from(&mut buf).await {
+            let response = answer(&mib, b"secret", &buf[..len]).expect("request should be valid");
+            for _ in 0..2 {
+                _ = socket.send_to(&response, peer).await;
+            }
+        }
+    });
+
+    let outcome = poll_once(&config).await;
+
+    assert!(
+        outcome.request_errors.is_empty(),
+        "{:?}",
+        outcome.request_errors
+    );
 }
 
 #[tokio::test]
