@@ -85,6 +85,7 @@ impl ApplicationConfig {
         } else {
             None
         };
+        let extra_context = extra_context.with(config::watcher::ConfigWatcherEnabled(watcher_conf));
 
         let config = load_configs(
             &config_paths,
