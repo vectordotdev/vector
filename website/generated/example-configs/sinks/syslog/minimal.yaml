@@ -1,0 +1,7 @@
+sinks:
+  my_sink_id:
+    type: syslog
+    inputs:
+      - my-source-or-transform-id
+    address: 192.0.2.1:5000
+    mode: tcp

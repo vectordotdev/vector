@@ -101,7 +101,7 @@ pub struct UnixSinkConfig {
 impl GenerateConfig for SocketSinkConfig {
     fn generate_config() -> serde_json::Value {
         serde_yaml::from_str(indoc::indoc! {
-            r#"address: "92.12.333.224:5000"
+            r#"address: "192.0.2.1:5000"
             mode: tcp
             encoding:
               codec: json"#,
