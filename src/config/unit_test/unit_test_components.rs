@@ -11,7 +11,7 @@ use vector_lib::{
     schema,
     sink::{StreamSink, VectorSink},
 };
-use vrl::value::Kind;
+use vrl::{owned_value_path, path::OwnedTargetPath, value::Kind};
 
 use crate::{
     conditions::Condition,
@@ -24,12 +24,28 @@ use crate::{
 };
 
 /// The schema of events fed into a unit test, following the global log namespace.
-fn test_input_definition(log_namespace: LogNamespace) -> schema::Definition {
+fn test_input_definition(log_namespace: LogNamespace, events: &[Event]) -> schema::Definition {
     match log_namespace {
         LogNamespace::Legacy => schema::Definition::default_legacy_namespace(),
         // The root can be any type, so VRL is type checked as it is in a running topology.
         LogNamespace::Vector => {
+            // As with the `bytes` decoder, the message of a raw input is the event itself.
+            let is_raw = events
+                .iter()
+                .all(|event| matches!(event, Event::Log(log) if !log.value().is_object()));
+            let message = if is_raw {
+                OwnedTargetPath::event_root()
+            } else {
+                OwnedTargetPath::event(owned_value_path!("message"))
+            };
+
             schema::Definition::new_with_default_metadata(Kind::any(), [log_namespace])
+                .with_meaning(message, "message")
+                .with_meaning(
+                    OwnedTargetPath::event(owned_value_path!("timestamp")),
+                    "timestamp",
+                )
+                .with_meaning(OwnedTargetPath::event(owned_value_path!("host")), "host")
         }
     }
 }
@@ -77,7 +93,7 @@ impl SourceConfig for UnitTestSourceConfig {
     fn outputs(&self, global_log_namespace: LogNamespace) -> Vec<SourceOutput> {
         vec![SourceOutput::new_maybe_logs(
             DataType::all_bits(),
-            test_input_definition(global_log_namespace),
+            test_input_definition(global_log_namespace, &self.events),
         )]
     }
 
