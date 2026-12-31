@@ -10,4 +10,5 @@ sinks:
       codec: json
     idle_timeout_secs: 30
     path: /var/log/vector/vector-%Y-%m-%d.log
+    sync_on_idle_close: true
     timezone: local
