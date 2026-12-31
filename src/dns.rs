@@ -42,6 +42,17 @@ impl Resolver {
     }
 }
 
+impl LookupIp {
+    /// Returns the addresses with `port`. Unlike plain IP addresses, these keep the scope of IPv6
+    /// link-local addresses, which is needed to connect to them.
+    pub fn with_port(self, port: u16) -> impl Iterator<Item = SocketAddr> {
+        self.0.map(move |mut address| {
+            address.set_port(port);
+            address
+        })
+    }
+}
+
 impl Iterator for LookupIp {
     type Item = IpAddr;
 
@@ -60,6 +71,8 @@ pub enum DnsError {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{SocketAddr, SocketAddrV6};
+
     use super::Resolver;
 
     async fn resolve(name: &str) -> bool {
@@ -80,6 +93,18 @@ mod tests {
     #[tokio::test]
     async fn resolve_ipv4() {
         assert!(resolve("10.0.4.0").await);
+    }
+
+    #[tokio::test]
+    async fn with_port_keeps_ipv6_scope() {
+        let addresses: Vec<_> = Resolver
+            .lookup_ip("[fe80::1%1]".to_owned())
+            .await
+            .expect("address should resolve")
+            .with_port(161)
+            .collect();
+        let expected = SocketAddrV6::new("fe80::1".parse().unwrap(), 161, 0, 1);
+        assert_eq!(addresses, [SocketAddr::V6(expected)]);
     }
 
     #[tokio::test]

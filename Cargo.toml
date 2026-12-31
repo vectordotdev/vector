@@ -495,6 +495,7 @@ seahash = { version = "4.1.0", default-features = false }
 sha2 = { version = "0.10.9", default-features = false, optional = true }
 smallvec = { version = "1", default-features = false, features = ["union", "serde"] }
 snap = { version = "1.1.1", default-features = false }
+snmp2 = { version = "0.6.0", default-features = false, features = ["async", "crypto-rust", "heap_buffers"], optional = true }
 socket2.workspace = true
 sqlx = { version = "0.8.6", default-features = false, features = ["derive", "postgres", "chrono", "runtime-tokio", "tls-rustls-ring"], optional = true }
 stream-cancel = { version = "0.8.2", default-features = false }
@@ -782,6 +783,7 @@ sources-metrics = [
   "sources-nginx_metrics",
   "sources-postgresql_metrics",
   "sources-prometheus",
+  "sources-snmp",
   "sources-static_metrics",
   "sources-statsd",
   "sources-vector",
@@ -846,6 +848,7 @@ sources-prometheus_remote_write = ["sinks-prometheus", "sources-utils-http", "ve
 sources-prometheus_pushgateway = ["sinks-prometheus", "sources-utils-http", "vector-lib/prometheus"]
 sources-pulsar = ["dep:pulsar"]
 sources-redis = ["dep:redis"]
+sources-snmp = ["dep:snmp2", "dep:hex"]
 sources-socket = ["sources-utils-net", "tokio-util/net"]
 sources-splunk_hec = ["dep:roaring", "sources-utils-http-encoding"]
 sources-statsd = ["sources-utils-net", "tokio-util/net"]
@@ -1097,6 +1100,7 @@ all-integration-tests = [
   "prometheus-integration-tests",
   "pulsar-integration-tests",
   "redis-integration-tests",
+  "snmp-integration-tests",
   "splunk-integration-tests",
   "vector-api-tests",
   "webhdfs-integration-tests",
@@ -1167,6 +1171,7 @@ postgres_sink-integration-tests = ["sinks-postgres"]
 prometheus-integration-tests = ["sinks-prometheus", "sources-prometheus", "sinks-influxdb"]
 pulsar-integration-tests = ["sinks-pulsar", "sources-pulsar"]
 redis-integration-tests = ["sinks-redis", "sources-redis"]
+snmp-integration-tests = ["sources-snmp"]
 splunk-integration-tests = ["sinks-splunk_hec"]
 dnstap-integration-tests = ["sources-dnstap", "dep:bollard"]
 webhdfs-integration-tests = ["sinks-webhdfs"]

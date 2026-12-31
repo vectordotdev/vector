@@ -1,0 +1,8 @@
+sources:
+  my_source_id:
+    type: snmp
+    endpoints:
+      - udp://192.168.1.1:161
+    fields:
+      - name: uptime
+        oid: 1.3.6.1.2.1.1.3.0
