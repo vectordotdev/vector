@@ -292,7 +292,7 @@ mod test {
         assert!(invalid.is_err());
 
         let empty = serde_yaml::from_str::<ReduceConfig>("{}").unwrap();
-        assert!(empty.group_by.is_empty());
+        assert_eq!(empty.group_by, Vec::new());
     }
 
     #[test]
