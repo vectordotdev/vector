@@ -390,6 +390,35 @@ impl UnitTestBuildMetadata {
     }
 }
 
+/// A memory table that is also a source runs until shutdown, so a test would never finish.
+/// Filtered tables are never sources, and keep their settings so they are still validated.
+#[cfg(feature = "enrichment-tables-memory")]
+fn disable_table_sources(config: &mut ConfigBuilder) {
+    let mut exports = Vec::new();
+    for table in config.enrichment_tables.values_mut() {
+        if let EnrichmentTables::Memory(memory) = &mut table.inner
+            && memory.filter.is_none()
+            && let Some(source) = memory.source_config.take()
+        {
+            exports.push(source.source_key);
+        }
+    }
+
+    // Drop the inputs that read the exports, which no longer exist.
+    for table in config.enrichment_tables.values_mut() {
+        table.inputs = std::mem::take(&mut table.inputs)
+            .into_iter()
+            .filter(|input| {
+                !exports.iter().any(|export| {
+                    input
+                        .strip_prefix(export.as_str())
+                        .is_some_and(|port| port.is_empty() || port.starts_with('.'))
+                })
+            })
+            .collect();
+    }
+}
+
 // Find all components that participate in the test
 fn get_relevant_test_components(
     sources: &[&ComponentKey],
@@ -441,13 +470,8 @@ async fn build_unit_test(
 
     config_builder.sources = sources;
     config_builder.sinks = sinks;
-    // A memory table that is also a source runs until shutdown, so the test would never finish.
     #[cfg(feature = "enrichment-tables-memory")]
-    for table in config_builder.enrichment_tables.values_mut() {
-        if let EnrichmentTables::Memory(memory) = &mut table.inner {
-            memory.source_config = None;
-        }
-    }
+    disable_table_sources(&mut config_builder);
     expand_globs(&mut config_builder);
 
     // Original inputs may reference sources or transforms outside this test.
