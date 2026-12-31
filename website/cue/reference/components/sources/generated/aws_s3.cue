@@ -159,6 +159,18 @@ generated: components: sources: aws_s3: configuration: {
 		description: "Configuration options for SQS."
 		required:    false
 		type: object: options: {
+			auth: {
+				description: """
+					Authentication configuration for SQS.
+
+					If not specified, the main `auth` configuration will be used.
+
+					This allows SQS to use different credentials than S3, enabling cross-account scenarios
+					where the S3 bucket and SQS queue are accessible via different AWS accounts.
+					"""
+				required: false
+				type:     _schemaDefinitions["vector::aws::auth::AwsAuthentication"]
+			}
 			client_concurrency: {
 				description: """
 					Number of concurrent tasks to create for polling the queue for messages.
