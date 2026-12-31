@@ -47,7 +47,10 @@ pub(crate) struct AgentGroup {
 
 /// One wire `TracerPayload`.
 pub(crate) struct TracerGroup {
-    key: TracerKey,
+    /// Tracks which `TRACER_ATTRIBUTE_KEYS` slots have already reported `AttrValue::Null`
+    /// on this `TracerPayload`, so null attributes report once per payload even when a
+    /// null event joins an existing payload created from missing/empty attributes.
+    reported_null_attrs: [bool; TRACER_ATTRIBUTE_KEYS.len()],
     /// `TracerPayload.hostname`, from `Resource.host`.
     pub hostname: String,
     /// `TracerPayload.env`, from `Resource.environment`.
@@ -79,7 +82,7 @@ pub(crate) struct ChunkGroup {
     pub trace_id: TraceId,
     /// Wire sampling priority. Absent priority is `1` (`AutoKeep`).
     pub priority: i32,
-    /// Wire origin. Absent and empty both encode as an empty string; grouping still distinguishes them.
+    /// Wire origin. Absent and empty both encode as an empty string and share a chunk group.
     pub origin: String,
     /// `TraceChunk.droppedTrace`.
     pub dropped: bool,
@@ -134,15 +137,19 @@ impl AgentGroup {
 
     fn push_event(&mut self, event: TraceEvent, reporter: &mut impl TraceConversionReporter) {
         let event_index = self.events.len();
-        let key = tracer_key(&event, reporter);
-        let index = self.tracers.iter().position(|tracer| tracer.key == key);
-        if let Some(index) = index {
-            self.tracers[index].push_event(&event, event_index, reporter);
+        let (key, null_attrs) = tracer_key(&event, reporter);
+        let index = self
+            .tracers
+            .iter()
+            .position(|tracer| tracer.matches_key(&key));
+        let tracer = if let Some(index) = index {
+            &mut self.tracers[index]
         } else {
-            let mut tracer = TracerGroup::from_event(&event, key, reporter);
-            tracer.push_event(&event, event_index, reporter);
-            self.tracers.push(tracer);
-        }
+            self.tracers.push(TracerGroup::from_key(key));
+            self.tracers.last_mut().expect("just pushed")
+        };
+        tracer.report_null_attrs(null_attrs, reporter);
+        tracer.push_event(&event, event_index, reporter);
         self.events.push(event);
     }
 
@@ -164,28 +171,66 @@ impl AgentGroup {
 }
 
 impl TracerGroup {
-    fn from_event(
-        event: &TraceEvent,
-        key: TracerKey,
-        reporter: &mut impl TraceConversionReporter,
-    ) -> Self {
-        let resource = event.resource();
-        let attributes = &resource.attributes;
-        let tags = key.tags.clone();
-        Self {
-            hostname: resource.host.clone().unwrap_or_default(),
-            env: resource.environment.clone().unwrap_or_default(),
-            container_id: project_attr(attributes, keys::CONTAINER_ID, reporter).into_owned(),
-            language_name: project_attr(attributes, keys::TELEMETRY_SDK_LANGUAGE, reporter)
-                .into_owned(),
-            language_version: project_attr(attributes, keys::PROCESS_RUNTIME_VERSION, reporter)
-                .into_owned(),
-            tracer_version: tracer_version(attributes, key.prefix_tracer_version, reporter),
-            runtime_id: project_attr(attributes, keys::RUNTIME_ID, reporter).into_owned(),
-            app_version: project_attr(attributes, keys::SERVICE_VERSION, reporter).into_owned(),
+    fn from_key(key: TracerKey) -> Self {
+        let TracerKey {
+            hostname,
+            env,
+            container_id,
+            language_name,
+            language_version,
+            tracer_version,
+            runtime_id,
+            app_version,
             tags,
-            key,
+        } = key;
+        Self {
+            reported_null_attrs: [false; TRACER_ATTRIBUTE_KEYS.len()],
+            hostname,
+            env,
+            container_id,
+            language_name,
+            language_version,
+            tracer_version,
+            runtime_id,
+            app_version,
+            tags,
             chunks: Vec::new(),
+        }
+    }
+
+    fn matches_key(&self, key: &TracerKey) -> bool {
+        let TracerKey {
+            hostname,
+            env,
+            container_id,
+            language_name,
+            language_version,
+            tracer_version,
+            runtime_id,
+            app_version,
+            tags,
+        } = key;
+        self.hostname == *hostname
+            && self.env == *env
+            && self.container_id == *container_id
+            && self.language_name == *language_name
+            && self.language_version == *language_version
+            && self.tracer_version == *tracer_version
+            && self.runtime_id == *runtime_id
+            && self.app_version == *app_version
+            && self.tags == *tags
+    }
+
+    fn report_null_attrs(
+        &mut self,
+        null_attrs: [bool; TRACER_ATTRIBUTE_KEYS.len()],
+        reporter: &mut impl TraceConversionReporter,
+    ) {
+        for (reported, is_null) in self.reported_null_attrs.iter_mut().zip(null_attrs) {
+            if is_null && !*reported {
+                *reported = true;
+                reporter.report(TraceConversionIssue::MalformedAttribute);
+            }
         }
     }
 
@@ -243,7 +288,7 @@ impl ChunkGroup {
     fn from_key(key: ChunkKey) -> Self {
         let trace_id = key.trace_id;
         let priority = key.priority;
-        let origin = key.origin.clone().unwrap_or_default();
+        let origin = key.origin.clone();
         let dropped = key.dropped;
         let tags = key.tags.clone();
         let sampling_mechanism = key.sampling_mechanism;
@@ -333,19 +378,22 @@ struct AgentKey {
     tags: BTreeMap<String, String>,
 }
 
-#[derive(Clone, Eq, PartialEq)]
 struct TracerKey {
-    host: Option<String>,
-    environment: Option<String>,
-    attributes: [Option<AttrValue>; TRACER_ATTRIBUTE_KEYS.len()],
-    prefix_tracer_version: bool,
+    hostname: String,
+    env: String,
+    container_id: String,
+    language_name: String,
+    language_version: String,
+    tracer_version: String,
+    runtime_id: String,
+    app_version: String,
     tags: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
 struct ChunkKey {
     priority: i32,
-    origin: Option<String>,
+    origin: String,
     dropped: bool,
     tags: BTreeMap<String, String>,
     trace_id: TraceId,
@@ -393,48 +441,58 @@ fn agent_parts(
 
 const OTLP_TRACER_VERSION_PREFIX: &str = "otlp-";
 
-fn should_prefix_tracer_version(event: &TraceEvent) -> bool {
-    event.datadog().agent().is_none()
-        && !event
-            .resource()
-            .attributes
-            .get(keys::TELEMETRY_SDK_VERSION)
-            .is_some_and(|value| match value {
-                AttrValue::String(value) => value.starts_with(OTLP_TRACER_VERSION_PREFIX),
-                AttrValue::Bytes(value) => value.starts_with(OTLP_TRACER_VERSION_PREFIX.as_bytes()),
-                _ => false,
-            })
-}
-
-fn tracer_key(event: &TraceEvent, reporter: &mut impl TraceConversionReporter) -> TracerKey {
+fn tracer_key(
+    event: &TraceEvent,
+    reporter: &mut impl TraceConversionReporter,
+) -> (TracerKey, [bool; TRACER_ATTRIBUTE_KEYS.len()]) {
     let resource = event.resource();
-    TracerKey {
-        host: resource.host.clone(),
-        environment: resource.environment.clone(),
-        attributes: TRACER_ATTRIBUTE_KEYS.map(|key| resource.attributes.get(key).cloned()),
-        prefix_tracer_version: should_prefix_tracer_version(event),
+    let attributes = &resource.attributes;
+    let (container_id, null_container_id) = project_attr(attributes, keys::CONTAINER_ID);
+    let (language_name, null_language_name) =
+        project_attr(attributes, keys::TELEMETRY_SDK_LANGUAGE);
+    let (language_version, null_language_version) =
+        project_attr(attributes, keys::PROCESS_RUNTIME_VERSION);
+    let (tracer_version, null_tracer_version) = tracer_version(event);
+    let (runtime_id, null_runtime_id) = project_attr(attributes, keys::RUNTIME_ID);
+    let (app_version, null_app_version) = project_attr(attributes, keys::SERVICE_VERSION);
+    let key = TracerKey {
+        hostname: resource.host.clone().unwrap_or_default(),
+        env: resource.environment.clone().unwrap_or_default(),
+        container_id: container_id.into_owned(),
+        language_name: language_name.into_owned(),
+        language_version: language_version.into_owned(),
+        tracer_version,
+        runtime_id: runtime_id.into_owned(),
+        app_version: app_version.into_owned(),
         tags: normalize_tags(&event.datadog().tracer.tags, reporter),
-    }
+    };
+    let null_attrs = [
+        null_container_id,
+        null_language_name,
+        null_language_version,
+        null_tracer_version,
+        null_runtime_id,
+        null_app_version,
+    ];
+    (key, null_attrs)
 }
 
-/// Projects `TracerPayload.tracerVersion`.
+/// Projects `TracerPayload.tracerVersion`, returning `(value, is_null)`.
 ///
 /// Events without a Datadog agent envelope (such as OTLP-sourced spans) get the
 /// `"otlp-"` prefix that Datadog Agent OTLP ingest
 /// ([`pkg/trace/api/otlp.go`](https://github.com/DataDog/datadog-agent/blob/6dc5be09488e4ef52dead2ae3f8ad75d1870439a/pkg/trace/api/otlp.go#L396))
 /// writes so the Datadog backend distinguishes OpenTelemetry SDK versions from Datadog
 /// native tracer versions. Already-prefixed values are left unchanged.
-fn tracer_version(
-    attributes: &Attributes,
-    prefix: bool,
-    reporter: &mut impl TraceConversionReporter,
-) -> String {
-    let raw = project_attr(attributes, keys::TELEMETRY_SDK_VERSION, reporter);
-    if prefix {
-        format!("{OTLP_TRACER_VERSION_PREFIX}{raw}")
-    } else {
-        raw.into_owned()
-    }
+fn tracer_version(event: &TraceEvent) -> (String, bool) {
+    let (raw, is_null) = project_attr(&event.resource().attributes, keys::TELEMETRY_SDK_VERSION);
+    let version =
+        if event.datadog().agent().is_none() && !raw.starts_with(OTLP_TRACER_VERSION_PREFIX) {
+            format!("{OTLP_TRACER_VERSION_PREFIX}{raw}")
+        } else {
+            raw.into_owned()
+        };
+    (version, is_null)
 }
 
 fn chunk_key(event: &TraceEvent, reporter: &mut impl TraceConversionReporter) -> ChunkKey {
@@ -449,7 +507,9 @@ fn chunk_key(event: &TraceEvent, reporter: &mut impl TraceConversionReporter) ->
             .and_then(|chunk| chunk.priority)
             .unwrap_or(SamplingPriority::AutoKeep)
             .to_i32(),
-        origin: chunk.and_then(|chunk| chunk.origin.clone()),
+        origin: chunk
+            .and_then(|chunk| chunk.origin.clone())
+            .unwrap_or_default(),
         dropped: chunk.is_some_and(|chunk| chunk.dropped),
         tags,
         trace_id: event.trace_id(),
@@ -478,19 +538,12 @@ fn write_sampling_mechanism(
     }
 }
 
-fn project_attr<'a>(
-    attributes: &'a Attributes,
-    key: &str,
-    reporter: &mut impl TraceConversionReporter,
-) -> Cow<'a, str> {
+fn project_attr<'a>(attributes: &'a Attributes, key: &str) -> (Cow<'a, str>, bool) {
     match attributes.get(key) {
-        None => Cow::Borrowed(""),
-        Some(AttrValue::Null) => {
-            reporter.report(TraceConversionIssue::MalformedAttribute);
-            Cow::Borrowed("")
-        }
-        Some(AttrValue::String(value)) => Cow::Borrowed(value.as_str()),
-        Some(other) => Cow::Owned(dd_value_to_string(other)),
+        None => (Cow::Borrowed(""), false),
+        Some(AttrValue::Null) => (Cow::Borrowed(""), true),
+        Some(AttrValue::String(value)) => (Cow::Borrowed(value.as_str()), false),
+        Some(other) => (Cow::Owned(dd_value_to_string(other)), false),
     }
 }
 
@@ -909,13 +962,30 @@ mod tests {
     }
 
     #[test]
-    fn none_host_does_not_share_an_empty_host() {
+    fn none_host_shares_an_empty_host() {
         let mut empty = event(1, Some("b"), vec![span(2, "b")]);
         empty.resource_mut().host = Some(String::new());
         let (groups, _) = group(vec![event(1, Some("a"), vec![span(1, "a")]), empty]);
-        assert_eq!(groups[0].tracers.len(), 2);
+        assert_eq!(groups[0].tracers.len(), 1);
         assert_eq!(groups[0].tracers[0].hostname, "");
-        assert_eq!(groups[0].tracers[1].hostname, "");
+        assert_eq!(groups[0].tracers[0].chunks.len(), 1);
+        assert_eq!(span_ids(&groups[0].tracers[0].chunks[0]), vec![1, 2]);
+    }
+
+    #[test]
+    fn absent_and_empty_chunk_origin_share_a_chunk() {
+        let mut empty_origin = event(1, Some("b"), vec![span(2, "b")]);
+        empty_origin
+            .datadog_mut()
+            .set_chunk(Some(DatadogChunkContext {
+                origin: Some(String::new()),
+                ..DatadogChunkContext::default()
+            }));
+        let (groups, _) = group(vec![event(1, Some("a"), vec![span(1, "a")]), empty_origin]);
+        assert_eq!(groups[0].tracers.len(), 1);
+        assert_eq!(groups[0].tracers[0].chunks.len(), 1);
+        assert_eq!(groups[0].tracers[0].chunks[0].origin, "");
+        assert_eq!(span_ids(&groups[0].tracers[0].chunks[0]), vec![1, 2]);
     }
 
     #[test]
@@ -997,12 +1067,13 @@ mod tests {
 
         let (groups, issues) = group(vec![missing, empty, null_first, null_second]);
         let payload = groups[0].encode();
-        assert_eq!(payload.tracer_payloads.len(), 3);
+        assert_eq!(payload.tracer_payloads.len(), 1);
         assert_eq!(payload.tracer_payloads[0].tracer_version, "otlp-");
-        assert_eq!(payload.tracer_payloads[1].tracer_version, "otlp-");
-        assert_eq!(payload.tracer_payloads[2].tracer_version, "otlp-");
-        assert_eq!(payload.tracer_payloads[2].chunks.len(), 2);
-        // Null `telemetry.sdk.version` is reported once per TracerPayload, not per event.
+        assert_eq!(payload.tracer_payloads[0].chunks.len(), 2);
+        assert_eq!(payload.tracer_payloads[0].chunks[0].spans.len(), 3);
+        assert_eq!(payload.tracer_payloads[0].chunks[1].spans.len(), 1);
+        // Null `telemetry.sdk.version` is reported once per TracerPayload even when it
+        // joins an existing payload created by a missing/empty event.
         assert_eq!(issues.malformed_attributes, 1);
         assert_eq!(issues.unexpected.len(), 0);
     }
@@ -1024,31 +1095,28 @@ mod tests {
             AttrValue::String("otlp-1.42.0".into()),
         );
 
-        let mut otlp_bytes = event(2, Some("a"), vec![span(3, "a")]);
+        let mut otlp_bytes = event(1, Some("c"), vec![span(3, "c")]);
         otlp_bytes.resource_mut().attributes.insert(
             "telemetry.sdk.version",
-            AttrValue::Bytes(bytes::Bytes::from_static(b"otlp-2.0.0")),
+            AttrValue::Bytes(bytes::Bytes::from_static(b"otlp-1.42.0")),
         );
 
-        let mut datadog_bytes = event(2, Some("b"), vec![span(4, "b")]);
+        let mut datadog_bytes = event(1, Some("d"), vec![span(4, "d")]);
         datadog_bytes
             .datadog_mut()
             .set_agent(Some(DatadogAgentEnvelope::default()));
         datadog_bytes.resource_mut().attributes.insert(
             "telemetry.sdk.version",
-            AttrValue::Bytes(bytes::Bytes::from_static(b"otlp-2.0.0")),
+            AttrValue::Bytes(bytes::Bytes::from_static(b"otlp-1.42.0")),
         );
 
         let (groups, issues) = group(vec![otlp, datadog, otlp_bytes, datadog_bytes]);
         assert_eq!(groups.len(), 1);
         let payload = groups[0].encode();
-        assert_eq!(payload.tracer_payloads.len(), 2);
+        assert_eq!(payload.tracer_payloads.len(), 1);
         assert_eq!(payload.tracer_payloads[0].tracer_version, "otlp-1.42.0");
         assert_eq!(payload.tracer_payloads[0].chunks.len(), 1);
-        assert_eq!(payload.tracer_payloads[0].chunks[0].spans.len(), 2);
-        assert_eq!(payload.tracer_payloads[1].tracer_version, "otlp-2.0.0");
-        assert_eq!(payload.tracer_payloads[1].chunks.len(), 1);
-        assert_eq!(payload.tracer_payloads[1].chunks[0].spans.len(), 2);
+        assert_eq!(payload.tracer_payloads[0].chunks[0].spans.len(), 4);
         assert_eq!(issues.unexpected.len(), 0);
     }
 

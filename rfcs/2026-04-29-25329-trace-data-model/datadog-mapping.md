@@ -714,10 +714,11 @@ maps use `dd_value_to_string` and omit top-level `Null`. Grouping keys and wire
 serialization both use this normalized result, so transform-authored state cannot
 produce inconsistent grouping or a sink failure.
 
-All equality used by the nested Datadog grouping steps is structural. Double values are
-compared by their IEEE-754 `to_bits()` representation, so a NaN equals the same preserved
-NaN payload and positive and negative zero remain distinct. This applies to normalized
-envelope doubles and doubles nested in resource or chunk attributes.
+All equality used by the nested Datadog grouping steps is structural. Envelope double
+values (`targetTPS`, `errorTPS`) are compared by their IEEE-754 `to_bits()`
+representation, so a NaN equals the same preserved NaN payload and positive and
+negative zero remain distinct. Resource attributes and tag maps are compared after
+projection via `dd_value_to_string`.
 
 Datadog egress groups events into wire `AgentPayload` / `TracerPayload` / `TraceChunk`
 structures by nested grouping keys. Request partition includes
@@ -759,8 +760,11 @@ TracerPayload-envelope-equivalent `Resource` into one `TracerPayload`, with each
 `Span.service` reconstructed from its event's `Resource.service`.
 
 - Equivalence: two events are TracerPayload-envelope-equivalent when their normalized
-  `datadog.tracer.tags` are equal and every `Resource` field that maps to a
-  `TracerPayload` wire field in the ingest table above is equal.
+  `datadog.tracer.tags` are equal and their projected `TracerPayload` wire scalar
+  fields (`hostname`, `env`, `containerID`, `languageName`, `languageVersion`,
+  `tracerVersion`, `runtimeID`, `appVersion`) are equal. Absent, empty, and `Null`
+  inputs that project to the same wire string therefore share one `TracerPayload`, with
+  `MalformedAttribute` for `Null` reported once per `TracerPayload` per attribute.
   `Resource.schema_url`, `Resource.dropped_attributes_count`, and any
   `Resource.attributes` key not mapped to a `TracerPayload` field do not contribute to
   the grouping key. The effective agent envelope is already pinned by the enclosing
@@ -777,8 +781,10 @@ TracerPayload-envelope-equivalent `Resource` into one `TracerPayload`, with each
 **`TraceChunk` grouping and re-coalescence.** Before grouping, map
 `datadog.chunk = None` to a synthesized `DatadogChunkContext` whose other fields are
 default and whose missing `priority` is treated as the egress value `AutoKeep`.
-Grouping keys use that same effective priority, so `None` and
-`Some(DatadogChunkContext::default())` share an egress group as `AutoKeep`. Within each
+Grouping keys use that same effective priority and the projected wire `origin` string
+(`None` and `Some("")` both project to `""`), so `None` and
+`Some(DatadogChunkContext::default())` share an egress group as `AutoKeep`, and absent
+and empty `origin` share a chunk group. Within each
 `TracerPayload`, group spans across events by the effective `DatadogChunkContext` plus
 `TraceEvent.trace_id`, and emit one `TraceChunk` per group. This
 re-coalesces the service partitions of one source `TraceChunk` while keeping a
