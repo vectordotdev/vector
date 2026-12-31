@@ -1447,3 +1447,42 @@ async fn metric_value_assertions() {
     let mut tests = build_unit_tests(config).await.unwrap();
     assert_eq!(tests.remove(0).run().await.errors, [] as [String; 0]);
 }
+
+/// Regression test for vectordotdev/vector#23053: a cycle that reaches no sink must be reported.
+#[tokio::test]
+async fn cycle_that_reaches_no_sink() {
+    crate::test_util::trace_init();
+
+    let config: ConfigBuilder = serde_yaml::from_str(indoc! {r#"
+        transforms:
+          non_crasher:
+            type: remap
+            reroute_dropped: true
+            inputs: []
+            source: ""
+          crasher:
+            type: remap
+            reroute_dropped: true
+            inputs:
+              - "*.dropped"
+            source: ""
+        tests:
+          - name: "cycle"
+            input:
+              insert_at: non_crasher
+              type: log
+              log_fields:
+                message: message
+            outputs:
+              - extract_from: non_crasher
+    "#})
+    .unwrap();
+
+    let errors = build_unit_tests(config).await.err().unwrap();
+    assert_eq!(
+        errors,
+        [
+            "Failed to build test 'cycle':\n  Cyclic dependency detected in the chain [ crasher -> crasher ]"
+        ]
+    );
+}
