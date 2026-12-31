@@ -10,6 +10,7 @@ use crate::{
     },
     schema::Definition,
     source_sender::chunk_size_events,
+    utilization::{Utilization, UtilizationComponentSender},
 };
 
 mod outputs;
@@ -103,6 +104,30 @@ pub trait TaskTransform<T: EventContainer + 'static>: Send + 'static {
         self: Box<Self>,
         task: Pin<Box<dyn Stream<Item = T> + Send>>,
     ) -> Pin<Box<dyn Stream<Item = T> + Send>>;
+
+    /// Like [`Self::transform`], with the transform's input not yet measured by `utilization`.
+    ///
+    /// The topology calls this method. By default, the time `task` is pending counts as wait
+    /// time, and the state is resent on an interval to correct late messages from an instance
+    /// retiring during a reload.
+    ///
+    /// Override it if the transform keeps working while its input is pending, e.g. on spawned
+    /// tasks. It then reports its own waits through `utilization` from the returned stream's
+    /// polls, e.g. by awaiting input with [`UtilizationComponentSender::wait_on`] only when no
+    /// work is in flight. To also correct late messages after a reload, it calls
+    /// [`UtilizationComponentSender::resend_start_wait`] or
+    /// [`UtilizationComponentSender::resend_stop_wait`] on an interval.
+    ///
+    /// Only [`Transform::task`] calls an override: [`Transform::event_task`] measures the input
+    /// of the array stream it adapts.
+    fn transform_with_utilization(
+        self: Box<Self>,
+        task: Pin<Box<dyn Stream<Item = T> + Send>>,
+        utilization: UtilizationComponentSender,
+    ) -> Pin<Box<dyn Stream<Item = T> + Send>> {
+        let key = utilization.component_key().clone();
+        self.transform(Box::pin(Utilization::new(utilization, key, task)))
+    }
 
     /// Wrap the transform task to process and emit individual
     /// events. This is used to simplify testing task transforms.

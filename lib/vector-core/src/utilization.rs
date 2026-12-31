@@ -214,6 +214,12 @@ pub struct UtilizationComponentSender {
 }
 
 impl UtilizationComponentSender {
+    /// Returns the key of the component this sender reports for.
+    #[must_use]
+    pub const fn component_key(&self) -> &ComponentKey {
+        &self.component_key
+    }
+
     /// Records that this component has started waiting.
     ///
     /// If the channel is full or closed, the message is dropped and logged at debug level.
@@ -256,7 +262,7 @@ impl UtilizationComponentSender {
 
     /// Sends `StartWait` even if already waiting, to correct the emitter's state. A dropped
     /// message leaves the state unchanged.
-    fn resend_start_wait(&self) {
+    pub fn resend_start_wait(&self) {
         if self.try_send_start_wait() {
             self.waiting.store(true, Ordering::Relaxed);
         }
@@ -264,7 +270,7 @@ impl UtilizationComponentSender {
 
     /// Sends `StopWait` even if not waiting, to correct the emitter's state. A dropped message
     /// leaves the state unchanged.
-    fn resend_stop_wait(&self) {
+    pub fn resend_stop_wait(&self) {
         if self.try_send_stop_wait() {
             self.waiting.store(false, Ordering::Relaxed);
         }
@@ -416,7 +422,41 @@ mod tests {
     use vector_common::{gauge, internal_event::GaugeName};
 
     use super::*;
-    use crate::event::{EventArray, LogEvent};
+    use crate::{
+        event::{EventArray, LogEvent},
+        transform::TaskTransform,
+    };
+
+    type ArrayStream = Pin<Box<dyn Stream<Item = EventArray> + Send>>;
+
+    /// Passes events through, taking 2s for each.
+    struct SlowPassthrough;
+
+    impl TaskTransform<EventArray> for SlowPassthrough {
+        fn transform(self: Box<Self>, task: ArrayStream) -> ArrayStream {
+            Box::pin(task.map(|events| {
+                MockClock::advance(Duration::from_secs(2));
+                events
+            }))
+        }
+    }
+
+    /// Reports its own utilization, here none at all.
+    struct SelfReporting;
+
+    impl TaskTransform<EventArray> for SelfReporting {
+        fn transform(self: Box<Self>, task: ArrayStream) -> ArrayStream {
+            task
+        }
+
+        fn transform_with_utilization(
+            self: Box<Self>,
+            task: ArrayStream,
+            _utilization: UtilizationComponentSender,
+        ) -> ArrayStream {
+            task
+        }
+    }
 
     /// Helper function to reset mock clock and create a timer at T=100
     fn setup_timer() -> Timer {
@@ -544,8 +584,9 @@ mod tests {
         assert_approx_eq(avg, 1.0, "near 1.0 (never waiting)");
     }
 
-    /// End-to-end test exercising the `Utilization` (input) wrapper and the
-    /// fanout send wait with a mock task transform, wired up the same way
+    /// End-to-end test exercising the default input measurement of
+    /// `TaskTransform::transform_with_utilization` and the fanout send wait
+    /// with a mock task transform, wired up the same way
     /// `build_task_transform` does in the builder.
     ///
     /// Pipeline: channel → Utilization(input) → transform → Fanout → 1-event buffer
@@ -587,13 +628,8 @@ mod tests {
         let (mut fanout, _control) = Fanout::new(key.clone());
         fanout.add(ComponentKey::from("downstream"), buffer_tx);
 
-        let input_wrapped = Utilization::new(sender, key.clone(), input_rx);
-        // Mock transform: passes events through, taking 2s for each.
-        let transform_output = input_wrapped
-            .map(|events| {
-                MockClock::advance(Duration::from_secs(2));
-                events
-            })
+        let transform_output = Box::new(SlowPassthrough)
+            .transform_with_utilization(Box::pin(input_rx), sender)
             .map(|events| (events, std::time::Instant::now()));
         let mut task = spawn(fanout.send_stream(transform_output, output_sender));
 
@@ -775,6 +811,24 @@ mod tests {
         input_tx.send(LogEvent::default().into()).await.unwrap();
         assert_ready!(input.poll_next());
         assert!(!is_waiting(&mut emitter, &key));
+    }
+
+    /// A task transform that reports its own utilization gets its input unmeasured.
+    #[tokio::test]
+    async fn test_self_reporting_task_transform_input_is_not_measured() {
+        use futures::channel::mpsc as futures_mpsc;
+        use tokio_test::{assert_pending, task::spawn};
+
+        let (mut emitter, registry) = UtilizationEmitter::new();
+        let key = ComponentKey::from("test_transform");
+        let sender = registry.add_component(key, gauge!(GaugeName::Utilization));
+
+        let (_input_tx, input_rx) = futures_mpsc::channel::<EventArray>(10);
+        let mut output =
+            spawn(Box::new(SelfReporting).transform_with_utilization(Box::pin(input_rx), sender));
+
+        assert_pending!(output.poll_next());
+        assert!(emitter.timer_rx.try_recv().is_err());
     }
 
     fn is_waiting(emitter: &mut UtilizationEmitter, key: &ComponentKey) -> bool {
