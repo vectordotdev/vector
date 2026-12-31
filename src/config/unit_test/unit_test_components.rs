@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use chrono::Utc;
 use futures::{Sink, Stream, stream};
 use futures_util::{FutureExt, StreamExt, future, stream::BoxStream};
 use tokio::sync::{Mutex, oneshot};
@@ -11,7 +10,7 @@ use vector_lib::{
     schema,
     sink::{StreamSink, VectorSink},
 };
-use vrl::{owned_value_path, path::OwnedTargetPath, value::Kind};
+use vrl::value::Kind;
 
 use crate::{
     conditions::Condition,
@@ -24,28 +23,12 @@ use crate::{
 };
 
 /// The schema of events fed into a unit test, following the global log namespace.
-fn test_input_definition(log_namespace: LogNamespace, events: &[Event]) -> schema::Definition {
+fn test_input_definition(log_namespace: LogNamespace) -> schema::Definition {
     match log_namespace {
         LogNamespace::Legacy => schema::Definition::default_legacy_namespace(),
         // The root can be any type, so VRL is type checked as it is in a running topology.
         LogNamespace::Vector => {
-            // As with the `bytes` decoder, the message of a raw input is the event itself.
-            let is_raw = events
-                .iter()
-                .all(|event| matches!(event, Event::Log(log) if !log.value().is_object()));
-            let message = if is_raw {
-                OwnedTargetPath::event_root()
-            } else {
-                OwnedTargetPath::event(owned_value_path!("message"))
-            };
-
             schema::Definition::new_with_default_metadata(Kind::any(), [log_namespace])
-                .with_meaning(message, "message")
-                .with_meaning(
-                    OwnedTargetPath::event(owned_value_path!("timestamp")),
-                    "timestamp",
-                )
-                .with_meaning(OwnedTargetPath::event(owned_value_path!("host")), "host")
         }
     }
 }
@@ -65,22 +48,7 @@ impl_generate_config_from_default!(UnitTestSourceConfig);
 #[typetag::serde(name = "unit_test")]
 impl SourceConfig for UnitTestSourceConfig {
     async fn build(&self, cx: SourceContext) -> crate::Result<sources::Source> {
-        let log_namespace = cx.log_namespace(None);
-        let mut events = self.events.clone();
-        // Transforms tell the namespace of an event from its metadata.
-        if log_namespace == LogNamespace::Vector {
-            for event in &mut events {
-                if let Event::Log(log) = event
-                    && log.namespace() == LogNamespace::Legacy
-                {
-                    log_namespace.insert_standard_vector_source_metadata(
-                        log,
-                        "unit_test",
-                        Utc::now(),
-                    );
-                }
-            }
-        }
+        let events = self.events.clone().into_iter();
 
         Ok(Box::pin(async move {
             let mut out = cx.out;
@@ -93,7 +61,7 @@ impl SourceConfig for UnitTestSourceConfig {
     fn outputs(&self, global_log_namespace: LogNamespace) -> Vec<SourceOutput> {
         vec![SourceOutput::new_maybe_logs(
             DataType::all_bits(),
-            test_input_definition(global_log_namespace, &self.events),
+            test_input_definition(global_log_namespace),
         )]
     }
 

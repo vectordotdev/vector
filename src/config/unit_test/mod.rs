@@ -23,7 +23,6 @@ use tokio::sync::{
     oneshot::{self, Receiver},
 };
 use uuid::Uuid;
-use vector_lib::config::LogNamespace;
 use vrl::{
     compiler::{Context, TargetValue, TimeZone, state::RuntimeState},
     diagnostic::Formatter,
@@ -181,8 +180,6 @@ pub struct UnitTestBuildMetadata {
     template_sources: IndexMap<ComponentKey, UnitTestSourceConfig>,
     // A mapping from transform name to unit test sink name.
     sink_ids: HashMap<OutputId, String>,
-    // The global log namespace, which decides the shape of input events.
-    log_namespace: LogNamespace,
 }
 
 impl UnitTestBuildMetadata {
@@ -255,7 +252,6 @@ impl UnitTestBuildMetadata {
             source_ids,
             template_sources,
             sink_ids,
-            log_namespace: config_builder.schema.log_namespace(),
         })
     }
 
@@ -275,8 +271,7 @@ impl UnitTestBuildMetadata {
         &self,
         inputs: &[TestInput],
     ) -> Result<IndexMap<ComponentKey, SourceOuter>, Vec<String>> {
-        let inputs =
-            build_and_validate_inputs(inputs, &self.available_insert_targets, self.log_namespace)?;
+        let inputs = build_and_validate_inputs(inputs, &self.available_insert_targets)?;
         let mut template_sources = self.template_sources.clone();
         Ok(inputs
             .into_iter()
@@ -563,7 +558,6 @@ fn get_loose_end_outputs_sink(config: &ConfigBuilder) -> Option<SinkOuter<String
 fn build_and_validate_inputs(
     test_inputs: &[TestInput],
     available_insert_targets: &HashSet<ComponentKey>,
-    log_namespace: LogNamespace,
 ) -> Result<HashMap<ComponentKey, Vec<Event>>, Vec<String>> {
     let mut inputs = HashMap::new();
     let mut errors = Vec::new();
@@ -574,7 +568,7 @@ fn build_and_validate_inputs(
 
     for (index, input) in test_inputs.iter().enumerate() {
         if available_insert_targets.contains(&input.insert_at) {
-            match build_input_event(input, log_namespace) {
+            match build_input_event(input) {
                 Ok(input_event) => {
                     inputs
                         .entry(input.insert_at.clone())
@@ -683,15 +677,10 @@ fn build_outputs(
     }
 }
 
-fn build_input_event(input: &TestInput, log_namespace: LogNamespace) -> Result<Event, String> {
+fn build_input_event(input: &TestInput) -> Result<Event, String> {
     match input.type_str.as_ref() {
         "raw" => match input.value.as_ref() {
-            Some(v) => Ok(Event::Log(match log_namespace {
-                LogNamespace::Legacy => LogEvent::from_str_legacy(v.clone()),
-                LogNamespace::Vector => {
-                    LogEvent::from_parts(v.clone().into(), EventMetadata::default())
-                }
-            })),
+            Some(v) => Ok(Event::Log(LogEvent::from_str_legacy(v.clone()))),
             None => Err("input type 'raw' requires the field 'value'".to_string()),
         },
         "vrl" => {
