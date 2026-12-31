@@ -284,10 +284,7 @@ impl AwsAuthentication {
     /// Returns an error if the HTTP client used by the credentials provider (for assume role,
     /// profile files, or the default credentials chain) cannot be built because the TLS
     /// settings are invalid or the proxy or TLS connector cannot be created.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "Keep one match arm per authentication strategy"
-    )]
+    #[allow(clippy::too_many_lines)]
     pub async fn credentials_provider(
         &self,
         service_region: Region,
