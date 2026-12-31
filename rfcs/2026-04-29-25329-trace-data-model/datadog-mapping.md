@@ -759,8 +759,11 @@ TracerPayload-envelope-equivalent `Resource` into one `TracerPayload`, with each
 `Span.service` reconstructed from its event's `Resource.service`.
 
 - Equivalence: two events are TracerPayload-envelope-equivalent when their normalized
-  `datadog.tracer.tags` are equal and every `Resource` field that maps to a
-  `TracerPayload` wire field in the ingest table above is equal.
+  `datadog.tracer.tags` are equal and their projected `TracerPayload` wire scalar
+  fields (`hostname`, `env`, `containerID`, `languageName`, `languageVersion`,
+  `tracerVersion`, `runtimeID`, `appVersion`) are equal. Absent, empty, and `Null`
+  inputs that project to the same wire string therefore share one `TracerPayload`, with
+  `MalformedAttribute` for `Null` reported once per `TracerPayload` per attribute.
   `Resource.schema_url`, `Resource.dropped_attributes_count`, and any
   `Resource.attributes` key not mapped to a `TracerPayload` field do not contribute to
   the grouping key. The effective agent envelope is already pinned by the enclosing
@@ -777,8 +780,10 @@ TracerPayload-envelope-equivalent `Resource` into one `TracerPayload`, with each
 **`TraceChunk` grouping and re-coalescence.** Before grouping, map
 `datadog.chunk = None` to a synthesized `DatadogChunkContext` whose other fields are
 default and whose missing `priority` is treated as the egress value `AutoKeep`.
-Grouping keys use that same effective priority, so `None` and
-`Some(DatadogChunkContext::default())` share an egress group as `AutoKeep`. Within each
+Grouping keys use that same effective priority and the projected wire `origin` string
+(`None` and `Some("")` both project to `""`), so `None` and
+`Some(DatadogChunkContext::default())` share an egress group as `AutoKeep`, and absent
+and empty `origin` share a chunk group. Within each
 `TracerPayload`, group spans across events by the effective `DatadogChunkContext` plus
 `TraceEvent.trace_id`, and emit one `TraceChunk` per group. This
 re-coalesces the service partitions of one source `TraceChunk` while keeping a
