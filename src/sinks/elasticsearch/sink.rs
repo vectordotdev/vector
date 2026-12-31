@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{collections::BTreeMap, convert::Infallible, fmt};
 use vector_lib::internal_event::emit;
 
 use vector_lib::lookup::lookup_v2::ConfigValuePath;
@@ -11,18 +11,38 @@ use super::{
 use crate::{
     sinks::{
         elasticsearch::{
-            BulkAction, ElasticsearchCommonMode, encoder::ProcessedEvent,
+            ElasticsearchCommonMode, encoder::ProcessedEvent,
             request_builder::ElasticsearchRequestBuilder, service::ElasticsearchRequest,
         },
         prelude::*,
+        util::partitioner::render_partition_value,
     },
     transforms::metric_to_log::MetricToLog,
 };
 
-#[derive(Clone, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct PartitionKey {
-    pub index: String,
-    pub bulk_action: BulkAction,
+    pub headers: BTreeMap<String, String>,
+}
+
+/// Event after header rendering and encoding transforms, carrying its partition key.
+struct KeyedProcessedEvent {
+    key: PartitionKey,
+    event: ProcessedEvent,
+}
+
+impl Finalizable for KeyedProcessedEvent {
+    fn take_finalizers(&mut self) -> EventFinalizers {
+        self.event.take_finalizers()
+    }
+}
+
+impl ByteSizeOf for KeyedProcessedEvent {
+    fn allocated_bytes(&self) -> usize {
+        // Batch limits must follow post-transform size (except_fields / only_fields),
+        // and count retained rendered header strings that stay on the keyed event.
+        self.event.allocated_bytes() + self.key.headers.allocated_bytes()
+    }
 }
 
 pub struct ElasticsearchSink<S> {
@@ -33,6 +53,7 @@ pub struct ElasticsearchSink<S> {
     pub metric_to_log: MetricToLog,
     pub mode: ElasticsearchCommonMode,
     pub id_key_field: Option<ConfigValuePath>,
+    pub template_headers: BTreeMap<String, ConfinedTemplate>,
 }
 
 impl<S> ElasticsearchSink<S> {
@@ -41,6 +62,7 @@ impl<S> ElasticsearchSink<S> {
         config: &ElasticsearchConfig,
         service: S,
         batch_settings: BatcherSettings,
+        template_headers: BTreeMap<String, ConfinedTemplate>,
     ) -> Self {
         ElasticsearchSink {
             batch_settings,
@@ -50,6 +72,7 @@ impl<S> ElasticsearchSink<S> {
             metric_to_log: common.metric_to_log.clone(),
             mode: common.mode.clone(),
             id_key_field: config.id_key.clone(),
+            template_headers,
         }
     }
 }
@@ -71,8 +94,10 @@ where
     )]
     pub async fn run_inner(self: Box<Self>, input: BoxStream<'_, Event>) -> Result<(), ()> {
         let mode = self.mode;
-        let id_key_field = self.id_key_field.as_ref();
+        let id_key_field = self.id_key_field;
         let transformer = self.transformer.clone();
+        let batch_settings = self.batch_settings;
+        let template_headers = self.template_headers;
 
         input
             .scan(self.metric_to_log, |metric_to_log, event| {
@@ -88,10 +113,37 @@ where
                 }))
             })
             .filter_map(|x| async move { x })
+            // Render header templates from the original event, then transform so
+            // `batch.max_bytes` uses post-filter size while headers still see excluded fields.
             .filter_map(move |log| {
-                future::ready(process_log(log, &mode, id_key_field, &transformer))
+                future::ready(match render_header_key(&template_headers, &log) {
+                    Ok(Some(key)) => process_log(
+                        log,
+                        &mode,
+                        id_key_field.as_ref(),
+                        &transformer,
+                    )
+                    .map(|event| KeyedProcessedEvent { key, event }),
+                    Ok(None) => None, // confinement discard (already logged)
+                    Err(error) => {
+                        // Mark acknowledgements Rejected — do not silently Deliver.
+                        let _ = error.record_failure(log.metadata().finalizers());
+                        None
+                    }
+                })
             })
-            .batched(self.batch_settings.as_byte_size_config())
+            .batched_partitioned(
+                KeyedEventPartitioner,
+                batch_settings.timeout,
+                |_| batch_settings.as_byte_size_config(),
+            )
+            .filter_map(|result| async move { result.ok() })
+            .map(|(key, keyed)| {
+                (
+                    key,
+                    keyed.into_iter().map(|item| item.event).collect::<Vec<_>>(),
+                )
+            })
             .request_builder(
                 default_request_builder_concurrency_limit(),
                 self.request_builder,
@@ -108,6 +160,37 @@ where
             .into_driver(self.service)
             .run()
             .await
+    }
+}
+
+fn render_header_key(
+    headers: &BTreeMap<String, ConfinedTemplate>,
+    event: &LogEvent,
+) -> Result<Option<PartitionKey>, PreparationError<crate::template::TemplateRenderingError>> {
+    let mut rendered = BTreeMap::new();
+    for (name, template) in headers {
+        match render_partition_value(template.render_string(event), "headers")? {
+            PartitionDecision::Route(value) => {
+                rendered.insert(name.clone(), value);
+            }
+            PartitionDecision::Discard => return Ok(None),
+        }
+    }
+    Ok(Some(PartitionKey { headers: rendered }))
+}
+
+struct KeyedEventPartitioner;
+
+impl Partitioner for KeyedEventPartitioner {
+    type Item = KeyedProcessedEvent;
+    type Key = PartitionKey;
+    type Error = Infallible;
+
+    fn partition(
+        &self,
+        event: &Self::Item,
+    ) -> Result<PartitionDecision<Self::Key>, PreparationError<Self::Error>> {
+        Ok(PartitionDecision::Route(event.key.clone()))
     }
 }
 
@@ -151,15 +234,13 @@ pub(super) fn process_log(
             ),
         },
     };
-    let log = {
-        let mut event = Event::from(log);
-        transformer.transform(&mut event);
-        event.into_log()
-    };
+
+    let mut event = Event::from(log);
+    transformer.transform(&mut event);
     Some(ProcessedEvent {
         index,
         bulk_action,
-        log,
+        log: event.into_log(),
         document_metadata,
     })
 }

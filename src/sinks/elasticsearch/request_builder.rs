@@ -9,6 +9,7 @@ use crate::{
         elasticsearch::{
             encoder::{ElasticsearchEncoder, ProcessedEvent},
             service::ElasticsearchRequest,
+            sink::PartitionKey,
         },
         util::{
             Compression, RequestBuilder,
@@ -25,12 +26,13 @@ pub struct ElasticsearchRequestBuilder {
 }
 
 pub struct Metadata {
+    partition_key: PartitionKey,
     batch_size: usize,
     events_byte_size: JsonSize,
     original_events: Vec<ProcessedEvent>,
 }
 
-impl RequestBuilder<Vec<ProcessedEvent>> for ElasticsearchRequestBuilder {
+impl RequestBuilder<(PartitionKey, Vec<ProcessedEvent>)> for ElasticsearchRequestBuilder {
     type Metadata = Metadata;
     type Events = Vec<ProcessedEvent>;
     type Encoder = ElasticsearchEncoder;
@@ -48,8 +50,9 @@ impl RequestBuilder<Vec<ProcessedEvent>> for ElasticsearchRequestBuilder {
 
     fn split_input(
         &self,
-        mut events: Vec<ProcessedEvent>,
+        input: (PartitionKey, Vec<ProcessedEvent>),
     ) -> RequestParts<Self::Metadata, Self::Events> {
+        let (partition_key, mut events) = input;
         let events_byte_size = events
             .iter()
             .map(|x| x.log.estimated_json_encoded_size_of())
@@ -60,6 +63,7 @@ impl RequestBuilder<Vec<ProcessedEvent>> for ElasticsearchRequestBuilder {
 
         let finalizers = events.take_finalizers();
         let es_metadata = Metadata {
+            partition_key,
             batch_size: events.len(),
             events_byte_size,
             original_events: events.clone(),
@@ -87,6 +91,7 @@ impl RequestBuilder<Vec<ProcessedEvent>> for ElasticsearchRequestBuilder {
             metadata,
             original_events: es_metadata.original_events,
             elasticsearch_request_builder: self.clone(),
+            headers: es_metadata.partition_key.headers,
         }
     }
 }

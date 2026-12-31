@@ -1094,3 +1094,72 @@ async fn bulk_request_shape_and_compressed_error_response() {
     assert_eq!(document["message"], "hello there");
     assert_eq!(lines.next(), None);
 }
+
+#[tokio::test]
+async fn request_headers_are_templated_from_event_data() {
+    use futures::StreamExt;
+    use http_body_util::Full;
+    use vector_lib::event::{BatchNotifier, BatchStatus, Event};
+
+    use crate::{
+        codecs::Transformer,
+        config::{SinkConfig, SinkContext},
+        sinks::util::{http::RequestConfig, test::build_test_server_generic},
+        test_util::addr::next_addr,
+    };
+
+    let (_guard, addr) = next_addr();
+    let (mut rx, _trigger, server) = build_test_server_generic(addr, || {
+        http::Response::builder()
+            .status(200)
+            .body(Full::new(bytes::Bytes::from(
+                r#"{"took":1,"errors":false,"items":[{"index":{"status":200}}]}"#,
+            )))
+            .unwrap()
+    });
+    tokio::spawn(server);
+
+    let mut request = RequestConfig::default();
+    request.headers.insert(
+        "AccountID".to_string(),
+        "{{ account_id }}".to_string(),
+    );
+    request
+        .headers
+        .insert("ProjectID".to_string(), "0".to_string());
+    request
+        .headers
+        .insert("X-Env".to_string(), "env-{{ env }}".to_string());
+
+    let config = ElasticsearchConfig {
+        endpoints: vec![HttpEndpoint::parse(&format!("http://{addr}")).unwrap()],
+        bulk: BulkConfig {
+            index: parse_template("vector"),
+            ..Default::default()
+        },
+        api_version: ElasticsearchApiVersion::V8,
+        request,
+        // Ensure templated fields can still drive headers after being excluded from the body.
+        encoding: Transformer::new(None, Some(vec!["account_id".into()]), None).unwrap(),
+        confinement: ConfinementConfig::unconfined(),
+        ..Default::default()
+    };
+    let (sink, _healthcheck) = SinkConfig::build(&config, SinkContext::default())
+        .await
+        .unwrap();
+
+    let (batch, mut receiver) = BatchNotifier::new_with_receiver();
+    let mut event = LogEvent::from("es-header-template-repro");
+    event.insert(event_path!("account_id"), "7");
+    event.insert(event_path!("env"), "DEV");
+    let event = event.with_batch_notifier(&batch);
+    drop(batch);
+    sink.run_events(vec![Event::from(event)]).await.unwrap();
+    assert_eq!(receiver.try_recv(), Ok(BatchStatus::Delivered));
+
+    let (parts, _body) = rx.next().await.unwrap();
+    let header = |name: &str| parts.headers.get(name).map(|value| value.to_str().unwrap());
+    assert_eq!(header("accountid"), Some("7"));
+    assert_eq!(header("projectid"), Some("0"));
+    assert_eq!(header("x-env"), Some("env-DEV"));
+}

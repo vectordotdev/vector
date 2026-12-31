@@ -499,7 +499,10 @@ async fn get(
 ) -> crate::Result<Response<Incoming>> {
     let mut builder = Request::get(format!("{base_url}{path}"));
 
-    for (header, value) in &request.headers {
+    // Healthchecks and version probes have no event context, so only apply
+    // static (non-templated) request headers.
+    let (static_headers, _) = super::config::split_request_headers(request);
+    for (header, value) in &static_headers {
         builder = builder.header(header.as_str(), value.as_str());
     }
     let mut request = builder.body(Bytes::new())?;

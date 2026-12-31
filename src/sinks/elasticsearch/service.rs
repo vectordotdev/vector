@@ -1,11 +1,15 @@
 use std::{
+    collections::BTreeMap,
     sync::Arc,
     task::{Context, Poll},
 };
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use http::{Request, Response, Uri};
+use http::{
+    HeaderName, HeaderValue, Request, Response, Uri,
+    header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE},
+};
 use http_body_util::BodyExt;
 use tower::{Service, service_fn};
 use tower_http::decompression::Decompression;
@@ -25,9 +29,7 @@ use crate::{
     internal_events::{EndpointBytesSent, SinkRequestBuildError},
     sinks::{
         elasticsearch::{encoder::ProcessedEvent, request_builder::ElasticsearchRequestBuilder},
-        util::{
-            Compression, ElementCount, auth::Auth, http::RequestConfig, uri::protocol_endpoint,
-        },
+        util::{Compression, ElementCount, auth::Auth, uri::protocol_endpoint},
     },
 };
 
@@ -40,6 +42,8 @@ pub struct ElasticsearchRequest {
     pub metadata: RequestMetadata,
     pub original_events: Vec<ProcessedEvent>, //store original_events for reconstruct request when retrying
     pub elasticsearch_request_builder: ElasticsearchRequestBuilder,
+    /// Per-batch rendered values for dynamic (`request.headers`) templates.
+    pub headers: BTreeMap<String, String>,
 }
 
 impl ByteSizeOf for ElasticsearchRequest {
@@ -103,27 +107,30 @@ pub struct HttpRequestBuilder {
     pub auth: Option<Auth>,
     pub service_type: crate::sinks::elasticsearch::OpenSearchServiceType,
     pub compression: Compression,
-    pub http_request_config: RequestConfig,
+    /// Non-templated `request.headers` values applied to every bulk request.
+    pub static_headers: BTreeMap<String, String>,
 }
 
 impl HttpRequestBuilder {
-    pub fn new(common: &ElasticsearchCommon, config: &ElasticsearchConfig) -> HttpRequestBuilder {
+    pub fn new(
+        common: &ElasticsearchCommon,
+        config: &ElasticsearchConfig,
+        static_headers: BTreeMap<String, String>,
+    ) -> HttpRequestBuilder {
         HttpRequestBuilder {
             bulk_uri: common.bulk_uri.clone(),
             auth: common.auth.clone(),
             service_type: common.service_type.clone(),
             compression: config.compression,
-            http_request_config: config.request.clone(),
+            static_headers,
         }
     }
 
     /// Builds and authenticates a bulk request.
     ///
     /// # Errors
-    /// Returns an error if AWS credentials cannot be loaded or the request cannot be signed.
-    ///
-    /// # Panics
-    /// Panics if the configured URI or headers are invalid for an HTTP request.
+    /// Returns an error if headers are invalid for HTTP, AWS credentials cannot be loaded, or the
+    /// request cannot be signed.
     #[cfg_attr(
         not(feature = "aws-core"),
         expect(
@@ -137,23 +144,42 @@ impl HttpRequestBuilder {
     ) -> Result<Request<Bytes>, crate::Error> {
         let mut builder = Request::post(self.bulk_uri.clone());
 
-        builder = builder.header("Content-Type", "application/x-ndjson");
+        builder = builder.header(CONTENT_TYPE, "application/x-ndjson");
 
         if let Some(ce) = self.compression.content_encoding() {
-            builder = builder.header("Content-Encoding", ce);
+            builder = builder.header(CONTENT_ENCODING, ce);
         }
 
         if let Some(ae) = self.compression.accept_encoding() {
-            builder = builder.header("Accept-Encoding", ae);
+            builder = builder.header(ACCEPT_ENCODING, ae);
         }
 
-        for (header, value) in &self.http_request_config.headers {
-            builder = builder.header(header.as_str(), value.as_str());
+        let headers = builder.headers_mut().expect(
+            "Failed to access headers in http::Request builder- builder has errors.",
+        );
+
+        for (header, value) in &self.static_headers {
+            let header = HeaderName::from_bytes(header.as_bytes())
+                .map_err(|e| format!("Invalid header name '{header}': {e}"))?;
+            // Omit the raw value from the error — it may contain credentials.
+            let value = HeaderValue::from_bytes(value.as_bytes())
+                .map_err(|e| format!("Invalid header value for '{header}': {e}"))?;
+            headers.append(header, value);
+        }
+
+        // Rendered template values can include bytes HTTP rejects (e.g. newlines).
+        // Validate like the HTTP sink instead of panicking in `.body(...).expect(...)`.
+        for (header, value) in &es_req.headers {
+            let header = HeaderName::from_bytes(header.as_bytes())
+                .map_err(|e| format!("Invalid header name '{header}': {e}"))?;
+            let value = HeaderValue::from_bytes(value.as_bytes())
+                .map_err(|e| format!("Invalid header value for '{header}': {e}"))?;
+            headers.append(header, value);
         }
 
         let mut request = builder
             .body(es_req.payload)
-            .expect("Invalid http request value used");
+            .map_err(|e| format!("Invalid Elasticsearch bulk request: {e}"))?;
 
         if let Some(auth) = &self.auth {
             match auth {
@@ -278,5 +304,60 @@ fn get_event_status(response: &Response<Bytes>) -> EventStatus {
     } else {
         emit_bad_response_error(response);
         EventStatus::Rejected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sinks::elasticsearch::{
+        OpenSearchServiceType,
+        encoder::ElasticsearchEncoder,
+        request_builder::ElasticsearchRequestBuilder,
+    };
+    use crate::codecs::Transformer;
+
+    fn dummy_request(headers: BTreeMap<String, String>) -> ElasticsearchRequest {
+        ElasticsearchRequest {
+            payload: Bytes::from("{\"index\":{}}\n{}\n"),
+            finalizers: EventFinalizers::default(),
+            batch_size: 1,
+            events_byte_size: JsonSize::zero(),
+            metadata: RequestMetadata::default(),
+            original_events: Vec::new(),
+            elasticsearch_request_builder: ElasticsearchRequestBuilder {
+                compression: Compression::None,
+                encoder: ElasticsearchEncoder {
+                    transformer: Transformer::default(),
+                    doc_type: "_doc".into(),
+                    suppress_type_name: true,
+                },
+            },
+            headers,
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_rendered_header_value_returns_error_not_panic() {
+        let builder = HttpRequestBuilder {
+            bulk_uri: "http://localhost:9200/_bulk".parse().unwrap(),
+            auth: None,
+            service_type: OpenSearchServiceType::Managed,
+            compression: Compression::None,
+            static_headers: BTreeMap::new(),
+        };
+        let mut headers = BTreeMap::new();
+        // Newline is rejected by http::HeaderValue; old code deferred that into
+        // `.body(...).expect(...)` and paniced the sink task.
+        headers.insert("X-Env".into(), "env-DEV\n".into());
+
+        let err = builder
+            .build_request(dummy_request(headers))
+            .await
+            .expect_err("invalid header must be a request-build error");
+        assert!(
+            err.to_string().contains("Invalid header value"),
+            "unexpected error: {err}"
+        );
     }
 }
