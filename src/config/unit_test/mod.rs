@@ -37,6 +37,8 @@ use super::{
     OutputId, compiler::expand_globs, graph::Graph, graph_builder,
     transform::get_transform_output_ids,
 };
+#[cfg(feature = "enrichment-tables-memory")]
+use crate::enrichment_tables::EnrichmentTables;
 use crate::{
     conditions::Condition,
     config::{
@@ -439,6 +441,13 @@ async fn build_unit_test(
 
     config_builder.sources = sources;
     config_builder.sinks = sinks;
+    // A memory table that is also a source runs until shutdown, so the test would never finish.
+    #[cfg(feature = "enrichment-tables-memory")]
+    for table in config_builder.enrichment_tables.values_mut() {
+        if let EnrichmentTables::Memory(memory) = &mut table.inner {
+            memory.source_config = None;
+        }
+    }
     expand_globs(&mut config_builder);
 
     // Original inputs may reference sources or transforms outside this test.

@@ -1447,3 +1447,45 @@ async fn metric_value_assertions() {
     let mut tests = build_unit_tests(config).await.unwrap();
     assert_eq!(tests.remove(0).run().await.errors, [] as [String; 0]);
 }
+
+/// Regression test for vectordotdev/vector#24542: a memory table that is also a source must not
+/// keep the test running forever.
+#[cfg(feature = "enrichment-tables-memory")]
+#[tokio::test]
+async fn memory_table_source_does_not_hang() {
+    crate::test_util::trace_init();
+
+    let config: ConfigBuilder = serde_yaml::from_str(indoc! {r#"
+        enrichment_tables:
+          memory_table:
+            type: memory
+            inputs: ["foo"]
+            source_config:
+              source_key: table_export
+              export_interval: 3
+        transforms:
+          foo:
+            inputs: []
+            type: remap
+            source: |
+              .my_string_field = "string value"
+        tests:
+          - name: "memory table source"
+            input:
+              insert_at: foo
+              value: "nah this doesnt matter"
+            outputs:
+              - extract_from: foo
+                conditions:
+                  - type: vrl
+                    source: |
+                      assert_eq!(.my_string_field, "string value")
+    "#})
+    .unwrap();
+
+    let mut tests = build_unit_tests(config).await.unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), tests.remove(0).run())
+        .await
+        .expect("unit test did not finish");
+    assert_eq!(result.errors, [] as [String; 0]);
+}
