@@ -3,6 +3,7 @@ sinks:
     type: datadog_metrics
     inputs:
       - my-source-or-transform-id
+    aggregate_counts: false
     default_api_key: ${DATADOG_API_KEY_ENV_VAR}
     default_namespace: myservice
     endpoint: http://127.0.0.1:8080
