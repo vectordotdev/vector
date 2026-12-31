@@ -886,15 +886,20 @@ mod integration_tests {
 
         let mut config = config(&queue, None, false, DeserializerConfig::Bytes);
 
-        // Add custom SQS auth (LocalStack accepts any credentials)
-        config.sqs.as_mut().unwrap().auth = Some(AwsAuthentication::AccessKey {
-            access_key_id: "DIFFERENT_KEY_ID".to_string().into(),
-            secret_access_key: "DIFFERENT_SECRET_KEY".to_string().into(),
-            session_token: None,
-            assume_role: None,
-            external_id: None,
+        // Use distinct least-privilege profiles provisioned by the AWS Emulator entrypoint:
+        // `s3-only` can read from S3 but is denied SQS, and `sqs-only` can poll/delete from SQS
+        // but is denied S3. Both must be honored for the source to deliver events.
+        let credentials_file = std::env::var("AWS_SHARED_CREDENTIALS_FILE")
+            .expect("AWS_SHARED_CREDENTIALS_FILE must be set");
+        config.auth = AwsAuthentication::File {
+            credentials_file: credentials_file.clone(),
+            profile: "s3-only".to_string(),
             region: None,
-            session_name: None,
+        };
+        config.sqs.as_mut().unwrap().auth = Some(AwsAuthentication::File {
+            credentials_file,
+            profile: "sqs-only".to_string(),
+            region: None,
         });
 
         let key = uuid::Uuid::new_v4().to_string();
