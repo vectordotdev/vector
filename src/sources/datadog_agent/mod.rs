@@ -49,8 +49,7 @@ use crate::{
     codecs::{Decoder, DecodingConfig},
     common::http::ErrorMessage,
     config::{
-        DataType, GenerateConfig, Resource, SourceAcknowledgementsConfig, SourceConfig,
-        SourceContext, SourceOutput, log_schema,
+        DataType, GenerateConfig, Resource, SourceConfig, SourceContext, SourceOutput, log_schema,
     },
     event::Event,
     http::{KeepaliveConfig, MaxConnectionAgeLayer, build_http_trace_layer, serve},
@@ -169,9 +168,6 @@ pub struct DatadogAgentConfig {
     #[serde(default = "default_decoding")]
     decoding: DeserializerConfig,
 
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
-
     #[serde(default)]
     keepalive: KeepaliveConfig,
 
@@ -186,6 +182,25 @@ pub struct DatadogAgentConfig {
     /// and increment the `component_timed_out_events_total` internal metric instead.
     #[serde_as(as = "Option<serde_with::DurationSecondsWithFrac<f64>>")]
     send_timeout_secs: Option<f64>,
+
+    /// The maximum number of bytes that indexed trace payloads in a single request can expand to
+    /// while being converted into trace events.
+    ///
+    /// Indexed trace payloads are compact, so the converted events can be much larger than the
+    /// request body. A string is stored once and referenced from any number of spans, and each
+    /// reference becomes its own copy. Numbers, booleans, and ids that become tag strings or list
+    /// elements also take more bytes than they did on the wire: the double `5e-324` is an 8-byte
+    /// value in a payload but a 326-byte tag. This limit counts the bytes of all of these copies and
+    /// conversions. Requests that would exceed it are rejected with an HTTP 422 Unprocessable
+    /// Entity response as soon as the conversion reaches the limit.
+    #[serde(default = "default_max_trace_expansion_bytes")]
+    #[configurable(metadata(docs::type_unit = "bytes"))]
+    #[configurable(metadata(docs::advanced))]
+    max_trace_expansion_bytes: usize,
+}
+
+const fn default_max_trace_expansion_bytes() -> usize {
+    100 * 1024 * 1024
 }
 
 /// Data types accepted by the `datadog_agent` source.
@@ -229,7 +244,6 @@ impl GenerateConfig for DatadogAgentConfig {
             store_api_key: true,
             framing: default_framing_message_based(),
             decoding: default_decoding(),
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             enabled_data_types: None,
             disable_logs: None,
             disable_metrics: None,
@@ -241,6 +255,7 @@ impl GenerateConfig for DatadogAgentConfig {
             log_namespace: Some(false),
             keepalive: KeepaliveConfig::default(),
             send_timeout_secs: None,
+            max_trace_expansion_bytes: default_max_trace_expansion_bytes(),
         })
         .unwrap()
     }
@@ -279,21 +294,24 @@ impl SourceConfig for DatadogAgentConfig {
                 .build()?;
 
         let tls = MaybeTlsSettings::from_config(self.tls.as_ref(), true)?;
-        let source = DatadogAgentSource::new(
-            self.store_api_key,
-            decoder,
-            tls.http_protocol_name(),
-            logs_schema_definition,
-            log_namespace,
-            self.parse_ddtags,
-            self.split_metric_namespace,
-        );
+        let source = DatadogAgentSource {
+            max_trace_expansion_bytes: self.max_trace_expansion_bytes,
+            ..DatadogAgentSource::new(
+                self.store_api_key,
+                decoder,
+                tls.http_protocol_name(),
+                logs_schema_definition,
+                log_namespace,
+                self.parse_ddtags,
+                self.split_metric_namespace,
+            )
+        };
         let listener = tls
             .bind(&self.address)
             .await?
             .with_keepalive(self.keepalive.tcp_keepalive);
         let handler = RequestHandler {
-            acknowledgements: cx.do_acknowledgements(self.acknowledgements),
+            acknowledgements: cx.acknowledgements,
             multiple_outputs: self.multiple_outputs,
             out: cx.out,
         };
@@ -551,6 +569,7 @@ pub(crate) struct DatadogAgentSource {
     events_received: Registered<EventsReceived>,
     parse_ddtags: bool,
     split_metric_namespace: bool,
+    max_trace_expansion_bytes: usize,
 }
 
 #[derive(Clone)]
@@ -612,6 +631,7 @@ impl DatadogAgentSource {
             events_received: register(EventsReceived),
             parse_ddtags,
             split_metric_namespace,
+            max_trace_expansion_bytes: default_max_trace_expansion_bytes(),
         }
     }
 

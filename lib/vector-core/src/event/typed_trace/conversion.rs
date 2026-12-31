@@ -42,8 +42,9 @@ pub enum TraceConversionIssue<'a> {
     /// A present Datadog chunk context held only default values, so the destination cannot
     /// distinguish it from an absent one.
     UnrepresentableChunkContext,
-    /// A legacy-layout field held the wrong type or an unparseable value, so its default was
-    /// used.
+    /// A legacy-layout field held the wrong type or an unparseable value that cannot be
+    /// coerced. A field whose default means "unknown" takes it. For any other field, the
+    /// enclosing span, event, or grouping is dropped and also reported on its own.
     MalformedField {
         /// Field name.
         field: &'a str,
@@ -87,6 +88,8 @@ pub enum TraceConversionIssue<'a> {
     ReversedSpanTimestamps,
     /// A timestamp was clamped to the destination field's domain.
     ClampedTimestamp,
+    /// A duration was clamped to the destination field's domain.
+    ClampedDuration,
 }
 
 /// Receives conversion issues so the caller can report them.
@@ -145,6 +148,8 @@ pub struct TraceConversionCounts {
     pub reversed_span_timestamps: usize,
     /// [`TraceConversionIssue::ClampedTimestamp`] reports.
     pub clamped_timestamps: usize,
+    /// [`TraceConversionIssue::ClampedDuration`] reports.
+    pub clamped_durations: usize,
 }
 
 #[cfg(any(test, feature = "test"))]
@@ -174,6 +179,7 @@ impl TraceConversionReporter for TraceConversionCounts {
             TraceConversionIssue::NonconformingStatus => self.nonconforming_statuses += 1,
             TraceConversionIssue::ReversedSpanTimestamps => self.reversed_span_timestamps += 1,
             TraceConversionIssue::ClampedTimestamp => self.clamped_timestamps += 1,
+            TraceConversionIssue::ClampedDuration => self.clamped_durations += 1,
         }
     }
 }

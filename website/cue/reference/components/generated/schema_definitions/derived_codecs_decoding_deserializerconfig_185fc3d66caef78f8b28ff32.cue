@@ -3,7 +3,7 @@ package metadata
 _schemaDefinitions: "derived::codecs::decoding::DeserializerConfig::185fc3d66caef78f8b28ff32": object: options: {
 	avro: {
 		description:   "Apache Avro-specific encoder options."
-		relevant_when: "codec = \"avro\""
+		relevant_when: #"codec = "avro""#
 		required:      true
 		type:          _schemaDefinitions["codecs::decoding::format::avro::AvroDeserializerOptions"]
 	}
@@ -66,13 +66,16 @@ _schemaDefinitions: "derived::codecs::decoding::DeserializerConfig::185fc3d66cae
 					[experimental]: https://vector.dev/highlights/2022-03-31-native-event-codecs
 					"""
 				native_json: """
-					Decodes the raw bytes as [native JSON format][vector_native_json].
+					Decodes the [ProtoJSON mapping][protojson] of Vector's
+					[native event schema][vector_native_protobuf]. The legacy native JSON representation is
+					also accepted for compatibility.
 
 					This decoder can output all types of events: logs, metrics, and traces.
 
 					This codec is **[experimental][experimental]**.
 
-					[vector_native_json]: https://github.com/vectordotdev/vector/blob/master/lib/codecs/tests/data/native_encoding/schema.cue
+					[vector_native_protobuf]: https://github.com/vectordotdev/vector/blob/master/lib/vector-core/proto/event.proto
+					[protojson]: https://protobuf.dev/programming-guides/json/
 					[experimental]: https://vector.dev/highlights/2022-03-31-native-event-codecs
 					"""
 				otlp: """
@@ -107,31 +110,31 @@ _schemaDefinitions: "derived::codecs::decoding::DeserializerConfig::185fc3d66cae
 	}
 	gelf: {
 		description:   "GELF-specific decoding options."
-		relevant_when: "codec = \"gelf\""
+		relevant_when: #"codec = "gelf""#
 		required:      false
 		type:          _schemaDefinitions["codecs::decoding::format::gelf::GelfDeserializerOptions"]
 	}
 	influxdb: {
 		description:   "Influxdb-specific decoding options."
-		relevant_when: "codec = \"influxdb\""
+		relevant_when: #"codec = "influxdb""#
 		required:      false
 		type:          _schemaDefinitions["codecs::decoding::format::influxdb::InfluxdbDeserializerOptions"]
 	}
 	json: {
 		description:   "JSON-specific decoding options."
-		relevant_when: "codec = \"json\""
+		relevant_when: #"codec = "json""#
 		required:      false
 		type:          _schemaDefinitions["codecs::decoding::format::influxdb::InfluxdbDeserializerOptions"]
 	}
 	native_json: {
 		description:   "Vector's native JSON-specific decoding options."
-		relevant_when: "codec = \"native_json\""
+		relevant_when: #"codec = "native_json""#
 		required:      false
 		type:          _schemaDefinitions["codecs::decoding::format::influxdb::InfluxdbDeserializerOptions"]
 	}
 	protobuf: {
 		description:   "Protobuf-specific decoding options."
-		relevant_when: "codec = \"protobuf\""
+		relevant_when: #"codec = "protobuf""#
 		required:      false
 		type:          _schemaDefinitions["derived::codecs::decoding::format::protobuf::ProtobufDeserializerOptions::535994dff55dd58163f1867e"]
 	}
@@ -146,7 +149,7 @@ _schemaDefinitions: "derived::codecs::decoding::DeserializerConfig::185fc3d66cae
 			If not specified, defaults to trying all types in this order: logs, metrics, traces.
 			Duplicate signal types are automatically removed while preserving order.
 			"""
-		relevant_when: "codec = \"otlp\""
+		relevant_when: #"codec = "otlp""#
 		required:      false
 		type: array: {
 			default: ["logs", "metrics", "traces"]
@@ -159,13 +162,13 @@ _schemaDefinitions: "derived::codecs::decoding::DeserializerConfig::185fc3d66cae
 	}
 	syslog: {
 		description:   "Syslog-specific decoding options."
-		relevant_when: "codec = \"syslog\""
+		relevant_when: #"codec = "syslog""#
 		required:      false
 		type:          _schemaDefinitions["codecs::decoding::format::influxdb::InfluxdbDeserializerOptions"]
 	}
 	vrl: {
 		description:   "VRL-specific decoding options."
-		relevant_when: "codec = \"vrl\""
+		relevant_when: #"codec = "vrl""#
 		required:      true
 		type:          _schemaDefinitions["codecs::decoding::format::vrl::VrlDeserializerOptions"]
 	}

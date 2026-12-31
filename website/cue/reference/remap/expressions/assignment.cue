@@ -131,7 +131,7 @@ remap: expressions: assignment: {
 				"""#
 			output: log: {
 				parsed: {"Hello": "World!"}
-				err: null
+				err:    null
 			}
 		},
 		{

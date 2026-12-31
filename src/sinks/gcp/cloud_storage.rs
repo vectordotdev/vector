@@ -39,9 +39,13 @@ use crate::{
         },
         util::{
             BulkSizeBasedDefaultBatchSettings, Compression, HttpEndpoint, RequestBuilder,
-            ServiceBuilderExt, TowerRequestConfig, batch::BatchConfig,
-            metadata::RequestMetadataBuilder, partitioner::KeyPartitioner,
-            request_builder::EncodeResult, service::TowerRequestConfigDefaults, timezone_to_offset,
+            ServiceBuilderExt, TowerRequestConfig,
+            batch::BatchConfig,
+            metadata::RequestMetadataBuilder,
+            partitioner::KeyPartitioner,
+            request_builder::{EncodeResult, RequestParts},
+            service::TowerRequestConfigDefaults,
+            timezone_to_offset,
         },
     },
     template::{ConfinedTemplate, ConfinementConfig, Template, TemplateParseError},
@@ -210,7 +214,7 @@ pub struct GcsSinkConfig {
 
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     acknowledgements: AcknowledgementsConfig,
@@ -405,7 +409,7 @@ struct RequestSettings {
 }
 
 impl RequestBuilder<(String, Vec<Event>)> for RequestSettings {
-    type Metadata = (String, EventFinalizers);
+    type Metadata = String;
     type Events = Vec<Event>;
     type Encoder = (Transformer, Encoder<Framer>);
     type Payload = Bytes;
@@ -423,21 +427,26 @@ impl RequestBuilder<(String, Vec<Event>)> for RequestSettings {
     fn split_input(
         &self,
         input: (String, Vec<Event>),
-    ) -> (Self::Metadata, RequestMetadataBuilder, Self::Events) {
+    ) -> RequestParts<Self::Metadata, Self::Events> {
         let (partition_key, mut events) = input;
         let finalizers = events.take_finalizers();
         let builder = RequestMetadataBuilder::from_events(&events);
 
-        ((partition_key, finalizers), builder, events)
+        RequestParts {
+            metadata: partition_key,
+            request_metadata_builder: builder,
+            events,
+            finalizers,
+        }
     }
 
     fn build_request(
         &self,
-        gcp_metadata: Self::Metadata,
+        key: Self::Metadata,
+        finalizers: EventFinalizers,
         metadata: RequestMetadata,
         payload: EncodeResult<Self::Payload>,
     ) -> Self::Request {
-        let (key, finalizers) = gcp_metadata;
         // TODO: pull the seconds from the last event
         let filename = {
             let seconds = match self.tz_offset {
@@ -549,14 +558,17 @@ fn make_header((name, value): (&String, &String)) -> crate::Result<(HeaderName, 
 
 #[cfg(test)]
 mod tests {
-    use futures_util::{future::ready, stream};
+    use std::time::Duration;
+
+    use futures_util::{StreamExt as _, future::ready, stream};
     use vector_lib::{
         EstimatedJsonEncodedSizeOf,
         codecs::{
             JsonSerializerConfig, NewlineDelimitedEncoderConfig, TextSerializerConfig,
             encoding::FramingConfig,
         },
-        partition::Partitioner,
+        event::{BatchNotifier, BatchStatus},
+        partition::{PartitionDecision, Partitioner},
         request_metadata::GroupedCountByteSize,
     };
     use vrl::event_path;
@@ -564,8 +576,10 @@ mod tests {
     use super::*;
     use crate::{
         event::LogEvent,
+        sinks::util::test::build_test_server,
         template::{ConfinementConfig, Template},
         test_util::{
+            addr::next_addr,
             components::{SINK_TAGS, run_and_assert_sink_compliance},
             http::{always_200_response, spawn_blackhole_http_server},
         },
@@ -624,6 +638,48 @@ mod tests {
         run_and_assert_sink_compliance(sink, stream::once(ready(event)), &SINK_TAGS).await;
     }
 
+    #[tokio::test]
+    async fn retries_on_no_connection() {
+        let (_guard, addr) = next_addr();
+
+        let context = SinkContext::default();
+        let tls = TlsSettings::from_options(None).expect("should not fail to create TLS settings");
+        let client = HttpClient::new(tls.into(), context.proxy())
+            .expect("should not fail to create HTTP client");
+        let endpoint = HttpEndpoint::parse(&format!("http://{addr}")).expect("valid mock endpoint");
+        let config = GcsSinkConfig {
+            endpoint: endpoint.clone(),
+            ..default_config((None::<FramingConfig>, JsonSerializerConfig::default()).into())
+        };
+        let validated = config.validate().expect("validation should succeed");
+        let sink = config
+            .build_sink(
+                client,
+                endpoint,
+                GcpAuthenticator::None,
+                &context,
+                &validated,
+            )
+            .expect("failed to build sink");
+
+        let (batch, mut receiver) = BatchNotifier::new_with_receiver();
+        let event = Event::Log(LogEvent::from("simple message").with_batch_notifier(&batch));
+        drop(batch);
+        let pump = tokio::spawn(sink.run_events(vec![event]));
+
+        // Start the server only after the sink has failed to connect at least once.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let (mut rx, trigger, server) = build_test_server(addr);
+        tokio::spawn(server);
+
+        pump.await.unwrap().unwrap();
+        drop(trigger);
+
+        assert_eq!(receiver.try_recv(), Ok(BatchStatus::Delivered));
+        let (parts, _) = rx.next().await.expect("server should receive the request");
+        assert_eq!(parts.method, http::Method::PUT);
+    }
+
     #[test]
     fn gcs_encode_event_apply_rules() {
         crate::test_util::trace_init();
@@ -636,11 +692,14 @@ mod tests {
             key_prefix: Some("key: {{ key }}".into()),
             ..default_config((None::<FramingConfig>, TextSerializerConfig::default()).into())
         };
-        let key = sink_config
+        let PartitionDecision::Route(key) = sink_config
             .key_partitioner()
             .unwrap()
             .partition(&Event::Log(event))
-            .expect("key wasn't provided");
+            .expect("key wasn't provided")
+        else {
+            panic!("expected the event to route");
+        };
 
         assert_eq!(key, "key: value");
     }
@@ -666,22 +725,29 @@ mod tests {
             )
         };
         let log = LogEvent::default().into();
-        let key = sink_config
+        let PartitionDecision::Route(key) = sink_config
             .key_partitioner()
             .unwrap()
             .partition(&log)
-            .expect("key wasn't provided");
+            .expect("key wasn't provided")
+        else {
+            panic!("expected the event to route");
+        };
 
         let mut byte_size = GroupedCountByteSize::new_untagged();
         byte_size.add_event(&log, log.estimated_json_encoded_size_of());
 
         let request_settings = request_settings(&sink_config, &context);
-        let (metadata, metadata_request_builder, _events) =
-            request_settings.split_input((key, vec![log]));
+        let RequestParts {
+            metadata,
+            request_metadata_builder: metadata_request_builder,
+            finalizers,
+            ..
+        } = request_settings.split_input((key, vec![log]));
         let payload = EncodeResult::uncompressed(Bytes::new(), byte_size);
         let request_metadata = metadata_request_builder.build(&payload);
 
-        request_settings.build_request(metadata, request_metadata, payload)
+        request_settings.build_request(metadata, finalizers, request_metadata, payload)
     }
 
     #[test]

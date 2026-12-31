@@ -17,6 +17,11 @@ const SKIP_FUNCTION_EXAMPLES: &[&str] = &[
     "get_hostname",
     "now",
     "get_env_var",
+    // These need a Vector event, which the runner doesn't have.
+    "event_type",
+    "is_log",
+    "is_metric",
+    "is_trace",
 ];
 
 #[derive(Debug, Deserialize)]

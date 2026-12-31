@@ -32,7 +32,7 @@ use crate::{
     internal_events::{
         VectorConfigLoadError, VectorQuit, VectorStarted, VectorStopped, VectorStopping,
     },
-    signal::{SignalHandler, SignalPair, SignalRx, SignalTo},
+    signal::{ShutdownError, SignalHandler, SignalPair, SignalRx, SignalTo},
     topology::{
         ReloadOutcome, RunningTopology, SharedTopologyController, ShutdownErrorReceiver,
         TopologyController,
@@ -267,7 +267,11 @@ impl Application {
                 opts.root.dangerously_allow_env_var_interpolation
                     || sub_command.dangerously_allow_env_var_interpolation(),
             );
-            return Err(runtime.block_on(sub_command.execute(signals, color)));
+            return Err(runtime.block_on(sub_command.execute(
+                signals,
+                color,
+                opts.root.log_format,
+            )));
         }
 
         config::set_env_var_interpolation(opts.root.dangerously_allow_env_var_interpolation);
@@ -363,6 +367,9 @@ impl StartedApplication {
         let signal = loop {
             let has_sources = !topology_controller.lock().await.topology.config.is_empty();
             tokio::select! {
+                // A crashed source also counts as finished, so the crash must be checked before
+                // `sources_finished` to keep its error.
+                biased;
                 signal = signal_rx.recv() => if let Some(signal) = handle_signal(
                     signal,
                     &topology_controller,
@@ -522,7 +529,7 @@ impl FinishedApplication {
 
         let status = match signal {
             SignalTo::Shutdown(triggering_error) => {
-                Self::stop(topology_controller, signal_rx, triggering_error.is_none()).await
+                Self::stop(topology_controller, signal_rx, triggering_error.as_ref()).await
             }
             SignalTo::Quit => Self::quit(),
             _ => unreachable!(),
@@ -538,13 +545,15 @@ impl FinishedApplication {
     async fn stop(
         topology_controller: TopologyController,
         mut signal_rx: SignalRx,
-        clean_shutdown: bool,
+        triggering_error: Option<&ShutdownError>,
     ) -> ExitStatus {
         emit(VectorStopping);
         tokio::select! {
             drained = topology_controller.stop() => {
-                emit(VectorStopped);
-                if clean_shutdown && drained {
+                emit(VectorStopped {
+                    reason: triggering_error.map_or("none", ShutdownError::reason),
+                });
+                if triggering_error.is_none() && drained {
                     info!("All components shut down gracefully.");
                 }
                 ExitStatus::from_raw({

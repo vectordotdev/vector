@@ -38,24 +38,24 @@ generated: components: sources: static_metrics: configuration: {
 					}
 				}
 				value: {
-					description: "\"Observed\" value of the static metric"
+					description: #""Observed" value of the static metric"#
 					required:    true
 					type: object: options: {
 						aggregated_histogram: {
 							description: """
-																			A set of observations which are counted into buckets.
+								A set of observations which are counted into buckets.
 
-																			It also contains the total count of all observations, and their sum where the source reported
-																			one, to allow calculating the mean.
-																			"""
+								It also contains the total count of all observations, and their sum where the source reported
+								one, to allow calculating the mean.
+								"""
 							required: true
 							type: object: options: {
 								buckets: {
 									description: """
-																							A histogram bucket.
+										A histogram bucket.
 
-																							The buckets within this histogram.
-																							"""
+										The buckets within this histogram.
+										"""
 									required: true
 									type: array: items: type: object: options: {
 										count: {
@@ -84,13 +84,13 @@ generated: components: sources: static_metrics: configuration: {
 								}
 								sum: {
 									description: """
-																							The sum of all observations contained within this histogram.
+										The sum of all observations contained within this histogram.
 
-																							Optional, because not every source reports one: OTLP makes the histogram sum optional,
-																							and `OpenMetrics` only recommends the `_sum` series -- forbidding it outright for
-																							histograms with negative bucket thresholds. A histogram without a sum is a legitimate
-																							input rather than an error, and consumers must not substitute zero for it.
-																							"""
+										Optional, because not every source reports one: OTLP makes the histogram sum optional,
+										and `OpenMetrics` only recommends the `_sum` series -- forbidding it outright for
+										histograms with negative bucket thresholds. A histogram without a sum is a legitimate
+										input rather than an error, and consumers must not substitute zero for it.
+										"""
 									required: false
 									type: float: {}
 								}
@@ -98,11 +98,11 @@ generated: components: sources: static_metrics: configuration: {
 						}
 						aggregated_summary: {
 							description: """
-																			A set of observations which are represented by quantiles.
+								A set of observations which are represented by quantiles.
 
-																			Each quantile contains the upper value of the quantile (0 <= φ <= 1). It also contains the total count of all
-																			observations and their sum to allow calculating the mean.
-																			"""
+								Each quantile contains the upper value of the quantile (0 <= φ <= 1). It also contains the total count of all
+								observations and their sum to allow calculating the mean.
+								"""
 							required: true
 							type: object: options: {
 								count: {
@@ -112,18 +112,18 @@ generated: components: sources: static_metrics: configuration: {
 								}
 								quantiles: {
 									description: """
-																							A single quantile observation.
+										A single quantile observation.
 
-																							The quantiles measured from this summary.
-																							"""
+										The quantiles measured from this summary.
+										"""
 									required: true
 									type: array: items: type: object: options: {
 										quantile: {
 											description: """
-																														The value of the quantile.
+												The value of the quantile.
 
-																														This value must be between 0.0 and 1.0, inclusive.
-																														"""
+												This value must be between 0.0 and 1.0, inclusive.
+												"""
 											required: true
 											type: float: {}
 										}
@@ -176,9 +176,9 @@ generated: components: sources: static_metrics: configuration: {
 									type: string: enum: {
 										histogram: "A histogram representation."
 										summary: """
-																										Corresponds to Datadog's Distribution Metric
-																										<https://docs.datadoghq.com/developers/metrics/types/?tab=distribution#definition>
-																										"""
+											Corresponds to Datadog's Distribution Metric
+											<https://docs.datadoghq.com/developers/metrics/types/?tab=distribution#definition>
+											"""
 									}
 								}
 							}
@@ -203,28 +203,28 @@ generated: components: sources: static_metrics: configuration: {
 						}
 						sketch: {
 							description: """
-																			A data structure that can answer questions about the cumulative distribution of the contained samples in
-																			space-efficient way.
+								A data structure that can answer questions about the cumulative distribution of the contained samples in
+								space-efficient way.
 
-																			Sketches represent the data in a way that queries over it have bounded error guarantees without needing to hold
-																			every single sample in memory. They are also, typically, able to be merged with other sketches of the same type
-																			such that client-side _and_ server-side aggregation can be accomplished without loss of accuracy in the queries.
-																			"""
+								Sketches represent the data in a way that queries over it have bounded error guarantees without needing to hold
+								every single sample in memory. They are also, typically, able to be merged with other sketches of the same type
+								such that client-side _and_ server-side aggregation can be accomplished without loss of accuracy in the queries.
+								"""
 							required: true
 							type: object: options: sketch: {
 								description: "A generalized metrics sketch."
 								required:    true
 								type: object: options: AgentDDSketch: {
 									description: """
-																											[DDSketch][ddsketch] implementation based on the [Datadog Agent][ddagent].
+										[DDSketch][ddsketch] implementation based on the [Datadog Agent][ddagent].
 
-																											While `DDSketch` has open-source implementations based on the white paper, the version used in
-																											the Datadog Agent itself is subtly different. This version is suitable for sending directly
-																											to Datadog's sketch ingest endpoint.
+										While `DDSketch` has open-source implementations based on the white paper, the version used in
+										the Datadog Agent itself is subtly different. This version is suitable for sending directly
+										to Datadog's sketch ingest endpoint.
 
-																											[ddsketch]: https://www.vldb.org/pvldb/vol12/p2195-masson.pdf
-																											[ddagent]: https://github.com/DataDog/datadog-agent
-																											"""
+										[ddsketch]: https://www.vldb.org/pvldb/vol12/p2195-masson.pdf
+										[ddagent]: https://github.com/DataDog/datadog-agent
+										"""
 									required: true
 									type: object: options: {
 										avg: {

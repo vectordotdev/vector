@@ -5,7 +5,8 @@ import "google/protobuf/timestamp.proto";
 
 // Deprecated fields remain declared for wire compatibility, which prevents
 // their field numbers from being reused. If a deprecated field is removed, its
-// number must be added to a reserved statement in the containing message.
+// number and name must be added to reserved statements in the containing message:
+// binary Protobuf identifies fields by number, while ProtoJSON identifies them by name.
 
 message EventArray {
   oneof events {
@@ -35,6 +36,13 @@ message EventWrapper {
   }
 }
 
+// The stable envelope for the native JSON codec. The extra message layer is an
+// unambiguous discriminator from the legacy native JSON representation, whose
+// top-level object is Vector's in-memory Event enum serialized by serde.
+message NativeJsonEnvelope {
+  EventWrapper event = 1;
+}
+
 message Log {
   // Deprecated, use value instead.
   map<string, Value> fields = 1 [deprecated = true];
@@ -47,6 +55,131 @@ message Trace {
   map<string, Value> fields = 1;
   Value metadata = 2 [deprecated = true];
   Metadata metadata_full = 3;
+}
+
+// Standalone typed trace payload. It is intentionally not wired into either event oneof yet.
+message TypedTrace {
+  // Non-zero 16-byte big-endian trace ID. A malformed value rejects the event.
+  bytes trace_id = 1;
+  TypedTraceResource resource = 2;
+  TypedTraceScope scope = 3;
+  TypedTraceDatadogContext datadog = 4;
+  repeated TypedTraceSpan spans = 5;
+  Metadata metadata_full = 6;
+}
+
+message TypedTraceResource {
+  optional string service = 1;
+  optional string environment = 2;
+  optional string host = 3;
+  map<string, TypedTraceAttributeValue> attributes = 4;
+  optional string schema_url = 5;
+  uint32 dropped_attributes_count = 6;
+}
+
+message TypedTraceScope {
+  optional string name = 1;
+  optional string version = 2;
+  map<string, TypedTraceAttributeValue> attributes = 3;
+  optional string schema_url = 4;
+  uint32 dropped_attributes_count = 5;
+}
+
+message TypedTraceDatadogContext {
+  TypedTraceDatadogAgent agent = 1;
+  TypedTraceDatadogTracer tracer = 2;
+  TypedTraceDatadogChunk chunk = 3;
+  // Reserved for Datadog's process-local source-chunk grouping nonce once that model field lands.
+  reserved 4;
+}
+
+message TypedTraceDatadogAgent {
+  string host_name = 1;
+  string env = 2;
+  string agent_version = 3;
+  optional double target_tps = 4;
+  optional double error_tps = 5;
+  bool rare_sampler_enabled = 6;
+  map<string, TypedTraceAttributeValue> tags = 7;
+}
+
+message TypedTraceDatadogTracer {
+  map<string, TypedTraceAttributeValue> tags = 1;
+}
+
+message TypedTraceDatadogChunk {
+  optional int32 sampling_priority = 1;
+  optional string origin = 2;
+  bool dropped = 3;
+  map<string, TypedTraceAttributeValue> tags = 4;
+  optional uint32 sampling_mechanism = 5;
+}
+
+message TypedTraceSpan {
+  // Non-zero 8-byte big-endian span ID. Malformed spans are dropped.
+  bytes span_id = 1;
+  // Absent means no parent. Present values use the same 8-byte encoding as span_id.
+  optional bytes parent_span_id = 2;
+  string trace_state = 3;
+  uint32 flags = 4;
+  string name = 5;
+  int32 kind = 6;
+  // Unsigned nanoseconds. Encoders clamp and report values outside this domain.
+  fixed64 start_time_unix_nano = 7;
+  fixed64 duration_nanos = 8;
+  int32 status_code = 9;
+  string status_message = 10;
+  TypedTraceDatadogSpan datadog = 11;
+  map<string, TypedTraceAttributeValue> attributes = 12;
+  repeated TypedTraceSpanEvent events = 13;
+  repeated TypedTraceSpanLink links = 14;
+  uint32 dropped_attributes_count = 15;
+  uint32 dropped_events_count = 16;
+  uint32 dropped_links_count = 17;
+}
+
+message TypedTraceDatadogSpan {
+  optional string resource_name = 1;
+  optional string span_type = 2;
+  map<string, bytes> meta_struct = 3;
+}
+
+message TypedTraceSpanEvent {
+  string name = 1;
+  fixed64 time_unix_nano = 2;
+  map<string, TypedTraceAttributeValue> attributes = 3;
+  uint32 dropped_attributes_count = 4;
+}
+
+message TypedTraceSpanLink {
+  // Non-zero 16-byte big-endian trace ID.
+  bytes trace_id = 1;
+  // Non-zero 8-byte big-endian span ID.
+  bytes span_id = 2;
+  string trace_state = 3;
+  uint32 flags = 4;
+  map<string, TypedTraceAttributeValue> attributes = 5;
+  uint32 dropped_attributes_count = 6;
+}
+
+message TypedTraceAttributeValue {
+  oneof kind {
+    string string = 1;
+    bytes bytes = 2;
+    bool boolean = 3;
+    int64 integer = 4;
+    double double = 5;
+    TypedTraceAttributeArray array = 6;
+    TypedTraceAttributeMap object = 7;
+  }
+}
+
+message TypedTraceAttributeArray {
+  repeated TypedTraceAttributeValue values = 1;
+}
+
+message TypedTraceAttributeMap {
+  map<string, TypedTraceAttributeValue> fields = 1;
 }
 
 message ValueMap {
@@ -136,6 +269,9 @@ message Metric {
     AggregatedSummary3 aggregated_summary3 = 17;
   }
   string namespace = 11;
+  // Presence-aware namespace used by native JSON. Binary native retains the
+  // original namespace field so its wire representation remains unchanged.
+  optional string namespace_v2 = 22;
   uint32 interval_ms = 18;
   Value metadata = 19 [deprecated = true];
   Metadata metadata_full = 21;
