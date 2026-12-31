@@ -143,6 +143,31 @@ impl InternalEvent for GotHttpWarning<'_> {
     }
 }
 
+/// An authentication step failed. Vector did not send the request.
+#[derive(Debug, NamedInternalEvent)]
+pub struct AuthExtensionError<'a> {
+    pub error: &'a dyn std::error::Error,
+}
+
+impl InternalEvent for AuthExtensionError<'_> {
+    fn emit(self) {
+        error!(
+            message = "Failed to authenticate the HTTP request.",
+            error = %self.error,
+            error_type = error_type::REQUEST_FAILED,
+            stage = error_stage::PROCESSING,
+        );
+        // The error message can contain text from the authorization server. That text must not go
+        // into a metric label. The tags are static.
+        counter!(
+            CounterName::ComponentErrorsTotal,
+            "error_type" => error_type::REQUEST_FAILED,
+            "stage" => error_stage::PROCESSING,
+        )
+        .increment(1);
+    }
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 impl<T: Body> HttpRequestTelemetry for Request<T> {

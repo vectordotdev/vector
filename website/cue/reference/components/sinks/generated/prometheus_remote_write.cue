@@ -32,11 +32,54 @@ generated: components: sinks: prometheus_remote_write: configuration: {
 				required:      true
 				type: string: examples: ["arn:aws:iam::123456789098:role/my_role"]
 			}
+			audience: {
+				description: """
+					The audience to request from the authorization server.
+
+					Vector sends this value as the `audience` parameter of the token request. Some
+					authorization servers reject a token request without it.
+					"""
+				relevant_when: #"strategy = "oauth2""#
+				required:      false
+				type: string: examples: ["${AUDIENCE}"]
+			}
+			client_id: {
+				description:   "The client identifier from the authorization server."
+				relevant_when: #"strategy = "oauth2""#
+				required:      true
+				type: string: examples: ["${CLIENT_ID}"]
+			}
+			client_secret: {
+				description: """
+					The client secret.
+
+					When this field is set, Vector authenticates to the token endpoint with HTTP Basic
+					authentication (RFC 6749, section 2.3.1). When this field is unset, Vector authenticates to
+					the token endpoint with a client certificate.
+					"""
+				relevant_when: #"strategy = "oauth2""#
+				required:      false
+				type: string: examples: ["${CLIENT_SECRET}"]
+			}
 			credentials_file: {
 				description:   "Path to the credentials file."
 				relevant_when: #"strategy = "aws""#
 				required:      true
 				type: string: examples: ["/my/aws/credentials"]
+			}
+			expiry_buffer_secs: {
+				description: """
+					The number of seconds to refresh the access token before it expires.
+
+					When this value is equal to or larger than the access token lifetime, Vector requests a new
+					access token for each request.
+					"""
+				relevant_when: #"strategy = "oauth2""#
+				required:      false
+				type: uint: {
+					default: 60
+					unit:    "seconds"
+				}
 			}
 			external_id: {
 				description: """
@@ -99,6 +142,30 @@ generated: components: sinks: prometheus_remote_write: configuration: {
 				required:      false
 				type: string: examples: ["us-west-2"]
 			}
+			resource: {
+				description: """
+					The resource to request from the authorization server.
+
+					Vector sends this value as the `resource` parameter of the token request
+					([RFC 8707][rfc8707]).
+
+					[rfc8707]: https://datatracker.ietf.org/doc/html/rfc8707
+					"""
+				relevant_when: #"strategy = "oauth2""#
+				required:      false
+				type: string: examples: ["${RESOURCE}"]
+			}
+			scope: {
+				description: """
+					The scope to request from the authorization server.
+
+					Some authorization servers require a scope. Vector sends this value as the `scope`
+					parameter of the token request.
+					"""
+				relevant_when: #"strategy = "oauth2""#
+				required:      false
+				type: string: examples: ["${SCOPE}"]
+			}
 			secret_access_key: {
 				description:   "The AWS secret access key."
 				relevant_when: #"strategy = "aws""#
@@ -138,13 +205,60 @@ generated: components: sinks: prometheus_remote_write: configuration: {
 
 						A bearer token (`OAuth2`, JWT, etc) is passed as-is.
 						"""
+					oauth2: """
+						OAuth 2.0 client credentials.
+
+						Vector requests an access token from `token_endpoint`. Vector caches the access token and
+						refreshes it before it expires. Vector sends the access token as a bearer token. Set
+						`client_secret` to use the standard grant. Set `tls` with a client certificate to use mutual
+						TLS ([RFC 8705][rfc8705]).
+
+						[rfc8705]: https://datatracker.ietf.org/doc/html/rfc8705
+						"""
 				}
+			}
+			timeout_secs: {
+				description: """
+					The time limit for a complete token request.
+
+					A stalled authorization server cannot hold the refresh lock and block the requests of the
+					sink for longer than this value. A value of `0` is rejected.
+					"""
+				relevant_when: #"strategy = "oauth2""#
+				required:      false
+				type: uint: {
+					default: 10
+					unit:    "seconds"
+				}
+			}
+			tls: {
+				description: """
+					The TLS settings for the connection to the token endpoint.
+
+					Set this field when the token endpoint needs different TLS settings than the sink `tls`
+					field. A client certificate is an example. When this field is unset, the sink `tls` field
+					applies.
+					"""
+				relevant_when: #"strategy = "oauth2""#
+				required:      false
+				type:          _schemaDefinitions["core::option::Option<vector_core::tls::settings::TlsConfig>"]
 			}
 			token: {
 				description:   "The bearer token to send."
 				relevant_when: #"strategy = "bearer""#
 				required:      true
 				type: string: {}
+			}
+			token_endpoint: {
+				description: """
+					The token endpoint that issues the access token.
+
+					Vector sends the client credential to this endpoint. Use a URI with the `https` scheme
+					unless the endpoint is on a trusted network.
+					"""
+				relevant_when: #"strategy = "oauth2""#
+				required:      true
+				type: string: examples: ["https://auth.example.com/oauth/token"]
 			}
 			user: {
 				description:   "Basic authentication username."

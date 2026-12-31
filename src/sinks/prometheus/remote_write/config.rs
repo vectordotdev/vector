@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use http::{HeaderName, HeaderValue, Method, StatusCode, Uri, header::AUTHORIZATION};
 use vector_http::full_body;
@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     config::ValidatedSink,
-    http::HttpClient,
+    http::{HttpClient, OAuth2Extension},
     sinks::{
         prelude::*,
         prometheus::PrometheusRemoteWriteAuth,
@@ -214,6 +214,26 @@ impl SinkConfig for RemoteWriteConfig {
     fn input(&self) -> Input {
         Input::metric()
     }
+
+    fn files_to_watch(&self) -> Vec<&PathBuf> {
+        let token_tls = match &self.auth {
+            Some(PrometheusRemoteWriteAuth::OAuth2(config)) => config.tls.as_ref(),
+            _ => None,
+        };
+
+        let mut files = Vec::new();
+        // Vector watches the sink TLS files and the token endpoint TLS files. A change to either
+        // file can invalidate a connection.
+        for tls in [self.tls.as_ref(), token_tls].into_iter().flatten() {
+            if let Some(crt_file) = &tls.crt_file {
+                files.push(crt_file);
+            }
+            if let Some(key_file) = &tls.key_file {
+                files.push(key_file);
+            }
+        }
+        files
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -246,6 +266,10 @@ impl ValidatedSink for RemoteWriteConfig {
         #[cfg(feature = "aws-core")]
         validate_aws_region(self.auth.as_ref(), self.aws.as_ref())?;
 
+        if let Some(PrometheusRemoteWriteAuth::OAuth2(config)) = &self.auth {
+            config.validate_for_sink(self.tls.as_ref())?;
+        }
+
         Ok(ValidatedRemoteWrite {
             tenant_id,
             validated_headers,
@@ -270,7 +294,7 @@ impl ValidatedSink for RemoteWriteConfig {
         let quantiles = self.quantiles.clone();
         let default_namespace = self.default_namespace.clone();
 
-        let client = HttpClient::new(tls_settings.into(), cx.proxy())?;
+        let mut client = HttpClient::new(tls_settings.into(), cx.proxy())?;
 
         let auth = match &self.auth {
             Some(PrometheusRemoteWriteAuth::Basic { user, password }) => {
@@ -283,6 +307,14 @@ impl ValidatedSink for RemoteWriteConfig {
                 Some(Auth::Basic(crate::http::Auth::Bearer {
                     token: token.clone(),
                 }))
+            }
+            Some(PrometheusRemoteWriteAuth::OAuth2(config)) => {
+                client = client.with_oauth2(OAuth2Extension::new(
+                    config.clone(),
+                    self.tls.as_ref(),
+                    cx.proxy(),
+                )?);
+                None
             }
             #[cfg(feature = "aws-core")]
             Some(PrometheusRemoteWriteAuth::Aws(aws_auth)) => {
@@ -509,5 +541,84 @@ mod tests {
             config.validate().is_ok(),
             "non-AWS auth without aws.region must be accepted by validate()"
         );
+    }
+
+    fn oauth2_auth(client_secret: Option<&str>) -> PrometheusRemoteWriteAuth {
+        PrometheusRemoteWriteAuth::OAuth2(crate::http::OAuth2Config {
+            client_id: "client".to_string(),
+            client_secret: client_secret.map(|secret| secret.to_string().into()),
+            token_endpoint: "https://auth.example.com/oauth/token".to_string(),
+            scope: None,
+            audience: None,
+            resource: None,
+            expiry_buffer_secs: 60,
+            timeout_secs: 10,
+            tls: None,
+        })
+    }
+
+    #[test]
+    fn validate_accepts_oauth2_auth_with_client_secret() {
+        let config = RemoteWriteConfig {
+            endpoint: HttpEndpoint::parse("http://localhost:8087/api/v1/write").unwrap(),
+            auth: Some(oauth2_auth(Some("secret"))),
+            ..Default::default()
+        };
+
+        assert!(
+            config.validate().is_ok(),
+            "OAuth 2.0 auth with a client secret must be accepted by validate()"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_oauth2_auth_without_client_authentication() {
+        let config = RemoteWriteConfig {
+            endpoint: HttpEndpoint::parse("http://localhost:8087/api/v1/write").unwrap(),
+            auth: Some(oauth2_auth(None)),
+            ..Default::default()
+        };
+
+        assert!(
+            config.validate().is_err(),
+            "OAuth 2.0 auth without a client secret and without a client certificate must be \
+             rejected by validate()"
+        );
+    }
+
+    #[test]
+    fn files_to_watch_includes_sink_and_oauth2_tls_files() {
+        let mut auth = oauth2_auth(Some("secret"));
+        if let PrometheusRemoteWriteAuth::OAuth2(config) = &mut auth {
+            config.tls = Some(TlsConfig {
+                crt_file: Some("/certs/token.crt".into()),
+                key_file: Some("/certs/token.key".into()),
+                ..Default::default()
+            });
+        }
+
+        let config = RemoteWriteConfig {
+            endpoint: HttpEndpoint::parse("http://localhost:8087/api/v1/write").unwrap(),
+            tls: Some(TlsConfig {
+                crt_file: Some("/certs/sink.crt".into()),
+                key_file: Some("/certs/sink.key".into()),
+                ..Default::default()
+            }),
+            auth: Some(auth),
+            ..Default::default()
+        };
+
+        let files = config.files_to_watch();
+        for expected in [
+            "/certs/sink.crt",
+            "/certs/sink.key",
+            "/certs/token.crt",
+            "/certs/token.key",
+        ] {
+            assert!(
+                files.contains(&&PathBuf::from(expected)),
+                "files_to_watch must contain {expected}: {files:?}"
+            );
+        }
     }
 }

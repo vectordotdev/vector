@@ -3,6 +3,8 @@ mod grpc;
 #[cfg(all(test, feature = "opentelemetry-integration-tests"))]
 mod integration_tests;
 
+use std::path::PathBuf;
+
 use grpc::{GrpcSinkConfig, ValidatedGrpc};
 use indoc::indoc;
 use serde::{Deserialize, Deserializer, de::Error as _};
@@ -137,6 +139,13 @@ impl SinkConfig for OpenTelemetryConfig {
         match &self.0 {
             FlatOpenTelemetryConfig::Http(config) => config.input(),
             FlatOpenTelemetryConfig::Grpc(_) => Input::new(DataType::Log | DataType::Metric),
+        }
+    }
+
+    fn files_to_watch(&self) -> Vec<&PathBuf> {
+        match &self.0 {
+            FlatOpenTelemetryConfig::Http(config) => config.files_to_watch(),
+            FlatOpenTelemetryConfig::Grpc(_) => Vec::new(),
         }
     }
 
