@@ -2,7 +2,6 @@
 //! event and sends it to `AMQP`.
 use lapin::BasicProperties;
 use serde::Serialize;
-use vector_lib::internal_event::emit;
 
 use super::{
     BuildError,
@@ -12,7 +11,7 @@ use super::{
     request_builder::AmqpRequestBuilder,
     service::AmqpService,
 };
-use crate::sinks::prelude::*;
+use crate::sinks::{prelude::*, util::partitioner::render_partition_value};
 
 /// Stores the event together with the rendered exchange and `routing_key` values.
 /// This is passed into the `RequestBuilder` which then splits it out into the event
@@ -59,48 +58,6 @@ impl AmqpSink {
         })
     }
 
-    /// Transforms an event into an `AMQP` event by rendering the required template fields.
-    /// Returns None if there is an error whilst rendering.
-    fn make_amqp_event(&self, event: Event) -> Option<AmqpEvent> {
-        let exchange = self
-            .exchange
-            .render_string(&event)
-            .map_err(|missing_keys| {
-                emit(TemplateRenderingError {
-                    error: missing_keys,
-                    field: Some("exchange"),
-                    drop_event: true,
-                });
-            })
-            .ok()?;
-
-        let routing_key = match &self.routing_key {
-            None => String::new(),
-            Some(key) => key
-                .render_string(&event)
-                .map_err(|missing_keys| {
-                    emit(TemplateRenderingError {
-                        error: missing_keys,
-                        field: Some("routing_key"),
-                        drop_event: true,
-                    });
-                })
-                .ok()?,
-        };
-
-        let properties = match &self.properties {
-            None => BasicProperties::default(),
-            Some(prop) => prop.build(&event),
-        };
-
-        Some(AmqpEvent {
-            event,
-            exchange,
-            routing_key,
-            properties,
-        })
-    }
-
     async fn run_inner(self: Box<Self>, input: BoxStream<'_, Event>) -> Result<(), ()> {
         let request_builder = AmqpRequestBuilder {
             encoder: AmqpEncoder {
@@ -115,9 +72,26 @@ impl AmqpSink {
             .service(AmqpService {
                 channels: self.channels.clone(),
             });
+        let properties = self.properties;
 
         input
-            .filter_map(|event| std::future::ready(self.make_amqp_event(event)))
+            .partitioned(AmqpPartitioner {
+                exchange: self.exchange,
+                routing_key: self.routing_key,
+            })
+            .filter_map(|result| async move { result.ok() })
+            .map(move |((exchange, routing_key), event)| {
+                let properties = match &properties {
+                    None => BasicProperties::default(),
+                    Some(prop) => prop.build(&event),
+                };
+                AmqpEvent {
+                    event,
+                    exchange,
+                    routing_key,
+                    properties,
+                }
+            })
             .request_builder(default_request_builder_concurrency_limit(), request_builder)
             .filter_map(|request| async move {
                 match request {
@@ -139,5 +113,111 @@ impl AmqpSink {
 impl StreamSink<Event> for AmqpSink {
     async fn run(self: Box<Self>, input: BoxStream<'_, Event>) -> Result<(), ()> {
         self.run_inner(input).await
+    }
+}
+
+struct AmqpPartitioner {
+    exchange: ConfinedTemplate,
+    routing_key: Option<ConfinedTemplate>,
+}
+
+impl Partitioner for AmqpPartitioner {
+    type Item = Event;
+    type Key = (String, String);
+    type Error = crate::template::TemplateRenderingError;
+
+    fn partition(
+        &self,
+        item: &Self::Item,
+    ) -> Result<PartitionDecision<Self::Key>, PreparationError<Self::Error>> {
+        let PartitionDecision::Route(exchange) =
+            render_partition_value(self.exchange.render_string(item), "exchange")?
+        else {
+            return Ok(PartitionDecision::Discard);
+        };
+
+        let routing_key = match &self.routing_key {
+            None => String::new(),
+            Some(key) => {
+                let PartitionDecision::Route(routing_key) =
+                    render_partition_value(key.render_string(item), "routing_key")?
+                else {
+                    return Ok(PartitionDecision::Discard);
+                };
+                routing_key
+            }
+        };
+
+        Ok(PartitionDecision::Route((exchange, routing_key)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::stream;
+    use vector_lib::event::{BatchNotifier, BatchStatus, LogEvent};
+    use vrl::event_path;
+
+    use super::*;
+    use crate::template::ConfinementConfig;
+
+    async fn run_partitioner(
+        exchange: &str,
+        routing_key: Option<&str>,
+        log: LogEvent,
+        expect_err: bool,
+    ) -> BatchStatus {
+        let exchange = Template::try_from(exchange.to_owned())
+            .unwrap()
+            .confine(&ConfinementConfig::default(), "amqp", "exchange")
+            .unwrap();
+        let routing_key = routing_key.map(|key| {
+            Template::try_from(key.to_owned())
+                .unwrap()
+                .confine(&ConfinementConfig::default(), "amqp", "routing_key")
+                .unwrap()
+        });
+        let (batch, receiver) = BatchNotifier::new_with_receiver();
+        let event = Event::Log(log.with_batch_notifier(&batch));
+        drop(batch);
+        let mut output = stream::iter([event]).partitioned(AmqpPartitioner {
+            exchange,
+            routing_key,
+        });
+        if expect_err {
+            assert!(output.next().await.unwrap().is_err());
+        } else {
+            assert!(output.next().await.is_none());
+        }
+        receiver.await
+    }
+
+    #[tokio::test]
+    async fn missing_field_in_exchange_rejects_event() {
+        let status = run_partitioner("ex-{{ missing }}", None, LogEvent::default(), true).await;
+        assert_eq!(status, BatchStatus::Rejected);
+    }
+
+    #[tokio::test]
+    async fn missing_field_in_routing_key_rejects_event() {
+        let status =
+            run_partitioner("ex", Some("rk-{{ missing }}"), LogEvent::default(), true).await;
+        assert_eq!(status, BatchStatus::Rejected);
+    }
+
+    #[tokio::test]
+    async fn confined_exchange_is_intentional_discard() {
+        let mut log = LogEvent::default();
+        log.insert(event_path!("tenant"), "../../etc");
+        let status = run_partitioner("ex/{{ tenant }}", None, log, false).await;
+        assert_eq!(status, BatchStatus::Delivered);
+    }
+
+    #[tokio::test]
+    async fn confined_routing_key_is_intentional_discard() {
+        let mut log = LogEvent::default();
+        log.insert(event_path!("tenant"), "../../etc");
+        let status = run_partitioner("ex", Some("rk/{{ tenant }}"), log, false).await;
+        assert_eq!(status, BatchStatus::Delivered);
     }
 }

@@ -18,7 +18,7 @@ use vector_lib::{
     event::{Finalizable, Metric},
     partition::Partitioner,
     stream::{
-        ConcurrentMap, Driver, DriverResponse, ExpirationQueue, PartitionedBatcher,
+        ConcurrentMap, Driver, DriverResponse, ExpirationQueue, Partitioned, PartitionedBatcher,
         batcher::{Batcher, config::BatchConfig},
     },
 };
@@ -49,6 +49,20 @@ pub trait SinkBuilderExt: Stream {
         Self: Stream<Item = Result<T, Infallible>> + Sized,
     {
         UnwrapInfallible { st: self }
+    }
+
+    /// Partitions each item in the stream without batching.
+    ///
+    /// [`Partitioner`] operates on a per-event basis and returns a routing decision or preparation
+    /// error. Discarded items are dropped with neutral acknowledgements; preparation errors update
+    /// the affected item's finalizers and are yielded as `Err`.
+    fn partitioned<P>(self, partitioner: P) -> Partitioned<Self, P>
+    where
+        Self: Stream<Item = P::Item> + Sized,
+        P: Partitioner,
+        P::Item: Finalizable,
+    {
+        Partitioned::new(self, partitioner)
     }
 
     /// Batches the stream based on the given partitioner and batch settings.

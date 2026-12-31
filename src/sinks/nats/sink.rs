@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use vector_lib::internal_event::emit;
 
 use snafu::ResultExt;
 
@@ -9,7 +8,7 @@ use super::{
     request_builder::{NatsEncoder, NatsRequest, NatsRequestBuilder},
     service::{NatsResponse, NatsService},
 };
-use crate::sinks::prelude::*;
+use crate::sinks::{prelude::*, util::partitioner::TemplatePartitioner};
 
 pub(super) struct NatsEvent {
     pub(super) event: Event,
@@ -26,22 +25,6 @@ pub(super) struct NatsSink {
 }
 
 impl NatsSink {
-    fn make_nats_event(&self, event: Event) -> Option<NatsEvent> {
-        let subject = self
-            .subject
-            .render_string(&event)
-            .map_err(|missing_keys| {
-                emit(TemplateRenderingError {
-                    error: missing_keys,
-                    field: Some("subject"),
-                    drop_event: true,
-                });
-            })
-            .ok()?;
-
-        Some(NatsEvent { event, subject })
-    }
-
     pub(super) async fn new(
         config: NatsSinkConfig,
         subject: ConfinedTemplate,
@@ -82,7 +65,9 @@ impl NatsSink {
             });
 
         input
-            .filter_map(|event| std::future::ready(self.make_nats_event(event)))
+            .partitioned(TemplatePartitioner::new(self.subject, "subject"))
+            .filter_map(|result| async move { result.ok() })
+            .map(|(subject, event)| NatsEvent { event, subject })
             .request_builder(default_request_builder_concurrency_limit(), request_builder)
             .filter_map(|request| async move {
                 match request {

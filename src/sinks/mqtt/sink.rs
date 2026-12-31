@@ -10,7 +10,11 @@ use super::{
     request_builder::{MqttEncoder, MqttRequestBuilder},
     service::MqttService,
 };
-use crate::{common::mqtt::MqttConnector, internal_events::MqttConnectionError, sinks::prelude::*};
+use crate::{
+    common::mqtt::MqttConnector,
+    internal_events::MqttConnectionError,
+    sinks::{prelude::*, util::partitioner::TemplatePartitioner},
+};
 
 pub(super) struct MqttSink {
     transformer: Transformer,
@@ -46,22 +50,6 @@ impl MqttSink {
         })
     }
 
-    fn make_mqtt_event(&self, event: Event) -> Option<MqttEvent> {
-        let topic = self
-            .topic
-            .render_string(&event)
-            .map_err(|missing_keys| {
-                emit(TemplateRenderingError {
-                    error: missing_keys,
-                    field: Some("topic"),
-                    drop_event: true,
-                });
-            })
-            .ok()?;
-
-        Some(MqttEvent { topic, event })
-    }
-
     async fn run_inner(self: Box<Self>, input: BoxStream<'_, Event>) -> Result<(), ()> {
         let (client, connection) = self.connector.connect();
         let input_done = CancellationToken::new();
@@ -80,7 +68,9 @@ impl MqttSink {
         };
 
         let driver = input
-            .filter_map(|event| std::future::ready(self.make_mqtt_event(event)))
+            .partitioned(TemplatePartitioner::new(self.topic, "topic"))
+            .filter_map(|result| async move { result.ok() })
+            .map(|(topic, event)| MqttEvent { topic, event })
             .request_builder(default_request_builder_concurrency_limit(), request_builder)
             .filter_map(|request| async move {
                 match request {

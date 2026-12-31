@@ -11,7 +11,7 @@ use super::{
     config::PulsarSinkConfig, encoder::PulsarEncoder, request_builder::PulsarRequestBuilder,
     service::PulsarService, util,
 };
-use crate::sinks::prelude::*;
+use crate::sinks::{prelude::*, util::partitioner::TemplatePartitioner};
 
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub(crate)))]
@@ -110,14 +110,11 @@ impl PulsarSink {
                 encoder: self.encoder.clone(),
             },
         };
+        let config = self.config;
         let sink = input
-            .filter_map(|event| {
-                std::future::ready(util::make_pulsar_event(
-                    &self.topic_template,
-                    &self.config,
-                    event,
-                ))
-            })
+            .partitioned(TemplatePartitioner::new(self.topic_template, "topic"))
+            .filter_map(|result| async move { result.ok() })
+            .map(move |(topic, event)| util::make_pulsar_event(topic, &config, event))
             .request_builder(default_request_builder_concurrency_limit(), request_builder)
             .filter_map(|request| async move {
                 request

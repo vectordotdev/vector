@@ -5,38 +5,26 @@ use vector_lib::{event::Event, internal_event::emit, lookup::lookup_v2::Optional
 use vrl::value::{KeyString, Value};
 
 use crate::{
-    internal_events::{PulsarPropertyExtractionError, TemplateRenderingError},
+    internal_events::PulsarPropertyExtractionError,
     sinks::pulsar::{config::PulsarSinkConfig, sink::PulsarEvent},
-    template::ConfinedTemplate,
 };
 
-/// Transforms an event into a Pulsar event by rendering the required template fields.
-/// Returns None if there is an error whilst rendering.
+/// Transforms an event with an already-rendered topic into a Pulsar event.
 pub(super) fn make_pulsar_event(
-    topic: &ConfinedTemplate,
+    topic: String,
     config: &PulsarSinkConfig,
     event: Event,
-) -> Option<PulsarEvent> {
-    let topic = topic
-        .render_string(&event)
-        .map_err(|error| {
-            emit(TemplateRenderingError {
-                field: Some("topic"),
-                drop_event: true,
-                error,
-            });
-        })
-        .ok()?;
+) -> PulsarEvent {
     let key = get_key(&event, config.partition_key_field.as_ref());
     let timestamp_millis = get_timestamp_millis(&event);
     let properties = get_properties(&event, config.properties_key.as_ref());
-    Some(PulsarEvent {
+    PulsarEvent {
         event,
         topic,
         key,
         properties,
         timestamp_millis,
-    })
+    }
 }
 
 fn get_key(event: &Event, partition_key_field: Option<&OptionalTargetPath>) -> Option<Bytes> {

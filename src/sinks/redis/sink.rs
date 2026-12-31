@@ -1,5 +1,4 @@
-use std::{future, sync::Arc, time::Duration};
-use vector_lib::internal_event::emit;
+use std::{sync::Arc, time::Duration};
 
 use redis::{
     RedisResult,
@@ -19,7 +18,11 @@ use super::{
     request_builder::request_builder,
     service::{RedisResponse, RedisService},
 };
-use crate::sinks::{prelude::*, redis::RedisSinkError, util::retries::RetryAction};
+use crate::sinks::{
+    prelude::*,
+    redis::RedisSinkError,
+    util::{partitioner::render_partition_value, retries::RetryAction},
+};
 
 pub(super) type GenerationCount = u64;
 
@@ -303,40 +306,6 @@ impl RedisSink {
         })
     }
 
-    /// Transforms an event into a `Redis` event by rendering the template field used to
-    /// determine the key.
-    /// Returns `None` if there is an error whilst rendering. An error event is also emitted.
-    fn make_redis_event(&self, event: Event) -> Option<RedisEvent> {
-        let key = self
-            .key
-            .render_string(&event)
-            .map_err(|error| {
-                emit(TemplateRenderingError {
-                    error,
-                    field: Some("key"),
-                    drop_event: true,
-                });
-            })
-            .ok()?;
-
-        let score = self
-            .score
-            .as_ref()
-            .map(|template| {
-                template.render(&event).map_err(|error| {
-                    emit(TemplateRenderingError {
-                        error,
-                        field: Some("score"),
-                        drop_event: true,
-                    });
-                })
-            })
-            .transpose()
-            .ok()?;
-
-        Some(RedisEvent { event, key, score })
-    }
-
     async fn run_inner(self: Box<Self>, input: BoxStream<'_, Event>) -> Result<(), ()> {
         let request = self.request.into_settings();
 
@@ -359,7 +328,12 @@ impl RedisSink {
         let batcher_settings = self.batcher_settings.as_byte_size_config();
 
         input
-            .filter_map(|event| future::ready(self.make_redis_event(event)))
+            .partitioned(RedisPartitioner {
+                key: self.key,
+                score: self.score,
+            })
+            .filter_map(|result| async move { result.ok() })
+            .map(|((key, score), event)| RedisEvent { event, key, score })
             .batched(batcher_settings)
             .map(|events| request_builder(events, &transformer, &mut encoder))
             .into_driver(service)
@@ -373,6 +347,95 @@ impl RedisSink {
 impl StreamSink<Event> for RedisSink {
     async fn run(self: Box<Self>, input: BoxStream<'_, Event>) -> Result<(), ()> {
         self.run_inner(input).await
+    }
+}
+
+struct RedisPartitioner {
+    key: ConfinedTemplate,
+    score: Option<UnsignedIntTemplate>,
+}
+
+impl Partitioner for RedisPartitioner {
+    type Item = Event;
+    type Key = (String, Option<u64>);
+    type Error = crate::template::TemplateRenderingError;
+
+    fn partition(
+        &self,
+        item: &Self::Item,
+    ) -> Result<PartitionDecision<Self::Key>, PreparationError<Self::Error>> {
+        let PartitionDecision::Route(key) =
+            render_partition_value(self.key.render_string(item), "key")?
+        else {
+            return Ok(PartitionDecision::Discard);
+        };
+
+        let score = match &self.score {
+            None => None,
+            Some(template) => {
+                let PartitionDecision::Route(score) =
+                    render_partition_value(template.render(item), "score")?
+                else {
+                    return Ok(PartitionDecision::Discard);
+                };
+                Some(score)
+            }
+        };
+
+        Ok(PartitionDecision::Route((key, score)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::stream;
+    use vector_lib::event::{BatchNotifier, BatchStatus, LogEvent};
+    use vrl::event_path;
+
+    use super::*;
+    use crate::template::ConfinementConfig;
+
+    async fn run_partitioner(
+        key: &str,
+        score: Option<&str>,
+        log: LogEvent,
+        expect_err: bool,
+    ) -> BatchStatus {
+        let key = Template::try_from(key.to_owned())
+            .unwrap()
+            .confine(&ConfinementConfig::default(), "redis", "key")
+            .unwrap();
+        let score = score.map(|s| UnsignedIntTemplate::try_from(s.to_owned()).unwrap());
+        let (batch, receiver) = BatchNotifier::new_with_receiver();
+        let event = Event::Log(log.with_batch_notifier(&batch));
+        drop(batch);
+        let mut output = stream::iter([event]).partitioned(RedisPartitioner { key, score });
+        if expect_err {
+            assert!(output.next().await.unwrap().is_err());
+        } else {
+            assert!(output.next().await.is_none());
+        }
+        receiver.await
+    }
+
+    #[tokio::test]
+    async fn missing_field_in_key_rejects_event() {
+        let status = run_partitioner("key-{{ missing }}", None, LogEvent::default(), true).await;
+        assert_eq!(status, BatchStatus::Rejected);
+    }
+
+    #[tokio::test]
+    async fn missing_field_in_score_rejects_event() {
+        let status = run_partitioner("key", Some("{{ missing }}"), LogEvent::default(), true).await;
+        assert_eq!(status, BatchStatus::Rejected);
+    }
+
+    #[tokio::test]
+    async fn confined_key_is_intentional_discard() {
+        let mut log = LogEvent::default();
+        log.insert(event_path!("tenant"), "../../etc");
+        let status = run_partitioner("key/{{ tenant }}", None, log, false).await;
+        assert_eq!(status, BatchStatus::Delivered);
     }
 }
 
