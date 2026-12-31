@@ -151,8 +151,8 @@ generated: components: sources: prometheus_scrape: configuration: {
 			the exact NaN bits and series labels.
 
 			Empty and absent labels match during scraping. Markers retain the last sample's
-			original labels. Keep label representation consistent within a remote-write
-			batch because the sink groups samples by their exact labels.
+			original labels for tenant routing. After routing, the remote-write sink
+			omits empty label values before grouping samples into series.
 
 			A histogram or summary suppresses markers for matching component series.
 			Route these metrics to the same tenant as their earlier scalar samples.

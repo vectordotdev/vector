@@ -89,6 +89,56 @@ async fn preserves_absolute_stale_markers_on_the_wire() {
 }
 
 #[tokio::test]
+async fn omits_empty_labels_after_tenant_routing() {
+    let stale = f64::from_bits(0x7ff0_0000_0000_0002);
+    let live = metric_tags!("instance" => "app", "route" => "", "zone" => "");
+    let recovered = metric_tags!("instance" => "app", "route" => "");
+    let events = [
+        (1000, 10.0, live.clone()),
+        (1001, stale, live),
+        (1002, 1.0, recovered),
+    ]
+    .into_iter()
+    .map(|(timestamp, value, tags)| {
+        Metric::new("load", MetricKind::Absolute, MetricValue::Gauge { value })
+            .with_tags(Some(tags))
+            .with_timestamp(chrono::DateTime::from_timestamp_millis(timestamp))
+            .into()
+    })
+    .collect();
+
+    let outputs = send_request(
+        indoc! {r#"
+            tenant_id: "tenant-{{tags.route}}-app"
+            batch: { aggregate: false }
+        "#},
+        events,
+    )
+    .await;
+    assert_eq!(outputs.len(), 1);
+    let (headers, request) = &outputs[0];
+    assert_eq!(headers["x-scope-orgid"], "tenant--app");
+    assert_eq!(request.timeseries.len(), 1);
+    let series = &request.timeseries[0];
+    assert_eq!(
+        series.labels,
+        labels!("__name__" => "load", "instance" => "app")
+    );
+    assert_eq!(
+        series
+            .samples
+            .iter()
+            .map(|sample| (sample.timestamp, sample.value.to_bits()))
+            .collect::<Vec<_>>(),
+        [
+            (1000, 10.0_f64.to_bits()),
+            (1001, stale.to_bits()),
+            (1002, 1.0_f64.to_bits()),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn sends_authenticated_request() {
     let outputs = send_request(
         indoc! {r#"

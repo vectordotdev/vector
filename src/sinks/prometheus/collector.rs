@@ -383,20 +383,17 @@ impl TimeSeries {
         suffix: &str,
         extra: Option<(&str, String)>,
     ) -> Labels {
-        // Each Prometheus metric is grouped by its labels, which
-        // contains all the labels from the source metric, plus the name
-        // label for the actual metric name. For convenience below, an
-        // optional extra tag is added.
         let mut labels = tags.cloned().unwrap_or_default();
         labels.replace(METRIC_NAME_LABEL.into(), [name, suffix].join(""));
         if let Some((name, value)) = extra {
             labels.replace(name.into(), value);
         }
 
-        // Extract the labels into a vec and sort to produce a
-        // consistent key for the buffer.
+        // Remote write v1 forbids empty values. Omit them after tenant routing
+        // and label overrides so empty and absent labels share a series key.
         let mut labels = labels
             .into_iter_single()
+            .filter(|(_, value)| !value.is_empty())
             .map(|(name, value)| proto::Label { name, value })
             .collect::<Labels>();
         labels.sort();
@@ -501,6 +498,28 @@ mod tests {
         event::metric::{Metric, MetricKind, MetricValue, StatisticKind},
         test_util::stats::VariableHistogram,
     };
+
+    #[test]
+    fn remote_write_applies_label_overrides_before_grouping() {
+        let tags = metric_tags!("__name__" => "", "le" => "old", "zone" => "");
+        let labels =
+            TimeSeries::make_labels(Some(&tags), "duration", "_bucket", Some(("le", "1".into())));
+        assert_eq!(
+            labels
+                .iter()
+                .map(|label| (label.name.as_str(), label.value.as_str()))
+                .collect::<Vec<_>>(),
+            [("__name__", "duration_bucket"), ("le", "1")]
+        );
+        let labels = TimeSeries::make_labels(
+            Some(&tags),
+            "duration",
+            "_bucket",
+            Some(("le", String::new())),
+        );
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].name, "__name__");
+    }
 
     fn encode_one<T: MetricCollector>(
         default_namespace: Option<&str>,
