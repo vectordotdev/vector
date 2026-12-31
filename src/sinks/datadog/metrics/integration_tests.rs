@@ -1,7 +1,7 @@
 use std::num::NonZeroU32;
 
 use bytes::Bytes;
-use chrono::{SubsecRound, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use datadog_proto::agentpayload as ddmetric_proto;
 use futures::{StreamExt, channel::mpsc::Receiver, stream};
 use http::{StatusCode, request::Parts};
@@ -424,6 +424,179 @@ async fn run_sink() {
 #[tokio::test]
 async fn real_endpoint() {
     assert_sink_compliance(&SINK_TAGS, async { run_sink().await }).await;
+}
+
+fn native_rate_cases(prefix: &str, version: &str, timestamp: DateTime<Utc>) -> Vec<Event> {
+    let mut events = Vec::new();
+    for (case, left, right) in [
+        ("rate_rate", (10.0, 1_000), (24.0, 2_000)),
+        ("count_rate", (5.0, 0), (24.0, 2_000)),
+    ] {
+        for (sample, inputs) in [
+            ("left_control", vec![left]),
+            ("right_control", vec![right]),
+            ("forward", vec![left, right]),
+            ("reverse", vec![right, left]),
+        ] {
+            let name = format!("{prefix}.{version}.{case}.{sample}");
+            for (value, interval_ms) in inputs {
+                events.push(Event::Metric(
+                    Metric::new(
+                        name.clone(),
+                        MetricKind::Incremental,
+                        MetricValue::Counter { value },
+                    )
+                    .with_timestamp(Some(timestamp))
+                    .with_interval_ms(NonZeroU32::new(interval_ms))
+                    .with_tags(Some(metric_tags!(
+                        "host" => "vector-native-rate-test",
+                        "test_case" => case,
+                        "test_run" => prefix,
+                    ))),
+                ));
+            }
+        }
+    }
+    events
+}
+
+#[tokio::test]
+async fn native_rate_cases_v2_wire_controls() {
+    let timestamp = Utc::now().trunc_subsecs(0);
+    let events = native_rate_cases("native_rate_cases", "v2", timestamp);
+    let (_, rx) = start_test(events).await;
+    let requests = rx.collect::<Vec<_>>().await;
+    assert_eq!(requests.len(), 1);
+    let payload = decompress_payload(requests[0].1.to_vec()).unwrap();
+    let payload = ddmetric_proto::MetricPayload::decode(payload.as_slice()).unwrap();
+    assert_eq!(payload.series.len(), 12);
+    for series in payload.series {
+        assert_eq!(series.points.len(), 1);
+        assert_eq!(series.points[0].timestamp, timestamp.timestamp());
+        let (metric_type, value) = match series.interval {
+            0 => (ddmetric_proto::metric_payload::MetricType::Count, 5.0),
+            1 => (ddmetric_proto::metric_payload::MetricType::Rate, 10.0),
+            2 => (ddmetric_proto::metric_payload::MetricType::Rate, 12.0),
+            interval => panic!("Unexpected interval {interval}"),
+        };
+        assert_eq!(series.r#type(), metric_type);
+        assert_eq!(series.points[0].value, value);
+    }
+}
+
+#[tokio::test]
+async fn native_rate_cases_v3_wire_controls() {
+    let timestamp = Utc::now().trunc_subsecs(0);
+    let events = native_rate_cases("native_rate_cases", "v3", timestamp);
+    let (_, rx) = start_test_with_series_version(events, Some("v3")).await;
+    let requests = rx.collect::<Vec<_>>().await;
+    assert_eq!(requests.len(), 1);
+    let payload = decompress_payload(requests[0].1.to_vec()).unwrap();
+    let payload = datadog_proto::metrics_v3::Payload::decode(payload.as_slice()).unwrap();
+    let data = payload.metric_data.unwrap();
+    assert_eq!(data.types.len(), 12);
+    assert_eq!(data.intervals.len(), 12);
+    assert_eq!(data.vals_sint64.len(), 12);
+    assert_eq!(data.num_points, vec![1; 12]);
+    assert_eq!(data.timestamps[0], timestamp.timestamp());
+    assert!(data.timestamps[1..].iter().all(|delta| *delta == 0));
+    assert_eq!(data.vals_float32, [] as [f32; 0]);
+    assert_eq!(data.vals_float64, [] as [f64; 0]);
+    for ((metric_type, interval), value) in
+        data.types.iter().zip(data.intervals).zip(data.vals_sint64)
+    {
+        let (expected_type, expected_value) = match interval {
+            0 => (0x11, 5),
+            1 => (0x12, 10),
+            2 => (0x12, 12),
+            interval => panic!("Unexpected interval {interval}"),
+        };
+        assert_eq!(*metric_type, expected_type);
+        assert_eq!(value, expected_value);
+    }
+}
+
+/// Submits native interval-bearing counters; retained results must be queried separately.
+/// The loopback relay supplies credentials and restricts the real intake destination.
+#[tokio::test]
+#[ignore = "requires an explicitly configured intake relay and fresh metric prefix"]
+#[allow(
+    clippy::print_stdout,
+    reason = "Emit the test manifest for retained-value queries."
+)]
+async fn submit_native_rate_cases() {
+    let endpoint = std::env::var("TEST_DATADOG_RATE_RELAY").unwrap();
+    let uri = endpoint.parse::<http::Uri>().unwrap();
+    assert_eq!(uri.scheme_str(), Some("http"));
+    assert_eq!(uri.host(), Some("127.0.0.1"));
+    assert_eq!(uri.path(), "/");
+    let prefix = std::env::var("TEST_DATADOG_RATE_PREFIX").unwrap();
+    assert_ne!(prefix, "");
+    assert!(
+        prefix
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.')
+    );
+    let timestamp = std::env::var("TEST_DATADOG_RATE_TIMESTAMP")
+        .unwrap()
+        .parse::<i64>()
+        .unwrap();
+    let age = Utc::now().timestamp() - timestamp;
+    assert!((30..=3_600).contains(&age));
+    let timestamp = DateTime::from_timestamp(timestamp, 0).unwrap();
+
+    let mut all_delivered = true;
+    for version in ["v2", "v3"] {
+        let events = native_rate_cases(&prefix, version, timestamp);
+        for event in &events {
+            let metric = event.as_metric();
+            let MetricValue::Counter { value } = metric.value() else {
+                unreachable!()
+            };
+            println!(
+                "{}",
+                serde_json::json!({
+                    "metric": metric.name(), "timestamp": timestamp.timestamp(),
+                    "raw_delta": value,
+                    "interval_ms": metric.interval_ms().map(NonZeroU32::get),
+                    "series_api_version": version,
+                })
+            );
+        }
+        for events in
+            events.chunk_by(|left, right| left.as_metric().name() == right.as_metric().name())
+        {
+            let config = format!(
+                "default_api_key = \"native-rate-test\"\nseries_api_version = \"{version}\"\n\
+             [request]\nretry_attempts = 0\ntimeout_secs = 15\n"
+            );
+            let (mut config, cx) = load_sink::<DatadogMetricsConfig>(&config).unwrap();
+            config.local_dd_common.endpoint = Some(endpoint.clone());
+            let (sink, _) = config.build(cx).await.unwrap();
+            let (batch, receiver) = BatchNotifier::new_with_receiver();
+            let stream = map_event_batch_stream(stream::iter(events.to_vec()), Some(batch));
+            tokio::time::timeout(std::time::Duration::from_secs(30), sink.run(stream))
+                .await
+                .unwrap()
+                .unwrap();
+            let status = receiver.await;
+            all_delivered &= status == BatchStatus::Delivered;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "metric": events[0].as_metric().name(),
+                    "series_api_version": version,
+                    "delivery": format!("{status:?}"),
+                    "retained_validation": "pending",
+                })
+            );
+        }
+    }
+    println!("Intake submission complete; retained-value validation is pending.");
+    assert!(
+        all_delivered,
+        "Some submissions were not delivered; inspect the per-case outcomes."
+    );
 }
 
 #[tokio::test]
