@@ -1,3 +1,5 @@
+use vrl::path::OwnedTargetPath;
+
 use super::LogEvent;
 
 /// Encapsulates the inductive events merging algorithm.
@@ -20,7 +22,7 @@ impl LogEventMergeState {
     }
 
     /// Merge the incoming (partial) event in.
-    pub fn merge_in_next_event(&mut self, incoming: LogEvent, fields: &[impl AsRef<str>]) {
+    pub fn merge_in_next_event(&mut self, incoming: LogEvent, fields: &[OwnedTargetPath]) {
         self.intermediate_merged_event.merge(incoming, fields);
     }
 
@@ -29,7 +31,7 @@ impl LogEventMergeState {
     pub fn merge_in_final_event(
         mut self,
         incoming: LogEvent,
-        fields: &[impl AsRef<str>],
+        fields: &[OwnedTargetPath],
     ) -> LogEvent {
         self.merge_in_next_event(incoming, fields);
         self.intermediate_merged_event
@@ -46,7 +48,7 @@ mod test {
 
     #[test]
     fn log_event_merge_state_example() {
-        let fields = vec!["message".to_string()];
+        let fields = vec![vrl::owned_event_path!("message")];
 
         let mut state = LogEventMergeState::new(log_event_with_message("hel"));
         state.merge_in_next_event(log_event_with_message("lo "), &fields);
