@@ -28,7 +28,7 @@ use super::{
     buffer::metrics::MetricNormalize, request_builder::EncodedChunk,
 };
 
-fn metric_ttl(maybe_ttl_secs: Option<f64>) -> Option<Duration> {
+pub(in crate::sinks) fn metric_ttl(maybe_ttl_secs: Option<f64>) -> Option<Duration> {
     maybe_ttl_secs
         .and_then(|ttl| Duration::try_from_secs_f64(ttl).ok())
         .filter(|ttl| !ttl.is_zero())

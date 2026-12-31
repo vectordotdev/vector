@@ -134,10 +134,10 @@ pub struct PrometheusScrapeConfig {
     ///
     /// A missing series gets one marker on the next scrape. A failed scrape marks all
     /// previously seen series for that target stale. Shutdown and reload discard state.
-    /// Discovered Kubernetes targets, histograms and summaries are excluded. Untyped
+    /// Discovered Kubernetes targets, histograms and summaries get no markers. Untyped
     /// samples are parsed as gauges. Use one sample per series per scrape.
     ///
-    /// Scrapes of each target run sequentially. Tracked samples use scrape time instead
+    /// Scrapes of each target run sequentially. All samples use scrape time instead
     /// of exporter timestamps so markers and returning samples stay ordered. Memory use
     /// scales with the previous scrape. Ensure targets have distinct labels, for example
     /// with `endpoint_tag` and `honor_labels: false`.
@@ -627,12 +627,14 @@ impl ScrapeHistory {
         let mut current = HashMap::new();
         for event in &mut events {
             let metric = event.as_mut_metric();
+            // Aggregate components can replace scalars even after a stale marker
+            // has cleared their history. Keep both representations on one clock.
+            metric.data_mut().time.timestamp = Some(time);
             let scalar = match metric.value() {
                 MetricValue::Gauge { .. } => ScalarType::Gauge,
                 MetricValue::Counter { .. } => ScalarType::Counter,
                 _ => continue,
             };
-            metric.data_mut().time.timestamp = Some(time);
             let key = history_key(metric.series());
             let original = match &key {
                 Cow::Borrowed(_) => None,
@@ -1019,30 +1021,37 @@ mod validation_tests {
     }
 
     #[test]
-    fn aggregate_metrics_pass_through_without_markers() {
-        let mut history = ScrapeHistory::default();
-        let events = parser::parse_text(
-            r#"
-            # TYPE duration histogram
-            duration_bucket{le="1"} 1
-            duration_bucket{le="+Inf"} 1
-            duration_sum 1
-            duration_count 1
-            # TYPE latency summary
-            latency_sum 2
-            latency_count 1
-            "#,
-        )
-        .unwrap();
-        assert_eq!(events.len(), 2);
-        let now = Utc::now();
-        let timestamps: Vec<_> = events.iter().map(|e| e.as_metric().timestamp()).collect();
-        let output = history.update(events, now);
-        assert_eq!(output.len(), 2);
-        for (event, timestamp) in output.iter().zip(timestamps) {
-            assert_eq!(event.as_metric().timestamp(), timestamp);
+    fn aggregates_use_scrape_time_during_transition_and_after_staleness() {
+        let now = DateTime::from_timestamp_millis(2000).unwrap();
+        for missing in [false, true] {
+            let mut history = ScrapeHistory::default();
+            let before =
+                parser::parse_text("duration_count 1 1000\nlatency_count 1 1000\n").unwrap();
+            assert_eq!(history.update(before, now).len(), 2);
+            if missing {
+                assert_eq!(history.update(Vec::new(), now).len(), 2);
+            }
+            let events = parser::parse_text(
+                r#"
+                # TYPE duration histogram
+                duration_bucket{le="1"} 1 1500
+                duration_bucket{le="+Inf"} 1 1500
+                duration_sum 1 1500
+                duration_count 1 1500
+                # TYPE latency summary
+                latency_sum 2 1500
+                latency_count 1 1500
+                "#,
+            )
+            .unwrap();
+            let output = history.update(events, now);
+            assert_eq!(output.len(), 2);
+            let expected = now + chrono::Duration::milliseconds(if missing { 2 } else { 1 });
+            for event in output {
+                assert_eq!(event.as_metric().timestamp(), Some(expected));
+            }
+            assert!(history.update(Vec::new(), now).is_empty());
         }
-        assert!(history.update(Vec::new(), now).is_empty());
     }
 
     #[tokio::test]

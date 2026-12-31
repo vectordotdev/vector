@@ -2,7 +2,7 @@ use std::fmt;
 
 use vector_lib::{
     byte_size_of::ByteSizeOf,
-    event::Metric,
+    event::{Metric, MetricKind},
     internal_event::emit,
     stream::batcher::{data::BatchData, limiter::ByteSizeOfItemSize},
 };
@@ -11,7 +11,13 @@ use super::{
     PartitionKey, PrometheusMetricNormalize,
     request_builder::{RemoteWriteEncoder, RemoteWriteRequest, RemoteWriteRequestBuilder},
 };
-use crate::sinks::{prelude::*, util::buffer::metrics::MetricSet};
+use crate::sinks::{
+    prelude::*,
+    util::{
+        buffer::metrics::{MetricNormalizer, MetricSet},
+        builder::metric_ttl,
+    },
+};
 
 pub(super) struct RemoteWriteMetric {
     pub(super) metric: Metric,
@@ -179,13 +185,19 @@ where
         let batch_settings = self.batch_settings;
         let tenant_id = self.tenant_id.clone();
         let service = self.service;
-        let expire_metrics_secs = self.expire_metrics_secs;
+        let mut normalizer = match metric_ttl(self.expire_metrics_secs) {
+            Some(ttl) => MetricNormalizer::with_ttl(PrometheusMetricNormalize, ttl),
+            None => MetricNormalizer::default(),
+        };
 
         input
             .filter_map(|event| future::ready(event.try_into_metric()))
-            .normalized_with_ttl::<PrometheusMetricNormalize>(expire_metrics_secs)
             .filter_map(move |event| {
-                future::ready(make_remote_write_event(tenant_id.as_ref(), event))
+                future::ready(make_remote_write_event(
+                    tenant_id.as_ref(),
+                    event,
+                    &mut normalizer,
+                ))
             })
             .batched_partitioned(
                 PrometheusTenantIdPartitioner,
@@ -227,8 +239,10 @@ where
 
 fn make_remote_write_event(
     tenant_id: Option<&ConfinedTemplate>,
-    metric: Metric,
+    mut metric: Metric,
+    normalizer: &mut MetricNormalizer<PrometheusMetricNormalize>,
 ) -> Option<RemoteWriteMetric> {
+    let partitioned = tenant_id.is_some();
     let tenant_id = match tenant_id {
         None => None,
         Some(template) => match template.render_string(&metric) {
@@ -249,6 +263,26 @@ fn make_remote_write_event(
                 None
             }
         },
+    };
+
+    // Match the collector's single-value projection only after rendering the template.
+    if let Some(tags) = metric.tags_mut() {
+        tags.retain(|_, values| values.as_single().is_some_and(|value| !value.is_empty()));
+    }
+    metric.reduce_tags_to_single();
+
+    // MetricSet keys increments by series. Scope the cache key to the tenant
+    // without reserving a user label or keeping a separate cache per tenant.
+    // Length-prefix tenant IDs and distinguish a missing tenant from an empty ID.
+    let metric = if partitioned && metric.kind() == MetricKind::Incremental {
+        let name = metric.name().to_owned();
+        let key = match &tenant_id {
+            Some(id) => format!("{}:{id}{name}", id.len()),
+            None => format!(":{name}"),
+        };
+        normalizer.normalize(metric.with_name(key))?.with_name(name)
+    } else {
+        normalizer.normalize(metric)?
     };
 
     Some(RemoteWriteMetric { metric, tenant_id })

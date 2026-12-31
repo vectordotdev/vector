@@ -139,6 +139,69 @@ async fn omits_empty_labels_after_tenant_routing() {
 }
 
 #[tokio::test]
+async fn aggregates_empty_and_absent_labels_as_one_series() {
+    let events = [1000, 1001, 1002]
+        .into_iter()
+        .map(|timestamp| {
+            Metric::new(
+                "load",
+                MetricKind::Absolute,
+                MetricValue::Gauge { value: 1.0 },
+            )
+            .with_tags((timestamp != 1001).then(|| metric_tags!("zone" => "")))
+            .with_timestamp(chrono::DateTime::from_timestamp_millis(timestamp))
+            .into()
+        })
+        .collect();
+
+    let outputs = send_request("", events).await;
+    assert_eq!(outputs.len(), 1);
+    let series = &outputs[0].1.timeseries;
+    assert_eq!(series.len(), 1);
+    assert_eq!(series[0].labels, labels!("__name__" => "load"));
+    assert_eq!(series[0].samples.len(), 1);
+    assert_eq!(series[0].samples[0].timestamp, 1002);
+}
+
+#[tokio::test]
+async fn accumulates_empty_and_absent_labels_per_tenant() {
+    let events = [(1000, 10.0), (2000, 7.0), (1001, 1.0)]
+        .into_iter()
+        .map(|(timestamp, value)| {
+            Metric::new(
+                "hits",
+                MetricKind::Incremental,
+                MetricValue::Counter { value },
+            )
+            .with_tags((timestamp != 1001).then(|| metric_tags!("zone" => "")))
+            .with_timestamp(chrono::DateTime::from_timestamp_millis(timestamp))
+            .into()
+        })
+        .collect();
+
+    let outputs = send_request(
+        indoc! {r#"
+            tenant_id: "tenant-%S"
+            batch: { aggregate: false }
+        "#},
+        events,
+    )
+    .await;
+    assert_eq!(outputs.len(), 2);
+    for (tenant, expected) in [("tenant-01", vec![10.0, 11.0]), ("tenant-02", vec![7.0])] {
+        let (_, request) = outputs
+            .iter()
+            .find(|(headers, _)| headers["x-scope-orgid"] == tenant)
+            .unwrap();
+        assert_eq!(request.timeseries.len(), 1);
+        let series = &request.timeseries[0];
+        assert_eq!(series.labels, labels!("__name__" => "hits"));
+        let values: Vec<_> = series.samples.iter().map(|sample| sample.value).collect();
+        assert_eq!(values, expected);
+    }
+}
+
+#[tokio::test]
 async fn sends_authenticated_request() {
     let outputs = send_request(
         indoc! {r#"

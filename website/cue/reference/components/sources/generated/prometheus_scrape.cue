@@ -138,10 +138,10 @@ generated: components: sources: prometheus_scrape: configuration: {
 
 			A missing series gets one marker on the next scrape. A failed scrape marks all
 			previously seen series for that target stale. Shutdown and reload discard state.
-			Discovered Kubernetes targets, histograms and summaries are excluded. Untyped
+			Discovered Kubernetes targets, histograms and summaries get no markers. Untyped
 			samples are parsed as gauges. Use one sample per series per scrape.
 
-			Scrapes of each target run sequentially. Tracked samples use scrape time instead
+			Scrapes of each target run sequentially. All samples use scrape time instead
 			of exporter timestamps so markers and returning samples stay ordered. Memory use
 			scales with the previous scrape. Ensure targets have distinct labels, for example
 			with `endpoint_tag` and `honor_labels: false`.
