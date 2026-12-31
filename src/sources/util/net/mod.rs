@@ -142,6 +142,13 @@ impl From<SocketListenAddr> for String {
     }
 }
 
+#[cfg(any(feature = "sources-utils-net-tcp", feature = "sources-utils-net-udp"))]
+pub(crate) fn shared_listenfd() -> &'static std::sync::Mutex<listenfd::ListenFd> {
+    static LISTENFD: std::sync::OnceLock<std::sync::Mutex<listenfd::ListenFd>> =
+        std::sync::OnceLock::new();
+    LISTENFD.get_or_init(|| std::sync::Mutex::new(listenfd::ListenFd::from_env()))
+}
+
 #[cfg(test)]
 mod test {
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -185,5 +192,71 @@ mod test {
         // typo
         let test: Result<Config, serde_yaml::Error> = serde_yaml::from_str(r#"addr: "system""#);
         assert!(test.is_err());
+    }
+
+    #[cfg(all(
+        unix,
+        feature = "sources-utils-net-tcp",
+        feature = "sources-utils-net-udp"
+    ))]
+    #[tokio::test]
+    async fn fixed_socket_binds_do_not_consume_systemd_env() {
+        use std::{
+            net::{IpAddr, Ipv4Addr},
+            process::Command,
+        };
+        use vector_lib::tls::MaybeTlsSettings;
+
+        use super::{try_bind_tcp_listener, try_bind_udp_socket};
+
+        const SUBPROCESS_ENV: &str = "VECTOR_TEST_SYSTEMD_LISTENFD_SUBPROCESS";
+
+        if std::env::var_os(SUBPROCESS_ENV).is_none() {
+            let exe = std::env::current_exe().expect("failed to locate test binary");
+            let output = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(r#"export LISTEN_PID=$$ LISTEN_FDS=2; exec "$@""#)
+                .arg("sh")
+                .arg(exe)
+                .arg("--exact")
+                .arg("sources::util::net::test::fixed_socket_binds_do_not_consume_systemd_env")
+                .arg("--nocapture")
+                .env(SUBPROCESS_ENV, "1")
+                .output()
+                .expect("failed to spawn isolated test subprocess");
+
+            assert!(
+                output.status.success(),
+                "subprocess failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        let expected_pid = std::process::id().to_string();
+        assert_eq!(
+            std::env::var("LISTEN_PID").ok().as_deref(),
+            Some(expected_pid.as_str())
+        );
+        assert_eq!(std::env::var("LISTEN_FDS").ok().as_deref(), Some("2"));
+
+        let addr =
+            SocketListenAddr::SocketAddr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+
+        if let Err(error) =
+            try_bind_tcp_listener(addr, &MaybeTlsSettings::Raw(()), None, None).await
+        {
+            panic!("TCP bind failed: {error}");
+        }
+        if let Err(error) = try_bind_udp_socket(addr).await {
+            panic!("UDP bind failed: {error}");
+        }
+
+        assert_eq!(
+            std::env::var("LISTEN_PID").ok().as_deref(),
+            Some(expected_pid.as_str())
+        );
+        assert_eq!(std::env::var("LISTEN_FDS").ok().as_deref(), Some("2"));
     }
 }
