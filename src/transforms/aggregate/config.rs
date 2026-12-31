@@ -183,6 +183,13 @@ pub enum MetricType {
 
     /// A `sketch` metric.
     Sketch,
+
+    /// A `native_histogram` metric.
+    ///
+    /// Native histograms from Remote Write are absolute metrics. The default `auto` mode and
+    /// `latest` mode keep the latest sample per series in each interval; `sum` passes them through
+    /// unchanged. Native histogram merging is not supported.
+    NativeHistogram,
 }
 
 impl MetricType {
@@ -196,6 +203,7 @@ impl MetricType {
             MetricValue::AggregatedHistogram { .. } => Self::AggregatedHistogram,
             MetricValue::AggregatedSummary { .. } => Self::AggregatedSummary,
             MetricValue::Sketch { .. } => Self::Sketch,
+            MetricValue::NativeHistogram(_) => Self::NativeHistogram,
         }
     }
 }

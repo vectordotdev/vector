@@ -223,7 +223,8 @@ fn encode_metric_to_v3(
         value @ (MetricValue::Sketch { .. }
         | MetricValue::AggregatedSummary { .. }
         | MetricValue::Distribution { .. }
-        | MetricValue::AggregatedHistogram { .. }) => {
+        | MetricValue::AggregatedHistogram { .. }
+        | MetricValue::NativeHistogram(_)) => {
             return Err(EncoderError::InvalidMetric {
                 expected: "series",
                 metric_value: value.as_name(),
@@ -317,7 +318,8 @@ fn encode_metric_to_v3(
         MetricValue::Sketch { .. }
         | MetricValue::AggregatedSummary { .. }
         | MetricValue::Distribution { .. }
-        | MetricValue::AggregatedHistogram { .. } => {
+        | MetricValue::AggregatedHistogram { .. }
+        | MetricValue::NativeHistogram(_) => {
             unreachable!("filtered out by the metric_type match above")
         }
     }

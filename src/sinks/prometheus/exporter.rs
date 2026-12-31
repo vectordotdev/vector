@@ -605,6 +605,9 @@ impl StreamSink<Event, SinkError> for PrometheusExporter {
 
             // Now process the metric we got.
             let mut metric = event.into_metric();
+            if crate::sinks::util::buffer::metrics::reject_native_histogram(&mut metric) {
+                continue;
+            }
             let finalizers = metric.take_finalizers();
 
             if !metric_identifiers_have_no_line_breaks(

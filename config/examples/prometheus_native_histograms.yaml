@@ -1,0 +1,12 @@
+# Remote Write v1 pass-through, preserving every timestamp in a batch.
+sources:
+  prometheus_in:
+    type: prometheus_remote_write
+    address: 0.0.0.0:9091
+sinks:
+  prometheus_out:
+    type: prometheus_remote_write
+    inputs: [prometheus_in]
+    endpoint: http://prometheus:9090/api/v1/write
+    batch:
+      aggregate: false

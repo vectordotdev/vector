@@ -9,7 +9,10 @@ use crate::sinks::util::buffer::metrics::{MetricNormalize, MetricSet};
 pub(crate) struct DatadogMetricsNormalizer;
 
 impl MetricNormalize for DatadogMetricsNormalizer {
-    fn normalize(&mut self, state: &mut MetricSet, metric: Metric) -> Option<Metric> {
+    fn normalize(&mut self, state: &mut MetricSet, mut metric: Metric) -> Option<Metric> {
+        if crate::sinks::util::buffer::metrics::reject_native_histogram(&mut metric) {
+            return None;
+        }
         // We primarily care about making sure that counters are incremental, and that gauges are
         // always absolute.  For other metric kinds, we want them to be incremental.
         match &metric.value() {

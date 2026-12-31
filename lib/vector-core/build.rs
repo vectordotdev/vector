@@ -6,6 +6,7 @@ fn main() {
     config
         .protoc_arg("--experimental_allow_proto3_optional")
         .btree_map(["."])
+        .boxed(".event.Metric.value.native_histogram")
         .bytes(["raw_bytes"])
         .file_descriptor_set_path(descriptor_path)
         .compile_protos(

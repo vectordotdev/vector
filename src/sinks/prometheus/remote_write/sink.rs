@@ -2,7 +2,7 @@ use std::fmt;
 
 use vector_lib::{
     byte_size_of::ByteSizeOf,
-    event::Metric,
+    event::{Metric, MetricValue},
     internal_event::emit,
     stream::batcher::{data::BatchData, limiter::ByteSizeOfItemSize},
 };
@@ -69,28 +69,52 @@ impl Partitioner for PrometheusTenantIdPartitioner {
 }
 
 pub(super) enum BatchedMetrics {
-    Aggregated(MetricSet),
+    Aggregated {
+        metrics: MetricSet,
+        native_histograms: Box<MetricSet>,
+    },
     Unaggregated(Vec<Metric>),
 }
 
 impl BatchedMetrics {
     pub(super) fn into_metrics(self) -> Vec<Metric> {
         match self {
-            BatchedMetrics::Aggregated(metrics) => metrics.into_metrics(),
+            BatchedMetrics::Aggregated {
+                metrics,
+                native_histograms,
+            } => {
+                let mut metrics = metrics.into_metrics();
+                metrics.extend(native_histograms.into_metrics());
+                metrics
+            }
             BatchedMetrics::Unaggregated(metrics) => metrics,
         }
     }
 
     pub(super) fn insert_update(&mut self, metric: Metric) {
         match self {
-            BatchedMetrics::Aggregated(metrics) => metrics.insert_update(metric),
+            BatchedMetrics::Aggregated {
+                metrics,
+                native_histograms,
+            } => {
+                // Classic and native histograms can share a series key, but both
+                // representations must survive aggregation for Remote Write.
+                if matches!(metric.value(), MetricValue::NativeHistogram(_)) {
+                    native_histograms.insert_update(metric);
+                } else {
+                    metrics.insert_update(metric);
+                }
+            }
             BatchedMetrics::Unaggregated(metrics) => metrics.push(metric),
         }
     }
 
     pub(super) fn len(&self) -> usize {
         match self {
-            BatchedMetrics::Aggregated(metrics) => metrics.len(),
+            BatchedMetrics::Aggregated {
+                metrics,
+                native_histograms,
+            } => metrics.len() + native_histograms.len(),
             BatchedMetrics::Unaggregated(metrics) => metrics.len(),
         }
     }
@@ -110,7 +134,10 @@ impl EventCollection {
         Self {
             finalizers: EventFinalizers::default(),
             events: if aggregate {
-                BatchedMetrics::Aggregated(MetricSet::default())
+                BatchedMetrics::Aggregated {
+                    metrics: MetricSet::default(),
+                    native_histograms: Box::default(),
+                }
             } else {
                 BatchedMetrics::Unaggregated(Vec::default())
             },
@@ -120,7 +147,7 @@ impl EventCollection {
     }
 
     const fn is_aggregated(&self) -> bool {
-        matches!(self.events, BatchedMetrics::Aggregated(_))
+        matches!(self.events, BatchedMetrics::Aggregated { .. })
     }
 }
 

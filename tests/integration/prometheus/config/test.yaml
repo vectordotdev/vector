@@ -5,6 +5,7 @@ features:
 
 env:
   REMOTE_WRITE_SOURCE_RECEIVE_ADDRESS: runner:9102
+  NATIVE_HISTOGRAM_RECEIVE_ADDRESS: runner:9103
 
 matrix:
   prometheus: ["v2.33.4"]
