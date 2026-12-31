@@ -16,7 +16,10 @@ use vector_lib::{
     lookup::{OwnedValuePath, lookup_v2::parse_value_path, metadata_path, owned_value_path, path},
     schema::Definition,
 };
-use vrl::value::{Kind, Value, kind::Collection};
+use vrl::{
+    event_path,
+    value::{Kind, Value, kind::Collection},
+};
 
 use super::util::decompression::{CappedDecoder, max_decompressed_size_bytes};
 use super::util::net::{SocketListenAddr, TcpSource, TcpSourceAck, TcpSourceAcker};
@@ -37,7 +40,6 @@ use self::message::{FluentEntry, FluentMessage, FluentRecord, FluentTag, FluentT
 const HOST: &str = "host";
 const TAG: &str = "tag";
 const TIMESTAMP: &str = "timestamp";
-const RECORD: &str = "record";
 const TLS_CLIENT_METADATA: &str = "tls_client_metadata";
 
 /// Configuration for the `fluent` source.
@@ -439,8 +441,20 @@ impl FluentConfig {
 
         // There is a global and per-source `log_namespace` config.
         // The source config overrides the global setting and is merged here.
-        let mut schema_definition = BytesDeserializerConfig
-            .schema_definition(log_namespace)
+        let base_definition = match log_namespace {
+            LogNamespace::Legacy => BytesDeserializerConfig.schema_definition(log_namespace),
+            // The event is the FluentRecord, so its fields aren't known ahead of time.
+            LogNamespace::Vector => Definition::new_with_default_metadata(
+                Kind::object(Collection::any()),
+                [log_namespace],
+            )
+            .optional_field(
+                &owned_value_path!("message"),
+                Kind::any(),
+                Some("message"),
+            ),
+        };
+        let schema_definition = base_definition
             .with_standard_vector_source_metadata()
             .with_source_metadata(
                 FluentConfig::NAME,
@@ -463,14 +477,6 @@ impl FluentConfig {
                 Kind::timestamp(),
                 Some("timestamp"),
             )
-            // for metadata that is added to the events dynamically from the FluentRecord
-            .with_source_metadata(
-                FluentConfig::NAME,
-                None,
-                &owned_value_path!(RECORD),
-                Kind::object(Collection::empty().with_unknown(Kind::bytes())).or_undefined(),
-                None,
-            )
             .with_source_metadata(
                 Self::NAME,
                 tls_client_metadata_path,
@@ -480,11 +486,10 @@ impl FluentConfig {
             );
 
         // for metadata that is added to the events dynamically
-        if log_namespace == LogNamespace::Legacy {
-            schema_definition = schema_definition.unknown_fields(Kind::bytes());
+        match log_namespace {
+            LogNamespace::Legacy => schema_definition.unknown_fields(Kind::bytes()),
+            LogNamespace::Vector => schema_definition,
         }
-
-        schema_definition
     }
 }
 
@@ -945,15 +950,10 @@ impl From<FluentEvent<'_>> for LogEvent {
             tag,
         );
 
+        // The record is the event itself in both namespaces.
         for (key, value) in record {
             let value: Value = value.into();
-            log_namespace.insert_source_metadata(
-                FluentConfig::NAME,
-                &mut log,
-                Some(LegacyKey::Overwrite(path!(key.as_str()))),
-                path!(RECORD, key.as_str()),
-                value,
-            );
+            log.insert(event_path!(key.as_str()), value);
         }
         log
     }
@@ -970,7 +970,7 @@ mod tests {
         time::{Duration, error::Elapsed, timeout},
     };
     use tokio_util::codec::Decoder;
-    use vector_lib::{assert_event_data_eq, lookup::OwnedTargetPath, schema::Definition};
+    use vector_lib::{assert_event_data_eq, schema::Definition};
     use vrl::event_path;
     use vrl::value::{ObjectMap, Value, kind::Collection};
 
@@ -1023,6 +1023,36 @@ mod tests {
         let got = decode_all(&message).unwrap();
         assert_event_data_eq!(got.0[0], expected);
         assert_eq!(got.1, message.len());
+    }
+
+    #[test]
+    fn decode_message_mode_vector_namespace() {
+        //[
+        //  "tag.name",
+        //  1441588984,
+        //  {"message": "bar"},
+        //]
+        let message: Vec<u8> = vec![
+            147, 168, 116, 97, 103, 46, 110, 97, 109, 101, 206, 85, 236, 230, 248, 129, 167, 109,
+            101, 115, 115, 97, 103, 101, 163, 98, 97, 114,
+        ];
+
+        let mut decoder = FluentDecoder::new(LogNamespace::Vector);
+        let (frame, _) = decoder
+            .decode(&mut BytesMut::from(&message[..]))
+            .unwrap()
+            .unwrap();
+        let log = frame.events[0].as_log();
+
+        assert_eq!(
+            log.value(),
+            &Value::Object(ObjectMap::from([("message".into(), Value::from("bar"))]))
+        );
+        assert_eq!(
+            log.get(vrl::metadata_path!("fluent", "tag")),
+            Some(&Value::from("tag.name"))
+        );
+        assert_eq!(log.get(vrl::metadata_path!("fluent", "record")), None);
     }
 
     #[test]
@@ -1358,40 +1388,37 @@ mod tests {
             .remove(0)
             .schema_definition(true);
 
-        let expected_definition =
-            Definition::new_with_default_metadata(Kind::bytes(), [LogNamespace::Vector])
-                .with_meaning(OwnedTargetPath::event_root(), "message")
-                .with_metadata_field(
-                    &owned_value_path!("vector", "source_type"),
-                    Kind::bytes(),
-                    None,
-                )
-                .with_metadata_field(&owned_value_path!("fluent", "tag"), Kind::bytes(), None)
-                .with_metadata_field(
-                    &owned_value_path!("fluent", "timestamp"),
-                    Kind::timestamp(),
-                    Some("timestamp"),
-                )
-                .with_metadata_field(
-                    &owned_value_path!("fluent", "record"),
-                    Kind::object(Collection::empty().with_unknown(Kind::bytes())).or_undefined(),
-                    None,
-                )
-                .with_metadata_field(
-                    &owned_value_path!("vector", "ingest_timestamp"),
-                    Kind::timestamp(),
-                    None,
-                )
-                .with_metadata_field(
-                    &owned_value_path!("fluent", "host"),
-                    Kind::bytes(),
-                    Some("host"),
-                )
-                .with_metadata_field(
-                    &owned_value_path!("fluent", "tls_client_metadata"),
-                    Kind::object(Collection::empty().with_unknown(Kind::bytes())).or_undefined(),
-                    None,
-                );
+        let expected_definition = Definition::new_with_default_metadata(
+            Kind::object(Collection::any()),
+            [LogNamespace::Vector],
+        )
+        .optional_field(&owned_value_path!("message"), Kind::any(), Some("message"))
+        .with_metadata_field(
+            &owned_value_path!("vector", "source_type"),
+            Kind::bytes(),
+            None,
+        )
+        .with_metadata_field(&owned_value_path!("fluent", "tag"), Kind::bytes(), None)
+        .with_metadata_field(
+            &owned_value_path!("fluent", "timestamp"),
+            Kind::timestamp(),
+            Some("timestamp"),
+        )
+        .with_metadata_field(
+            &owned_value_path!("vector", "ingest_timestamp"),
+            Kind::timestamp(),
+            None,
+        )
+        .with_metadata_field(
+            &owned_value_path!("fluent", "host"),
+            Kind::bytes(),
+            Some("host"),
+        )
+        .with_metadata_field(
+            &owned_value_path!("fluent", "tls_client_metadata"),
+            Kind::object(Collection::empty().with_unknown(Kind::bytes())).or_undefined(),
+            None,
+        );
 
         assert_eq!(definitions, Some(expected_definition));
     }
