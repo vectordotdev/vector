@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use chrono::Utc;
 use futures::{Sink, Stream, stream};
 use futures_util::{FutureExt, StreamExt, future, stream::BoxStream};
 use tokio::sync::{Mutex, oneshot};
@@ -48,7 +49,22 @@ impl_generate_config_from_default!(UnitTestSourceConfig);
 #[typetag::serde(name = "unit_test")]
 impl SourceConfig for UnitTestSourceConfig {
     async fn build(&self, cx: SourceContext) -> crate::Result<sources::Source> {
-        let events = self.events.clone().into_iter();
+        let log_namespace = cx.log_namespace(None);
+        let mut events = self.events.clone();
+        // Transforms tell the namespace of an event from its metadata.
+        if log_namespace == LogNamespace::Vector {
+            for event in &mut events {
+                if let Event::Log(log) = event
+                    && log.namespace() == LogNamespace::Legacy
+                {
+                    log_namespace.insert_standard_vector_source_metadata(
+                        log,
+                        "unit_test",
+                        Utc::now(),
+                    );
+                }
+            }
+        }
 
         Ok(Box::pin(async move {
             let mut out = cx.out;
@@ -115,10 +131,10 @@ impl SourceConfig for UnitTestStreamSourceConfig {
         }))
     }
 
-    fn outputs(&self, global_log_namespace: LogNamespace) -> Vec<SourceOutput> {
+    fn outputs(&self, _global_log_namespace: LogNamespace) -> Vec<SourceOutput> {
         vec![SourceOutput::new_maybe_logs(
             DataType::all_bits(),
-            test_input_definition(global_log_namespace),
+            schema::Definition::default_legacy_namespace(),
         )]
     }
 

@@ -1476,3 +1476,42 @@ async fn log_namespace_applies_to_test_inputs() {
     let errors = build_unit_tests(config).await.err().unwrap();
     assert!(errors[0].contains("error[E103]"), "{errors:?}");
 }
+
+/// Test inputs have the namespace their schema declares, so transforms treat them as they would
+/// real events.
+#[tokio::test]
+async fn log_namespace_inputs_are_namespaced_events() {
+    crate::test_util::trace_init();
+
+    let config: ConfigBuilder = serde_yaml::from_str(indoc! {r#"
+        schema:
+          log_namespace: true
+          enabled: true
+        transforms:
+          first:
+            inputs: []
+            type: remap
+            source: |
+              . = "ok"
+          second:
+            inputs: ["first"]
+            type: remap
+            source: |
+              . = upcase(.)
+        tests:
+          - name: "string root"
+            input:
+              insert_at: first
+              value: "nah this doesnt matter"
+            outputs:
+              - extract_from: second
+                conditions:
+                  - type: vrl
+                    source: |
+                      assert_eq!(., "OK")
+    "#})
+    .unwrap();
+
+    let mut tests = build_unit_tests(config).await.unwrap();
+    assert_eq!(tests.remove(0).run().await.errors, [] as [String; 0]);
+}

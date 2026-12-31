@@ -356,9 +356,14 @@ impl TransformConfig for RemapConfig {
 
             // When a message is dropped and re-routed, we keep the original event, but also annotate
             // it with additional metadata.
-            let dropped_definition = Definition::combine_log_namespaces(
-                input_definition.log_namespaces(),
-                input_definition.clone().with_event_field(
+            // Only legacy events get the metadata as an event field. A Vector namespace event
+            // may not be an object, which can't hold one.
+            let mut legacy_definition = input_definition.clone();
+            if input_definition
+                .log_namespaces()
+                .contains(&LogNamespace::Legacy)
+            {
+                legacy_definition = legacy_definition.with_event_field(
                     log_schema().metadata_key().expect("valid metadata key"),
                     Kind::object(BTreeMap::from([
                         ("reason".into(), Kind::bytes()),
@@ -368,7 +373,11 @@ impl TransformConfig for RemapConfig {
                         ("component_kind".into(), Kind::bytes()),
                     ])),
                     Some("metadata"),
-                ),
+                );
+            }
+            let dropped_definition = Definition::combine_log_namespaces(
+                input_definition.log_namespaces(),
+                legacy_definition,
                 input_definition
                     .clone()
                     .with_metadata_field(&owned_value_path!("reason"), Kind::bytes(), None)
