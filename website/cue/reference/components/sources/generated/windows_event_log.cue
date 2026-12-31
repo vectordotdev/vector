@@ -262,9 +262,9 @@ generated: components: sources: windows_event_log: configuration: {
 			to render localized, human-readable event messages with parameter
 			substitution. This matches the behavior of Windows Event Viewer.
 
-			Provider DLL handles are cached per provider, so the performance cost
-			is limited to the first event from each provider. Disable only if you
-			do not need rendered messages and want to eliminate the DLL loads entirely.
+			Disabling this option skips message rendering. Vector still looks up
+			task, opcode and keyword names. An uncached task or opcode can require
+			a fresh publisher metadata handle.
 			"""
 		required: false
 		type: bool: default: true

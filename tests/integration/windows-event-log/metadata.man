@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<instrumentationManifest xmlns="http://schemas.microsoft.com/win/2004/08/events"
+    xmlns:win="http://manifests.microsoft.com/win/2004/08/windows/events">
+  <instrumentation>
+    <events>
+      <provider name="Vector-Metadata-Test" guid="{PROVIDER-GUID}" symbol="VectorMetadata"
+          resourceFileName="fixture.dll" messageFileName="fixture.dll">
+        <channels>
+          <channel name="Vector-Metadata-Test/Operational" chid="Operational"
+              type="Operational" enabled="true"/>
+        </channels>
+        <tasks>
+          <task name="ReadTask" value="1" message="$(string.readTask)">
+            <opcodes>
+              <opcode name="ReadOp" value="11" message="$(string.readOp)"/>
+            </opcodes>
+          </task>
+          <task name="WriteTask" value="2" message="$(string.writeTask)">
+            <opcodes>
+              <opcode name="WriteOp" value="11" message="$(string.writeOp)"/>
+              <opcode name="FlushOp" value="12" message="$(string.flushOp)"/>
+            </opcodes>
+          </task>
+        </tasks>
+        <templates>
+          <template tid="Fields">
+            <data name="Text" inType="win:UnicodeString"/>
+          </template>
+        </templates>
+        <events>
+          <event value="101" template="Fields" symbol="ReadEvent" channel="Operational" level="win:Informational"
+              task="ReadTask" opcode="ReadOp" message="$(string.event)"/>
+          <event value="102" template="Fields" symbol="WriteEvent" channel="Operational" level="win:Informational"
+              task="WriteTask" opcode="WriteOp" message="$(string.event)"/>
+          <event value="103" template="Fields" symbol="FlushEvent" channel="Operational" level="win:Informational"
+              task="WriteTask" opcode="FlushOp" message="$(string.event)"/>
+        </events>
+      </provider>
+    </events>
+  </instrumentation>
+  <localization>
+    <resources culture="en-US">
+      <stringTable>
+        <string id="readTask" value="Reading"/>
+        <string id="writeTask" value="Writing"/>
+        <string id="readOp" value="Read block"/>
+        <string id="writeOp" value="Write block"/>
+        <string id="flushOp" value="Flush buffers"/>
+        <string id="event" value="Vector metadata test event"/>
+      </stringTable>
+    </resources>
+  </localization>
+</instrumentationManifest>

@@ -10,6 +10,8 @@ use crate::config::{DataType, SourceConfig, SourceContext, SourceOutput};
 
 // Cross-platform: config types (pure serde structs, no Windows dependencies)
 mod config;
+#[cfg(any(windows, test))]
+mod format_cache;
 pub use self::config::*;
 
 cfg_if::cfg_if! {

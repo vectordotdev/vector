@@ -174,10 +174,10 @@ async fn test_backlog_drain_no_duplicates() {
     let mut record_ids = HashSet::new();
     let mut duplicate_count = 0;
     for event in &events {
-        if let Some(rid) = event.as_log().get(event_path!("record_id")) {
-            if !record_ids.insert(rid.to_string_lossy()) {
-                duplicate_count += 1;
-            }
+        if let Some(rid) = event.as_log().get(event_path!("record_id"))
+            && !record_ids.insert(rid.to_string_lossy())
+        {
+            duplicate_count += 1;
         }
     }
     assert_eq!(
@@ -1113,7 +1113,7 @@ async fn test_acknowledgements_checkpoint_after_delivery() {
 
         // Abort the source (simulates shutdown)
         handle.abort();
-        let _ = handle.await;
+        drop(handle.await);
 
         assert!(
             event_count > 0,
@@ -1257,7 +1257,7 @@ async fn test_rejected_ack_does_not_advance_checkpoint() {
         }
 
         handle.abort();
-        let _ = handle.await;
+        drop(handle.await);
 
         assert!(
             phase1_count > 0,
@@ -1342,10 +1342,10 @@ async fn test_stress_burst_ingestion() {
     let mut record_ids = HashSet::new();
     let mut dups = 0;
     for event in &events {
-        if let Some(rid) = event.as_log().get(event_path!("record_id")) {
-            if !record_ids.insert(rid.to_string_lossy()) {
-                dups += 1;
-            }
+        if let Some(rid) = event.as_log().get(event_path!("record_id"))
+            && !record_ids.insert(rid.to_string_lossy())
+        {
+            dups += 1;
         }
     }
     assert_eq!(
@@ -1428,7 +1428,7 @@ async fn test_resubscribe_after_log_clear() {
     }
     impl Drop for CleanupGuard {
         fn drop(&mut self) {
-            let _ = Command::new("powershell")
+            let status = Command::new("powershell")
                 .args([
                     "-NoProfile",
                     "-Command",
@@ -1438,6 +1438,13 @@ async fn test_resubscribe_after_log_clear() {
                     ),
                 ])
                 .status();
+            if !matches!(&status, Ok(code) if code.success()) {
+                warn!(
+                    ?status,
+                    log = self.log_name,
+                    "Failed to remove test event log."
+                );
+            }
         }
     }
     let _cleanup = CleanupGuard {
@@ -1494,11 +1501,11 @@ async fn test_resubscribe_after_log_clear() {
                 tokio::select! {
                     event = rx.next() => {
                         if let Some(event) = event {
-                            if let Some(msg) = event.as_log().get(event_path!("message")) {
-                                if msg.to_string_lossy().contains("post-clear-event") {
-                                    found_post_clear = true;
-                                    break;
-                                }
+                            if let Some(msg) = event.as_log().get(event_path!("message"))
+                                && msg.to_string_lossy().contains("post-clear-event")
+                            {
+                                found_post_clear = true;
+                                break;
                             }
                         } else {
                             break;
@@ -1511,7 +1518,7 @@ async fn test_resubscribe_after_log_clear() {
             }
 
             handle.abort();
-            let _ = handle.await;
+            drop(handle.await);
 
             assert!(
                 found_post_clear,
@@ -1522,7 +1529,7 @@ async fn test_resubscribe_after_log_clear() {
         _ => {
             // wevtutil cl failed — skip gracefully
             handle.abort();
-            let _ = handle.await;
+            drop(handle.await);
         }
     }
 }
@@ -1681,5 +1688,119 @@ async fn test_checkpoint_resume_no_duplicate_record_ids() {
             second_ids.len(),
             first_ids.len()
         );
+    }
+}
+
+/// Unregister only the temporary provider made by this test, even on panic.
+struct MetadataProvider(Option<std::path::PathBuf>);
+
+impl MetadataProvider {
+    fn unregister(&mut self) -> std::io::Result<()> {
+        if let Some(manifest) = &self.0 {
+            let status = Command::new("wevtutil.exe")
+                .arg("um")
+                .arg(manifest)
+                .status()?;
+            if !status.success() {
+                return Err(std::io::Error::other(format!(
+                    "wevtutil um {} exited with {status}",
+                    manifest.display()
+                )));
+            }
+            self.0 = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MetadataProvider {
+    fn drop(&mut self) {
+        if let Err(error) = self.unregister() {
+            warn!(%error, "Failed to unregister test provider.");
+        }
+    }
+}
+
+/// Exercise #27059 with real publisher handles. The first two events use the
+/// same opcode number under different tasks. The last reuses the first labels.
+#[tokio::test]
+async fn test_metadata_names_follow_each_event() {
+    // The Event Log service must be able to read the resource DLL. The
+    // administrator's per-user temporary directory can deny that access.
+    let program_files = std::env::var_os("ProgramFiles").expect("locate Program Files");
+    let dir = tempfile::Builder::new()
+        .prefix("Vector-Metadata-")
+        .tempdir_in(program_files)
+        .expect("create provider directory as Administrator");
+    let name = format!("Vector-Metadata-Test-{}", uuid::Uuid::new_v4());
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/integration/windows-event-log/metadata.ps1");
+    let result = Command::new("powershell.exe")
+        .current_dir(dir.path())
+        // Let this process run the local fixture on Windows clients.
+        // Machine and user Group Policy still take precedence.
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "RemoteSigned",
+            "-File",
+        ])
+        .arg(script)
+        .arg("-Provider")
+        .arg(&name)
+        .output()
+        .expect("start Windows metadata fixture");
+    assert!(
+        result.status.success(),
+        "Failed to install test provider: {} {}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let mut provider = MetadataProvider(Some(dir.path().join("fixture.man")));
+    let config = WindowsEventLogConfig {
+        data_dir: Some(dir.path().to_path_buf()),
+        channels: vec![format!("{name}/Operational")],
+        read_existing_events: true,
+        batch_size: 2,
+        event_timeout_ms: 500,
+        ..Default::default()
+    };
+    let (tx, mut rx) = SourceSender::new_test();
+    let (trigger, shutdown, _done) = ShutdownSignal::new_wired();
+    let mut cx = SourceContext::new_test(tx, None);
+    cx.shutdown = shutdown;
+    let source = tokio::spawn(config.build(cx).await.expect("build metadata source"));
+    // Time out collection only. Dropping the source future can leave a
+    // blocking subscription task holding the publisher's resource DLL.
+    let events = tokio::time::timeout(
+        Duration::from_secs(10),
+        rx.by_ref().take(4).collect::<Vec<_>>(),
+    )
+    .await;
+    trigger.cancel();
+    source
+        .await
+        .expect("join metadata source")
+        .expect("stop metadata source");
+    provider.unregister().expect("unregister test provider");
+    dir.close().expect("remove Windows metadata fixture");
+    let events = events.expect("collect four metadata events");
+    assert!(rx.next().await.is_none(), "unexpected extra metadata event");
+    let expected = [
+        (101, 1, "Reading", 11, "Read block"),
+        (102, 2, "Writing", 11, "Write block"),
+        (103, 2, "Writing", 12, "Flush buffers"),
+        (101, 1, "Reading", 11, "Read block"),
+    ];
+    assert_eq!(events.len(), expected.len());
+    for (event, (id, task, task_name, opcode, opcode_name)) in events.iter().zip(expected) {
+        let log = event.as_log();
+        for (key, value) in [("event_id", id), ("task", task), ("opcode", opcode)] {
+            assert_eq!(log.get(event_path!(key)).unwrap().as_integer(), Some(value));
+        }
+        for (key, value) in [("task_name", task_name), ("opcode_name", opcode_name)] {
+            assert_eq!(log.get(event_path!(key)).unwrap().to_string_lossy(), value);
+        }
     }
 }
