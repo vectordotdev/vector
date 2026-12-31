@@ -919,10 +919,10 @@ fields:
 }
 
 #[tokio::test]
-async fn skips_tables_with_unreadable_values() {
+async fn skips_rows_after_an_unreadable_tag() {
     let address = spawn_agent(b"secret").await;
     for version in ["v1", "v2c"] {
-        // Without the error, the status of the second row would lose its `label`.
+        // The label of the second row cannot be read, so its status must not be sent without it.
         let config = parse(&format!(
             r#"
 endpoints: ["udp://{address}"]
@@ -942,8 +942,14 @@ tables:
 
         assert_eq!(
             metric_names(&outcome),
-            ["independent_status", "independent_status", "up"]
+            [
+                "unreadable_status",
+                "independent_status",
+                "independent_status",
+                "up"
+            ]
         );
+        assert_eq!(outcome.metrics[0].tag_value("label").as_deref(), Some("a"));
         assert!(
             matches!(
                 outcome.request_errors[..],
@@ -974,6 +980,33 @@ tables:
 
         assert_eq!(metric_names(&outcome), ["readable_value", "up"]);
         assert!(outcome.request_errors.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn keeps_sparse_tables_that_are_followed_by_an_unreadable_value() {
+    let address = spawn_agent(b"secret").await;
+    for version in ["v1", "v2c"] {
+        // `value` has only the first row, and the object after it cannot be read.
+        let config = parse(&format!(
+            r#"
+endpoints: ["udp://{address}"]
+version: {version}
+community: secret
+tables:
+  - name: sparse
+    columns:
+      - {{ name: value, oid: 1.3.6.1.4.1.1.4 }}
+      - {{ name: status, oid: 1.3.6.1.2.1.2.2.1.8 }}
+"#
+        ));
+
+        let outcome = poll_once(&config).await;
+
+        assert_eq!(
+            metric_names(&outcome),
+            ["sparse_value", "sparse_status", "sparse_status", "up"]
+        );
     }
 }
 

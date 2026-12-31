@@ -239,6 +239,8 @@ pub(super) struct Agent {
     next_request_id: i32,
     /// The address of the host. It is resolved again after a poll without any response.
     address: Option<SocketAddr>,
+    /// Number of polls without any response.
+    failed_polls: usize,
 }
 
 impl Agent {
@@ -257,6 +259,7 @@ impl Agent {
             received_bytes: Arc::default(),
             next_request_id: 1,
             address: None,
+            failed_polls: 0,
         }
     }
 
@@ -310,6 +313,7 @@ impl Agent {
 
         if !outcome.reachable {
             self.address = None;
+            self.failed_polls = self.failed_polls.wrapping_add(1);
         }
         outcome.metrics.push(builder.up(outcome.reachable));
         outcome.bytes = self.received_bytes.swap(0, Ordering::Relaxed);
@@ -381,7 +385,8 @@ impl Agent {
 
     /// Walks every column of a table and emits one metric per row and value column.
     ///
-    /// The table is skipped if any column fails, so that rows never miss their tag columns.
+    /// The table is skipped if any column fails, so that rows never miss their tag columns. If a
+    /// value of a tag column cannot be read, only the rows from there on are skipped.
     async fn poll_table(
         &mut self,
         table: &PlannedTable,
@@ -413,14 +418,10 @@ impl Agent {
             }
         }
 
-        // The unreadable value belongs to the column if other columns have more rows.
-        let last_row = rows.keys().next_back();
-        if let Some((column, _)) = unreadable
-            .iter()
-            .find(|(_, column_end)| column_end.as_ref() < last_row)
-        {
+        // The unreadable value may belong to the column if other columns have more rows.
+        unreadable.retain(|(_, column_end)| column_end.as_ref() < rows.keys().next_back());
+        for (column, _) in &unreadable {
             outcome.record_failure(PollError::unreadable(&column.oid));
-            return;
         }
 
         let inherited = table
@@ -430,6 +431,12 @@ impl Agent {
         let base = builder.base_tags(inherited);
 
         for (index, cells) in rows {
+            let may_miss_tag = unreadable
+                .iter()
+                .any(|(column, column_end)| column.is_tag && column_end.as_ref() < Some(&index));
+            if may_miss_tag {
+                continue;
+            }
             let mut tags = base.clone();
             if let Some(index_tag) = &table.index_tag {
                 tags.replace(index_tag.clone(), index.iter().join("."));
@@ -580,17 +587,28 @@ impl Agent {
         .map_err(|_| PollError::Timeout { timeout: limit })?
     }
 
+    /// Picks one of the host's addresses, starting with the first one and moving on after every poll
+    /// without any response. The agent may not listen on all of them, for example only on IPv4.
+    fn next_address(
+        &self,
+        mut addresses: impl Iterator<Item = SocketAddr> + Clone,
+    ) -> Option<SocketAddr> {
+        let count = addresses.clone().count();
+        let index = self.failed_polls.checked_rem(count)?;
+        addresses.nth(index)
+    }
+
     async fn session(&mut self) -> Result<&mut TransportSession<CountingSocket>, PollError> {
         if self.session.is_none() {
-            let address = match self.address {
-                Some(address) => address,
-                None => dns::Resolver
+            let address = if let Some(address) = self.address {
+                address
+            } else {
+                let addresses = dns::Resolver
                     .lookup_ip(self.host.clone())
                     .await
                     .map_err(|source| PollError::Dns { source })?
-                    .next()
-                    .map(|ip| SocketAddr::new(ip, self.port))
-                    .ok_or(PollError::NoAddresses)?,
+                    .with_port(self.port);
+                self.next_address(addresses).ok_or(PollError::NoAddresses)?
             };
             self.address = Some(address);
             let community = self.settings.community.inner().as_bytes();
@@ -812,9 +830,23 @@ mod tests {
             assert_eq!(agent.address, Some(address));
         }
 
+        let addresses = ["[::1]:161", "127.0.0.1:161"].map(|a| a.parse().expect("valid address"));
+        assert_eq!(
+            agent.next_address(addresses.into_iter()),
+            Some(addresses[0])
+        );
+
         agent.address = Some(spawn_agent(b"other").await);
         assert!(!agent.poll(&plan).await.reachable);
         assert_eq!(agent.address, None);
+
+        // The next poll uses another address, if there is one.
+        assert_eq!(
+            agent.next_address(addresses.into_iter()),
+            Some(addresses[1])
+        );
+        assert_eq!(agent.next_address(iter::once(address)), Some(address));
+        assert_eq!(agent.next_address(iter::empty()), None);
     }
 
     #[test]
