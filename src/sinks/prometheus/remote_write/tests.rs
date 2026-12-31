@@ -51,6 +51,44 @@ async fn sends_request() {
 }
 
 #[tokio::test]
+async fn preserves_absolute_stale_markers_on_the_wire() {
+    let stale = f64::from_bits(0x7ff0_0000_0000_0002);
+    let mut events = Vec::new();
+    for (timestamp, value) in [(1000, 10.0), (1001, stale), (1002, 1.0)] {
+        for (name, sample) in [
+            ("load", MetricValue::Gauge { value }),
+            ("hits", MetricValue::Counter { value }),
+        ] {
+            events.push(
+                Metric::new(name, MetricKind::Absolute, sample)
+                    .with_tags(Some(metric_tags!("instance" => "app")))
+                    .with_timestamp(chrono::DateTime::from_timestamp_millis(timestamp))
+                    .into(),
+            );
+        }
+    }
+
+    let outputs = send_request("batch: { aggregate: false }", events).await;
+    assert_eq!(outputs.len(), 1);
+    let series = &outputs[0].1.timeseries;
+    assert_eq!(series.len(), 2);
+    for (series, name) in series.iter().zip(["load", "hits"]) {
+        assert_eq!(
+            series.labels,
+            labels!("__name__" => name, "instance" => "app")
+        );
+        let samples = &series.samples;
+        assert_eq!(samples.len(), 3);
+        assert_eq!(samples[0].value, 10.0);
+        assert_eq!(samples[1].value.to_bits(), 0x7ff0_0000_0000_0002);
+        assert_eq!(samples[2].value, 1.0);
+        assert_eq!(samples[0].timestamp, 1000);
+        assert_eq!(samples[1].timestamp, 1001);
+        assert_eq!(samples[2].timestamp, 1002);
+    }
+}
+
+#[tokio::test]
 async fn sends_authenticated_request() {
     let outputs = send_request(
         indoc! {r#"

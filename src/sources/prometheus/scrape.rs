@@ -3,26 +3,32 @@ use std::path::PathBuf;
 use std::{collections::HashMap, time::Duration};
 
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
+#[cfg(feature = "kubernetes")]
+use futures::Stream;
+use futures::{StreamExt, stream};
 use http::{HeaderMap, HeaderValue, StatusCode, Uri, response::Parts, uri::Scheme};
 use serde_with::serde_as;
 use snafu::ResultExt;
+use tokio_stream::wrappers::IntervalStream;
 use vector_lib::{
-    config::LogNamespace, configurable::configurable_component, event::Event, internal_event::emit,
+    config::LogNamespace,
+    configurable::configurable_component,
+    event::{
+        Event, Metric, MetricKind, MetricValue,
+        metric::{MetricData, MetricSeries, MetricTime},
+    },
+    internal_event::emit,
     shutdown::ShutdownSignal,
 };
-
-#[cfg(feature = "kubernetes")]
-use futures::{Stream, StreamExt, stream};
-#[cfg(feature = "kubernetes")]
-use tokio_stream::wrappers::IntervalStream;
 
 #[cfg(feature = "kubernetes")]
 use super::kubernetes_service_discovery::{self, KubernetesScrapeConfig};
 use super::parser;
 #[cfg(feature = "kubernetes")]
-use crate::sources::util::http_client::{RequestOptions, run};
+use crate::sources::util::http_client::run;
 use crate::{
-    Result,
+    Result, SourceSender,
     config::{GenerateConfig, SourceConfig, SourceContext, SourceOutput},
     http::{Auth, HttpClient, QueryParameters},
     internal_events::PrometheusParseError,
@@ -31,8 +37,9 @@ use crate::{
         util::{
             http::HttpMethod,
             http_client::{
-                GenericHttpClientInputs, HttpClientBuilder, HttpClientContext, build_headers,
-                build_url, call, default_interval, default_timeout, warn_if_interval_too_low,
+                GenericHttpClientInputs, HttpClientBuilder, HttpClientContext, RequestOptions,
+                build_headers, build_url, call, default_interval, default_timeout, forward,
+                send_request, warn_if_interval_too_low,
             },
         },
     },
@@ -122,6 +129,24 @@ pub struct PrometheusScrapeConfig {
     /// This matches Prometheus' `honor_labels` configuration.
     #[serde(default = "crate::serde::default_false")]
     honor_labels: bool,
+
+    /// Emit Prometheus stale markers for gauges and counters from static targets.
+    ///
+    /// A missing series gets one marker on the next scrape. A failed scrape marks all
+    /// previously seen series for that target stale. Shutdown and reload discard state.
+    /// Discovered Kubernetes targets, histograms and summaries are excluded. Untyped
+    /// samples are parsed as gauges. Use one sample per series per scrape.
+    ///
+    /// Scrapes of each target run sequentially. Tracked samples use scrape time instead
+    /// of exporter timestamps so markers and returning samples stay ordered. Memory use
+    /// scales with the previous scrape. Ensure targets have distinct labels, for example
+    /// with `endpoint_tag` and `honor_labels: false`.
+    ///
+    /// For `prometheus_remote_write`, set `batch.aggregate: false` to retain every sample
+    /// and `request.concurrency: 1` to preserve request order. Transforms must preserve
+    /// the exact NaN bits and series labels.
+    #[serde(default = "crate::serde::default_false")]
+    send_stale_markers: bool,
 
     /// Custom parameters for the scrape request query string.
     ///
@@ -249,6 +274,7 @@ impl GenerateConfig for PrometheusScrapeConfig {
             instance_tag: Some("instance".to_string()),
             endpoint_tag: Some("endpoint".to_string()),
             honor_labels: false,
+            send_stale_markers: false,
             query: HashMap::new(),
             headers: HashMap::new(),
             tls: None,
@@ -317,11 +343,11 @@ impl SourceConfig for PrometheusScrapeConfig {
         }
 
         let inputs = self.http_client_inputs(static_urls, headers, client, cx.shutdown);
-        Ok(crate::sources::source_with_error(call(
+        Ok(crate::sources::source_with_error(static_scrapes(
             inputs,
             builder,
             cx.out,
-            HttpMethod::Get,
+            self.send_stale_markers,
         )))
     }
 
@@ -422,7 +448,7 @@ impl PrometheusScrapeConfig {
         let discovery = k8s_cfg.start_discovery().await?;
 
         let static_scrape = (!static_urls.is_empty()).then(|| {
-            call(
+            static_scrapes(
                 self.http_client_inputs(
                     static_urls,
                     headers.clone(),
@@ -431,7 +457,7 @@ impl PrometheusScrapeConfig {
                 ),
                 builder.clone(),
                 cx.out.clone(),
-                HttpMethod::Get,
+                self.send_stale_markers,
             )
         });
 
@@ -465,6 +491,94 @@ impl PrometheusScrapeConfig {
                 None => discovered_scrape.await,
             }
         }))
+    }
+}
+
+async fn static_scrapes(
+    inputs: GenericHttpClientInputs,
+    builder: PrometheusScrapeBuilder,
+    out: SourceSender,
+    send_stale_markers: bool,
+) -> vector_lib::source_sender::SendResult {
+    if !send_stale_markers {
+        return call(inputs, builder, out, HttpMethod::Get).await;
+    }
+
+    let options = RequestOptions {
+        client: inputs.client,
+        method: HttpMethod::Get,
+        timeout: inputs.timeout,
+        headers: inputs.headers,
+        content_type: inputs.content_type,
+        auth: inputs.auth,
+    };
+    // Each target owns its history and completes a scrape before issuing the next.
+    let targets = inputs.urls.into_iter().map(|url| {
+        let options = &options;
+        let builder = &builder;
+        let mut history = ScrapeHistory::default();
+        let mut ticks = tokio::time::interval(inputs.interval);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        IntervalStream::new(ticks)
+            .then(move |_| send_request(options, url.clone(), builder.build(&url)))
+            .take_until(inputs.shutdown.clone())
+            .flat_map(move |events| stream::iter(history.update(events, Utc::now())))
+            .boxed()
+    });
+    forward(stream::select_all(targets).boxed(), out).await
+}
+
+enum ScalarType {
+    Gauge,
+    Counter,
+}
+
+#[derive(Default)]
+struct ScrapeHistory {
+    previous: HashMap<MetricSeries, ScalarType>,
+    last: Option<DateTime<Utc>>,
+}
+
+impl ScrapeHistory {
+    // HTTP, body and parse failures all yield an empty batch, just like an empty scrape.
+    fn update(&mut self, mut events: Vec<Event>, now: DateTime<Utc>) -> Vec<Event> {
+        // Remote write timestamps have millisecond resolution.
+        let time = self.last.map_or(now, |last| {
+            now.max(last + chrono::Duration::milliseconds(1))
+        });
+        self.last = Some(time);
+        let mut current = HashMap::new();
+        for event in &mut events {
+            let metric = event.as_mut_metric();
+            let scalar = match metric.value() {
+                MetricValue::Gauge { .. } => ScalarType::Gauge,
+                MetricValue::Counter { .. } => ScalarType::Counter,
+                _ => continue,
+            };
+            metric.data_mut().time.timestamp = Some(time);
+            let series = self
+                .previous
+                .remove_entry(metric.series())
+                .map_or_else(|| metric.series().clone(), |(series, _)| series);
+            current.insert(series, scalar);
+        }
+
+        for (series, scalar) in std::mem::replace(&mut self.previous, current) {
+            let value = f64::from_bits(0x7ff0_0000_0000_0002);
+            let data = MetricData {
+                time: MetricTime {
+                    timestamp: Some(time),
+                    interval_ms: None,
+                },
+                kind: MetricKind::Absolute,
+                value: match scalar {
+                    ScalarType::Gauge => MetricValue::Gauge { value },
+                    ScalarType::Counter => MetricValue::Counter { value },
+                },
+            };
+            events.push(Metric::from_parts(series, data, Default::default()).into());
+        }
+        events
     }
 }
 
@@ -669,10 +783,143 @@ mod validation_tests {
             instance_tag: None,
             endpoint_tag: None,
             honor_labels: false,
+            send_stale_markers: false,
             query: HashMap::new(),
             headers: HashMap::new(),
             tls: None,
             auth: None,
+        }
+    }
+
+    #[test]
+    fn stale_markers_follow_series_and_scrape_time() {
+        let mut history = ScrapeHistory::default();
+        let now = Utc::now();
+        let scrape = |body| parser::parse_text(body).unwrap();
+        let body = "# TYPE hits counter\nhits{id=\"a\"} 1 1000\nhits{id=\"b\"} 2 1000\n";
+        let first = history.update(scrape(body), now);
+        let next = history.update(scrape("# TYPE hits counter\nhits{id=\"a\"} 3\n"), now);
+        assert_eq!(next.len(), 2);
+        let stale = next[1].as_metric();
+        assert_eq!(stale.series(), first[1].as_metric().series());
+        assert_eq!(stale.kind(), MetricKind::Absolute);
+        assert!(matches!(
+            stale.value(),
+            MetricValue::Counter { value } if value.to_bits() == 0x7ff0_0000_0000_0002
+        ));
+        let millis = |metric: &Metric| metric.timestamp().unwrap().timestamp_millis();
+        assert_eq!(millis(stale), now.timestamp_millis() + 1);
+        let returned = history.update(scrape(body), now);
+        assert_eq!(returned.len(), 2);
+        assert_eq!(millis(returned[1].as_metric()), millis(stale) + 1);
+        assert_eq!(history.update(Vec::new(), now).len(), 2);
+        assert!(history.update(Vec::new(), now).is_empty());
+    }
+
+    #[test]
+    fn aggregate_metrics_pass_through_without_markers() {
+        let mut history = ScrapeHistory::default();
+        let events = parser::parse_text(
+            r#"
+            # TYPE duration histogram
+            duration_bucket{le="1"} 1
+            duration_bucket{le="+Inf"} 1
+            duration_sum 1
+            duration_count 1
+            # TYPE latency summary
+            latency_sum 2
+            latency_count 1
+            "#,
+        )
+        .unwrap();
+        assert_eq!(events.len(), 2);
+        let now = Utc::now();
+        let timestamps: Vec<_> = events.iter().map(|e| e.as_metric().timestamp()).collect();
+        let output = history.update(events, now);
+        assert_eq!(output.len(), 2);
+        for (event, timestamp) in output.iter().zip(timestamps) {
+            assert_eq!(event.as_metric().timestamp(), timestamp);
+        }
+        assert!(history.update(Vec::new(), now).is_empty());
+    }
+
+    #[tokio::test]
+    async fn static_scrapes_mark_missing_and_failed_series_once() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use http::Response;
+        use http_body_util::Full;
+
+        use crate::test_util::http::spawn_blackhole_http_server;
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let base = spawn_blackhole_http_server(move |request: http::Request<_>| {
+            let response = if request.uri().path() == "/steady" {
+                Response::new(Full::from("load 9\n"))
+            } else {
+                match requests.fetch_add(1, Ordering::Relaxed) {
+                    0 | 3 | 6 => Response::new(Full::from("load{instance=\"app\"} 1\n")),
+                    1 | 2 => Response::new(Full::from("")),
+                    4 | 5 => Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .body(Full::from("unavailable"))
+                        .unwrap(),
+                    7 => Response::new(Full::from("load{\n")),
+                    _ => Response::new(Full::from("load{instance=\"app\"} 2\n")),
+                }
+            };
+            async move { Ok(response) }
+        })
+        .await;
+
+        let mut config = config_with(
+            vec![base.to_string().into(), format!("{base}steady").into()],
+            Vec::new(),
+        );
+        config.interval = Duration::from_millis(20);
+        config.send_stale_markers = true;
+        config.instance_tag = Some("instance".into());
+        config.endpoint_tag = Some("endpoint".into());
+        let (trigger, shutdown, _done) = ShutdownSignal::new_wired();
+        let (out, mut rx) = SourceSender::new_test();
+        let mut cx = SourceContext::new_test(out, None);
+        cx.shutdown = shutdown;
+        let task = tokio::spawn(config.build(cx).await.unwrap());
+        let endpoint = base.to_string();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut count = 0;
+            let mut steady = false;
+            while count < 7 || !steady {
+                let metric = rx.next().await.unwrap().into_metric();
+                let MetricValue::Gauge { value } = metric.value() else {
+                    panic!("expected a gauge");
+                };
+                if metric.tag_matches("endpoint", &endpoint) {
+                    assert!(metric.tag_matches("exported_instance", "app"));
+                    match count {
+                        0 | 2 | 4 => assert_eq!(*value, 1.0),
+                        1 | 3 | 5 => assert_eq!(value.to_bits(), 0x7ff0_0000_0000_0002),
+                        _ => assert_eq!(*value, 2.0),
+                    }
+                    count += 1;
+                } else {
+                    assert_eq!(*value, 9.0);
+                    steady = true;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        drop(trigger);
+        task.await.unwrap().unwrap();
+        while let Some(event) = rx.next().await {
+            assert!(matches!(
+                event.as_metric().value(),
+                MetricValue::Gauge { value } if value.is_finite()
+            ));
         }
     }
 
@@ -980,6 +1227,7 @@ mod test {
             instance_tag: Some("instance".to_string()),
             endpoint_tag: Some("endpoint".to_string()),
             honor_labels: true,
+            send_stale_markers: false,
             query: HashMap::new(),
             headers: HashMap::from([
                 (
@@ -1025,6 +1273,7 @@ mod test {
             instance_tag: Some("instance".to_string()),
             endpoint_tag: Some("endpoint".to_string()),
             honor_labels: false,
+            send_stale_markers: false,
             query: HashMap::new(),
             headers: HashMap::new(),
             auth: None,
@@ -1074,6 +1323,7 @@ mod test {
             instance_tag: Some("instance".to_string()),
             endpoint_tag: Some("endpoint".to_string()),
             honor_labels: false,
+            send_stale_markers: false,
             query: HashMap::new(),
             headers: HashMap::new(),
             auth: None,
@@ -1107,6 +1357,7 @@ mod test {
             instance_tag: Some("instance".to_string()),
             endpoint_tag: Some("endpoint".to_string()),
             honor_labels: true,
+            send_stale_markers: false,
             query: HashMap::new(),
             headers: HashMap::new(),
             auth: None,
@@ -1158,6 +1409,7 @@ mod test {
             instance_tag: Some("instance".to_string()),
             endpoint_tag: Some("endpoint".to_string()),
             honor_labels: false,
+            send_stale_markers: false,
             query: HashMap::new(),
             headers: HashMap::new(),
             auth: None,
@@ -1223,6 +1475,7 @@ mod test {
             instance_tag: Some("instance".to_string()),
             endpoint_tag: Some("endpoint".to_string()),
             honor_labels: true,
+            send_stale_markers: false,
             query: HashMap::new(),
             headers: HashMap::new(),
             auth: None,
@@ -1277,6 +1530,7 @@ mod test {
             instance_tag: Some("instance".to_string()),
             endpoint_tag: Some("endpoint".to_string()),
             honor_labels: false,
+            send_stale_markers: false,
             query: HashMap::from([
                 (
                     "key1".to_string(),
@@ -1387,6 +1641,7 @@ mod test {
                 instance_tag: None,
                 endpoint_tag: None,
                 honor_labels: false,
+                send_stale_markers: false,
                 query: HashMap::new(),
                 headers: HashMap::new(),
                 interval: Duration::from_secs(1),
@@ -1484,6 +1739,7 @@ mod integration_tests {
             instance_tag: Some("instance".to_string()),
             endpoint_tag: Some("endpoint".to_string()),
             honor_labels: false,
+            send_stale_markers: false,
             query: HashMap::new(),
             headers: HashMap::new(),
             auth: None,
