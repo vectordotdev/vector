@@ -1569,3 +1569,31 @@ async fn memory_table_fed_by_another_table_export() {
         .expect("unit test did not finish");
     assert_eq!(result.errors, [] as [String; 0]);
 }
+
+/// Only the outputs a disabled export really has are removed from table inputs. `router.cache.hit`
+/// is an output of another component, even though it starts with the export's name.
+#[cfg(feature = "enrichment-tables-memory")]
+#[test]
+fn memory_table_keeps_inputs_that_are_not_export_outputs() {
+    let mut config: ConfigBuilder = serde_yaml::from_str(indoc! {r#"
+        enrichment_tables:
+          first_table:
+            type: memory
+            inputs: ["foo"]
+            source_config:
+              source_key: router.cache
+              export_expired_items: true
+          second_table:
+            type: memory
+            inputs: ["router.cache", "router.cache.expired", "router.cache.hit"]
+    "#})
+    .unwrap();
+
+    disable_table_sources(&mut config);
+
+    let inputs = &config.enrichment_tables[&ComponentKey::from("second_table")].inputs;
+    assert_eq!(
+        inputs.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["router.cache.hit"]
+    );
+}

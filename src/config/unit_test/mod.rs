@@ -394,13 +394,22 @@ impl UnitTestBuildMetadata {
 /// Filtered tables are never sources, and keep their settings so they are still validated.
 #[cfg(feature = "enrichment-tables-memory")]
 fn disable_table_sources(config: &mut ConfigBuilder) {
-    let mut exports = Vec::new();
+    use crate::config::SourceConfig;
+
+    let log_namespace = config.schema.log_namespace();
+    let mut exports = HashSet::new();
     for table in config.enrichment_tables.values_mut() {
         if let EnrichmentTables::Memory(memory) = &mut table.inner
             && memory.filter.is_none()
-            && let Some(source) = memory.source_config.take()
+            && let Some(source) = &memory.source_config
         {
-            exports.push(source.source_key);
+            let key = &source.source_key;
+            exports.extend(
+                SourceConfig::outputs(memory, log_namespace)
+                    .into_iter()
+                    .map(|output| OutputId::from((key.clone(), output.port)).to_string()),
+            );
+            memory.source_config = None;
         }
     }
 
@@ -408,13 +417,7 @@ fn disable_table_sources(config: &mut ConfigBuilder) {
     for table in config.enrichment_tables.values_mut() {
         table.inputs = std::mem::take(&mut table.inputs)
             .into_iter()
-            .filter(|input| {
-                !exports.iter().any(|export| {
-                    input
-                        .strip_prefix(export.as_str())
-                        .is_some_and(|port| port.is_empty() || port.starts_with('.'))
-                })
-            })
+            .filter(|input| !exports.contains(input))
             .collect();
     }
 }
