@@ -18,7 +18,7 @@ use crate::{
     sinks::{
         kafka::{request_builder::KafkaRequestBuilder, service::KafkaService},
         prelude::*,
-        util::partitioner::render_partition_value,
+        util::partitioner::TemplatePartitioner,
     },
 };
 
@@ -81,7 +81,8 @@ impl KafkaSink {
         };
 
         input
-            .filter_map(|event| future::ready(render_topic(&self.topic, event)))
+            .partitioned(TemplatePartitioner::new(self.topic, "topic"))
+            .filter_map(|result| async move { result.ok() })
             .request_builder(default_request_builder_concurrency_limit(), request_builder)
             .filter_map(|request| async {
                 match request {
@@ -141,26 +142,16 @@ impl StreamSink<Event> for KafkaSink {
     }
 }
 
-fn render_topic(topic: &ConfinedTemplate, mut event: Event) -> Option<(String, Event)> {
-    match render_partition_value(topic.render_string(&event), "topic") {
-        Ok(PartitionDecision::Route(topic)) => Some((topic, event)),
-        Ok(PartitionDecision::Discard) => None,
-        Err(error) => {
-            error.record_failure(&event.take_finalizers());
-            None
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use futures::stream;
     use vector_lib::event::{BatchNotifier, BatchStatus, LogEvent};
     use vrl::event_path;
 
     use super::*;
     use crate::template::ConfinementConfig;
 
-    async fn run_with_topic(topic: &str, log: LogEvent) -> BatchStatus {
+    async fn run_with_topic(topic: &str, log: LogEvent, expect_err: bool) -> BatchStatus {
         let topic_template = Template::try_from(topic.to_owned()).unwrap();
         let confined = topic_template
             .confine(
@@ -172,14 +163,19 @@ mod tests {
         let (batch, receiver) = BatchNotifier::new_with_receiver();
         let event = Event::Log(log.with_batch_notifier(&batch));
         drop(batch);
-        let rendered = render_topic(&confined, event);
-        assert!(rendered.is_none());
+        let mut output =
+            stream::iter([event]).partitioned(TemplatePartitioner::new(confined, "topic"));
+        if expect_err {
+            assert!(output.next().await.unwrap().is_err());
+        } else {
+            assert!(output.next().await.is_none());
+        }
         receiver.await
     }
 
     #[tokio::test]
     async fn missing_field_in_topic_template_rejects_event() {
-        let status = run_with_topic("logs-{{ missing_field }}", LogEvent::default()).await;
+        let status = run_with_topic("logs-{{ missing_field }}", LogEvent::default(), true).await;
         assert_eq!(status, BatchStatus::Rejected);
     }
 
@@ -187,7 +183,7 @@ mod tests {
     async fn confined_topic_value_is_intentional_discard() {
         let mut log = LogEvent::default();
         log.insert(event_path!("tenant"), "../../etc");
-        let status = run_with_topic("logs/{{ tenant }}", log).await;
+        let status = run_with_topic("logs/{{ tenant }}", log, false).await;
         assert_eq!(status, BatchStatus::Delivered);
     }
 }

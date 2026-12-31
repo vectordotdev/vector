@@ -114,3 +114,80 @@ impl Partitioner for KeyPartitioner {
         )
     }
 }
+
+/// Partitions events by rendering a required routing template field.
+///
+/// Confinement violations discard the event; other render failures are permanent
+/// preparation errors.
+pub struct TemplatePartitioner {
+    template: ConfinedTemplate,
+    field: &'static str,
+}
+
+impl TemplatePartitioner {
+    #[must_use]
+    pub const fn new(template: ConfinedTemplate, field: &'static str) -> Self {
+        Self { template, field }
+    }
+}
+
+impl Partitioner for TemplatePartitioner {
+    type Item = Event;
+    type Key = String;
+    type Error = TplRenderError;
+
+    fn partition(
+        &self,
+        item: &Self::Item,
+    ) -> Result<PartitionDecision<Self::Key>, PreparationError<Self::Error>> {
+        render_partition_value(self.template.render_string(item), self.field)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vector_lib::event::LogEvent;
+    use vrl::event_path;
+
+    use super::*;
+    use crate::template::{ConfinementConfig, Template};
+
+    fn make_partitioner(template: &str) -> TemplatePartitioner {
+        let confined = Template::try_from(template.to_owned())
+            .unwrap()
+            .confine(&ConfinementConfig::default(), "test_sink", "topic")
+            .unwrap();
+        TemplatePartitioner::new(confined, "topic")
+    }
+
+    #[test]
+    fn template_partitioner_routes_rendered_value() {
+        let partitioner = make_partitioner("logs-{{ tenant }}");
+        let mut log = LogEvent::default();
+        log.insert(event_path!("tenant"), "acme");
+        assert_eq!(
+            partitioner.partition(&Event::Log(log)).unwrap(),
+            PartitionDecision::Route("logs-acme".to_owned())
+        );
+    }
+
+    #[test]
+    fn template_partitioner_discards_confined_value() {
+        let partitioner = make_partitioner("logs/{{ tenant }}");
+        let mut log = LogEvent::default();
+        log.insert(event_path!("tenant"), "../../etc");
+        assert_eq!(
+            partitioner.partition(&Event::Log(log)).unwrap(),
+            PartitionDecision::Discard
+        );
+    }
+
+    #[test]
+    fn template_partitioner_marks_missing_field_permanent() {
+        let partitioner = make_partitioner("logs-{{ missing }}");
+        let err = partitioner
+            .partition(&Event::Log(LogEvent::default()))
+            .unwrap_err();
+        assert!(matches!(err, PreparationError::Permanent(_)));
+    }
+}
