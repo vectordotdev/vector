@@ -276,7 +276,7 @@ impl AwsAuthentication {
 
         Ok(builder)
     }
-  
+
     /// Returns the provider for the credentials based on the authentication mechanism chosen.
     ///
     /// # Errors
