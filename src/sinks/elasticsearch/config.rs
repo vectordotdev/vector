@@ -132,6 +132,8 @@ pub struct ElasticsearchConfig {
 
     /// The name of the event key that should map to Elasticsearch’s [`_id` field][es_id].
     ///
+    /// The value must be a string or an integer. Events with any other type of value are sent without an ID.
+    ///
     /// By default, the `_id` field is not set, which allows Elasticsearch to set this
     /// automatically. Setting your own Elasticsearch IDs can [hinder performance][perf_doc].
     ///
