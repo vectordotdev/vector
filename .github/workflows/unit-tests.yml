@@ -129,7 +129,7 @@ jobs:
           if [[ -f target/nextest/default/junit.xml ]]; then
             mv target/nextest/default/junit.xml target/nextest/default/junit-default.xml
           fi
-          make test FEATURES="sinks-datadog_traces,typed-trace,tls-ring" SCOPE="-p vector --lib -E 'test(sinks::datadog::traces::)'"
+          make test FEATURES="sinks-datadog_traces,typed-trace,tls-ring" SCOPE="--lib -E 'package(=vector) & test(sinks::datadog::traces::)'"
         env:
           COVERAGE: ${{ inputs.coverage }}
 

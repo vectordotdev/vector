@@ -128,7 +128,7 @@ mod tests {
         use std::{sync::Mutex, time::Duration};
 
         use crate::{
-            event::typed_trace::{Span, SpanId, SpanKind, TraceEvent, TraceId},
+            event::typed_trace::{AttrValue, Span, SpanId, SpanKind, TraceEvent, TraceId},
             sinks::datadog::traces::{apm_stats::Aggregator, typed::group_typed_traces},
         };
 
@@ -140,30 +140,46 @@ mod tests {
         child.kind = SpanKind::Internal;
         child.parent_span_id = Some(root.span_id);
         *event.spans_mut() = vec![root, child];
-        let groups = group_typed_traces(
-            vec![event],
-            &mut crate::sinks::datadog::traces::typed::IssueLog,
-        );
-        let aggregator = Mutex::new(Aggregator::new("test-key".into()));
-        super::compute_typed_apm_stats(None, &aggregator, &groups);
-        let payloads = aggregator.lock().unwrap().flush(true);
-        let stats: Vec<_> = payloads
-            .iter()
-            .flat_map(|payload| &payload.stats)
-            .flat_map(|bucket| &bucket.stats)
-            .collect();
-        assert_eq!(stats.len(), 1);
-        assert_eq!(stats[0].service, "checkout");
-        assert_eq!(stats[0].name, "request");
-        assert_eq!(stats[0].hits, 1);
-        assert_eq!(stats[0].top_level_hits, 1);
-        assert_eq!(stats[0].duration, 1000);
-        assert_eq!(
-            groups[0].tracers[0].chunks[0].spans[0]
-                .metrics
-                .get("_top_level"),
-            Some(&1.0)
-        );
+        for (key, on_resource) in [
+            (None, false),
+            (Some("_top_level"), false),
+            (Some("_dd.top_level"), false),
+            (Some("_top_level"), true),
+            (Some("_dd.top_level"), true),
+        ] {
+            let mut event = event.clone();
+            if let Some(key) = key {
+                if on_resource {
+                    event.resource_mut().attributes.insert(key, AttrValue::Null);
+                } else {
+                    event.spans_mut()[0].attributes.insert(key, AttrValue::Null);
+                }
+            }
+            let groups = group_typed_traces(
+                vec![event],
+                &mut crate::sinks::datadog::traces::typed::IssueLog,
+            );
+            let aggregator = Mutex::new(Aggregator::new("test-key".into()));
+            super::compute_typed_apm_stats(None, &aggregator, &groups);
+            let payloads = aggregator.lock().unwrap().flush(true);
+            let stats: Vec<_> = payloads
+                .iter()
+                .flat_map(|payload| &payload.stats)
+                .flat_map(|bucket| &bucket.stats)
+                .collect();
+            assert_eq!(stats.len(), 1, "{key:?}, resource={on_resource}");
+            assert_eq!(stats[0].service, "checkout");
+            assert_eq!(stats[0].name, "request");
+            assert_eq!(stats[0].hits, 1);
+            assert_eq!(stats[0].top_level_hits, 1);
+            assert_eq!(stats[0].duration, 1000);
+            assert_eq!(
+                groups[0].tracers[0].chunks[0].spans[0]
+                    .metrics
+                    .get("_top_level"),
+                Some(&1.0)
+            );
+        }
     }
 
     #[test]

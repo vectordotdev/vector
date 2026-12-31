@@ -337,8 +337,10 @@ impl ChunkGroup {
                 if [keys::TOP_LEVEL_KEY, keys::TRACER_TOP_LEVEL_KEY]
                     .iter()
                     .any(|key| {
-                        source.attributes.get(key).is_some()
-                            || event.resource().attributes.get(key).is_some()
+                        [&source.attributes, &event.resource().attributes]
+                            .iter()
+                            .filter_map(|attributes| attributes.get(key))
+                            .any(|value| !matches!(value, AttrValue::Null))
                     })
                 {
                     continue;
@@ -533,7 +535,7 @@ fn normalize_tags(
 
 #[cfg(test)]
 mod tests {
-    use super::group_typed_traces;
+    use super::{group_typed_traces, keys};
     use crate::{
         event::typed_trace::{
             AttrValue, Attributes, DatadogAgentEnvelope, DatadogChunkContext, SamplingPriority,
@@ -591,6 +593,46 @@ mod tests {
         let chunks = &groups[0].tracers[0].chunks;
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[1].spans[0].metrics.get("_top_level"), Some(&1.0));
+    }
+
+    #[test]
+    fn null_top_level_markers_do_not_suppress_derivation() {
+        for key in [keys::TOP_LEVEL_KEY, keys::TRACER_TOP_LEVEL_KEY] {
+            for on_resource in [false, true] {
+                let mut child = span(2, "internal");
+                child.parent_span_id = Some(span_id(1));
+                let mut entry = span(3, "service-entry");
+                entry.parent_span_id = Some(span_id(1));
+                let mut events = vec![
+                    event(1, Some("api"), vec![span(1, "root"), child]),
+                    event(1, Some("db"), vec![entry]),
+                ];
+                for event in &mut events {
+                    if on_resource {
+                        event.resource_mut().attributes.insert(key, AttrValue::Null);
+                    } else {
+                        for span in event.spans_mut() {
+                            span.attributes.insert(key, AttrValue::Null);
+                        }
+                    }
+                }
+                let (groups, issues) = group(events);
+                let chunk = &groups[0].encode().tracer_payloads[0].chunks[0];
+                let markers: Vec<_> = chunk
+                    .spans
+                    .iter()
+                    .map(|span| span.metrics.get(keys::TOP_LEVEL_KEY).copied())
+                    .collect();
+                assert_eq!(
+                    markers,
+                    vec![Some(1.0), None, Some(1.0)],
+                    "{key}, resource={on_resource}"
+                );
+                assert!(chunk.spans.iter().all(|span| !span.meta.contains_key(key)));
+                assert_eq!(issues.malformed_attributes, 3);
+                assert_eq!(issues.unexpected.len(), 0);
+            }
+        }
     }
 
     #[test]
