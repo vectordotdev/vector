@@ -2227,7 +2227,7 @@ mod test {
             MetricKind::Absolute,
             MetricValue::Counter { value: 1.0 },
         )
-        .with_tags(Some(MetricTags(BTreeMap::from([(
+        .with_tags(Some(MetricTags::from_map(BTreeMap::from([(
             "shard".to_string(),
             TagValueSet::from(vec![
                 TagValue::from("a".to_string()),
@@ -2272,7 +2272,7 @@ mod test {
             MetricKind::Absolute,
             MetricValue::Counter { value: 1.0 },
         )
-        .with_tags(Some(MetricTags(tags)));
+        .with_tags(Some(MetricTags::from_map(tags)));
 
         let info = auto_mode_program_info();
         let target = VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Auto);
@@ -2442,7 +2442,7 @@ mod test {
             MetricKind::Absolute,
             MetricValue::Counter { value: 1.0 },
         )
-        .with_tags(Some(MetricTags(tags)));
+        .with_tags(Some(MetricTags::from_map(tags)));
 
         let info = auto_mode_program_info();
         let target = VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Auto);
@@ -2509,7 +2509,7 @@ mod test {
             MetricKind::Absolute,
             MetricValue::Counter { value: 1.0 },
         )
-        .with_tags(Some(MetricTags(BTreeMap::from([(
+        .with_tags(Some(MetricTags::from_map(BTreeMap::from([(
             "shard".to_string(),
             TagValueSet::from(vec![
                 TagValue::from("a".to_string()),
@@ -2554,7 +2554,7 @@ mod test {
             MetricKind::Absolute,
             MetricValue::Counter { value: 1.0 },
         )
-        .with_tags(Some(MetricTags(tags)));
+        .with_tags(Some(MetricTags::from_map(tags)));
 
         let info = auto_mode_program_info();
         let mut target = VrlTarget::new(Event::Metric(metric), &info, MetricTagMode::Auto);
@@ -2582,7 +2582,7 @@ mod test {
             MetricKind::Absolute,
             MetricValue::Counter { value: 1.0 },
         )
-        .with_tags(Some(MetricTags(BTreeMap::from([(
+        .with_tags(Some(MetricTags::from_map(BTreeMap::from([(
             "shard".to_string(),
             TagValueSet::from(vec![
                 TagValue::from("a".to_string()),

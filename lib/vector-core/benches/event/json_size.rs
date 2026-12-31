@@ -157,6 +157,13 @@ fn json_size(c: &mut Criterion) {
 /// A counter with 30 tags, as received from an OpenTelemetry source, whose size was already
 /// estimated once.
 fn measured_metric() -> Metric {
+    let metric = new_metric();
+    let _ = metric.estimated_json_encoded_size_of();
+    metric
+}
+
+/// A counter with 30 tags, as built by a source, whose size was never estimated.
+fn new_metric() -> Metric {
     let tags = (0..30)
         .map(|i| {
             (
@@ -165,15 +172,13 @@ fn measured_metric() -> Metric {
             )
         })
         .collect::<MetricTags>();
-    let metric = Metric::new(
+    Metric::new(
         "http.server.request.duration",
         MetricKind::Incremental,
         MetricValue::Counter { value: 1.0 },
     )
     .with_namespace(Some("otel"))
-    .with_tags(Some(tags));
-    let _ = metric.estimated_json_encoded_size_of();
-    metric
+    .with_tags(Some(tags))
 }
 
 fn metric_json_size(c: &mut Criterion) {
@@ -199,6 +204,54 @@ fn metric_json_size(c: &mut Criterion) {
                     received + metric.estimated_json_encoded_size_of().get(),
                     metric,
                 )
+            },
+            BatchSize::SmallInput,
+        );
+    });
+
+    // A processor that keeps only some tags: measured on input, then on output.
+    group.bench_function("boundary_retain_tags", |b| {
+        b.iter_batched(
+            || metric.clone(),
+            |mut metric| {
+                let received = metric.estimated_json_encoded_size_of().get();
+                if let Some(tags) = metric.tags_mut() {
+                    tags.retain(|key, _| key.ends_with('0'));
+                }
+                (
+                    received + metric.estimated_json_encoded_size_of().get(),
+                    metric,
+                )
+            },
+            BatchSize::SmallInput,
+        );
+    });
+
+    // A source measuring a metric it just built.
+    group.bench_function("new_metric", |b| {
+        b.iter_batched(
+            new_metric,
+            |metric| (metric.estimated_json_encoded_size_of().get(), metric),
+            BatchSize::SmallInput,
+        );
+    });
+
+    // A source building a metric, then measuring it. Tags may track their size while they are
+    // built, so this includes the cost of building them.
+    group.bench_function("build_and_measure", |b| {
+        b.iter_with_large_drop(|| {
+            let metric = new_metric();
+            (metric.estimated_json_encoded_size_of().get(), metric)
+        });
+    });
+
+    // A metric rebuilt from the parts of a measured one, as aggregations do.
+    group.bench_function("from_parts", |b| {
+        b.iter_batched(
+            || metric.clone().into_parts(),
+            |(series, data, metadata)| {
+                let metric = Metric::from_parts(series, data, metadata);
+                (metric.estimated_json_encoded_size_of().get(), metric)
             },
             BatchSize::SmallInput,
         );

@@ -3,16 +3,18 @@ use std::borrow::Borrow;
 use std::{
     borrow::Cow,
     cmp::Ordering,
-    collections::{BTreeMap, hash_map::DefaultHasher},
-    fmt::Display,
+    collections::{BTreeMap, btree_map::Entry, hash_map::DefaultHasher},
+    fmt::{self, Display},
     hash::{Hash, Hasher},
     mem,
+    sync::atomic::{self, AtomicUsize},
 };
 
 use indexmap::IndexSet;
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq};
 use vector_common::byte_size_of::ByteSizeOf;
-use vector_config::{Configurable, configurable_component};
+use vector_config::{Configurable, GenerateError, Metadata, ToValue};
+use vector_config_common::schema::{SchemaGenerator, SchemaObject};
 
 /// A single tag value, either a bare tag or a value.
 #[derive(Clone, Configurable, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -477,13 +479,139 @@ impl Serialize for TagValueSet {
 }
 
 /// Tags for a metric series.
-#[configurable_component]
-#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct MetricTags(pub(in crate::event) BTreeMap<String, TagValueSet>);
+///
+/// Serialized, and described in configuration schemas, as a plain map of tag name to values.
+#[derive(Clone, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct MetricTags {
+    map: BTreeMap<String, TagValueSet>,
+
+    /// Cached `allocated_bytes` of `map`. Every method that changes `map` updates or
+    /// invalidates it.
+    #[serde(skip)]
+    size: TagsSize,
+}
+
+// `Configurable` does not support `#[serde(transparent)]` with skipped fields, so it is
+// implemented by hand to describe the map alone.
+impl Configurable for MetricTags {
+    fn metadata() -> Metadata {
+        let mut metadata = BTreeMap::<String, TagValueSet>::metadata();
+        metadata.set_description("Tags for a metric series.");
+        metadata
+    }
+
+    fn validate_metadata(metadata: &Metadata) -> Result<(), GenerateError> {
+        BTreeMap::<String, TagValueSet>::validate_metadata(metadata)
+    }
+
+    fn generate_schema(
+        generator: &std::cell::RefCell<SchemaGenerator>,
+    ) -> Result<SchemaObject, GenerateError> {
+        BTreeMap::<String, TagValueSet>::generate_schema(generator)
+    }
+}
+
+impl ToValue for MetricTags {
+    fn to_value(&self) -> serde_json::Value {
+        self.map.to_value()
+    }
+}
+
+impl fmt::Debug for MetricTags {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("MetricTags").field(&self.map).finish()
+    }
+}
+
+/// The cached allocated size of a [`MetricTags`], stored as `size + 1` so that `0` means unknown.
+///
+/// The size is derived from the tags, so it never takes part in comparisons or hashing. New tags
+/// start with an unknown size, as measuring them once is cheaper than tracking their size while
+/// they are built. Once measured, changes update the size instead of invalidating it.
+///
+/// It is filled through `&self` when the size is first computed, possibly from several threads at
+/// once, but they all store the same value and writers hold `&mut`, so `Relaxed` is enough.
+struct TagsSize(AtomicUsize);
+
+impl TagsSize {
+    const fn unknown() -> Self {
+        Self(AtomicUsize::new(0))
+    }
+
+    fn load(&self) -> Option<usize> {
+        self.0.load(atomic::Ordering::Relaxed).checked_sub(1)
+    }
+
+    fn store(&self, size: usize) {
+        self.0.store(size + 1, atomic::Ordering::Relaxed);
+    }
+
+    fn is_known(&mut self) -> bool {
+        *self.0.get_mut() != 0
+    }
+
+    /// Applies `f` to the size, if it is known.
+    fn update(&mut self, f: impl FnOnce(usize) -> usize) {
+        let cached = self.0.get_mut();
+        if let Some(size) = cached.checked_sub(1) {
+            *cached = f(size) + 1;
+        }
+    }
+}
+
+impl Default for TagsSize {
+    fn default() -> Self {
+        Self::unknown()
+    }
+}
+
+impl Clone for TagsSize {
+    fn clone(&self) -> Self {
+        Self(AtomicUsize::new(self.0.load(atomic::Ordering::Relaxed)))
+    }
+}
+
+impl PartialEq for TagsSize {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for TagsSize {}
+
+impl PartialOrd for TagsSize {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TagsSize {
+    fn cmp(&self, _other: &Self) -> Ordering {
+        Ordering::Equal
+    }
+}
+
+impl Hash for TagsSize {
+    fn hash<H: Hasher>(&self, _state: &mut H) {}
+}
+
+/// The allocated size of one tag in a [`MetricTags`], as counted by `BTreeMap::allocated_bytes`.
+fn tag_size(name: &str, values: &TagValueSet) -> usize {
+    mem::size_of::<String>() + name.len() + values.size_of()
+}
 
 impl MetricTags {
+    /// Creates tags from a map, computing their size when it is first needed.
+    pub(in crate::event) fn from_map(map: BTreeMap<String, TagValueSet>) -> Self {
+        Self {
+            map,
+            size: TagsSize::unknown(),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.map.is_empty()
     }
 
     pub fn as_option(self) -> Option<Self> {
@@ -492,102 +620,151 @@ impl MetricTags {
 
     /// Iterates over all the tag value sets
     pub fn iter_sets(&self) -> impl Iterator<Item = (&str, &TagValueSet)> {
-        self.0.iter().map(|(key, value)| (key.as_str(), value))
+        self.map.iter().map(|(key, value)| (key.as_str(), value))
     }
 
     /// Iterates over all the tag value sets, consuming the tags.
     pub fn into_iter_sets(self) -> impl Iterator<Item = (String, TagValueSet)> {
-        self.0.into_iter()
+        self.map.into_iter()
     }
 
     /// Iterate over references to all values of each tag.
     pub fn iter_all(&self) -> impl Iterator<Item = (&str, TagValueRef<'_>)> {
-        self.0
+        self.map
             .iter()
             .flat_map(|(name, tags)| tags.iter().map(|tag| (name.as_ref(), tag)))
     }
 
     /// Iterate over references to a single value of each tag.
     pub fn iter_single(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.0
+        self.map
             .iter()
             .filter_map(|(name, tags)| tags.as_single().map(|tag| (name.as_ref(), tag)))
     }
 
     /// Iterate over all values of each tag.
     pub fn into_iter_all(self) -> impl Iterator<Item = (String, TagValue)> {
-        self.0
+        self.map
             .into_iter()
             .flat_map(|(name, tags)| tags.into_iter().map(move |tag| (name.clone(), tag)))
     }
 
     /// Iterate over a single value of each tag.
     pub fn into_iter_single(self) -> impl Iterator<Item = (String, String)> {
-        self.0
+        self.map
             .into_iter()
             .filter_map(|(name, tags)| tags.into_single().map(|tag| (name, tag)))
     }
 
     pub fn contains_key(&self, name: &str) -> bool {
-        self.0.contains_key(name)
+        self.map.contains_key(name)
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
-        self.0.get(name).and_then(TagValueSet::as_single)
+        self.map.get(name).and_then(TagValueSet::as_single)
     }
 
     /// Add a value to a tag. This does not replace any existing tags unless the value is a
     /// duplicate.
+    #[inline]
     pub fn insert(&mut self, name: String, value: impl Into<TagValue>) {
-        self.0.entry(name).or_default().insert(value.into());
+        if self.size.is_known() {
+            self.insert_sized(name, value.into());
+        } else {
+            self.map.entry(name).or_default().insert(value.into());
+        }
+    }
+
+    /// Kept out of line so that `insert` stays small for tags that were never measured, such as
+    /// those being built by a source.
+    #[inline(never)]
+    fn insert_sized(&mut self, name: String, value: TagValue) {
+        match self.map.entry(name) {
+            Entry::Vacant(entry) => {
+                let key_size = mem::size_of::<String>() + entry.key().len();
+                let values = entry.insert(TagValueSet::default());
+                values.insert(value);
+                let size = key_size + values.size_of();
+                self.size.update(|total| total + size);
+            }
+            Entry::Occupied(mut entry) => {
+                let before = entry.get().size_of();
+                entry.get_mut().insert(value);
+                let after = entry.get().size_of();
+                self.size.update(|total| total + after - before);
+            }
+        }
     }
 
     /// Replace all the values of a tag with a single value.
     pub fn replace(&mut self, name: String, value: impl Into<TagValue>) -> Option<String> {
-        self.0
-            .insert(name, TagValueSet::from([value.into()]))
+        self.insert_set(name, TagValueSet::from([value.into()]))
             .and_then(TagValueSet::into_single)
     }
 
     pub fn set_multi_value(&mut self, name: String, values: impl IntoIterator<Item = TagValue>) {
-        let x = TagValueSet::from_iter(values);
-        self.0.insert(name, x);
+        self.insert_set(name, TagValueSet::from_iter(values));
+    }
+
+    /// Sets all the values of a tag, returning the previous ones.
+    fn insert_set(&mut self, name: String, values: TagValueSet) -> Option<TagValueSet> {
+        if !self.size.is_known() {
+            return self.map.insert(name, values);
+        }
+        let size = tag_size(&name, &values);
+        let key_size = mem::size_of::<String>() + name.len();
+        let previous = self.map.insert(name, values);
+        let previous_size = previous.as_ref().map_or(0, |set| key_size + set.size_of());
+        self.size.update(|total| total + size - previous_size);
+        previous
     }
 
     pub fn remove(&mut self, name: &str) -> Option<String> {
-        self.0.remove(name).and_then(TagValueSet::into_single)
+        self.remove_set(name).and_then(TagValueSet::into_single)
     }
 
     /// Remove a tag and return its full [`TagValueSet`], preserving all values rather than reducing
     /// to a single string like [`Self::remove`].
     pub fn remove_set(&mut self, name: &str) -> Option<TagValueSet> {
-        self.0.remove(name)
+        let removed = self.map.remove(name)?;
+        if self.size.is_known() {
+            let size = tag_size(name, &removed);
+            self.size.update(|total| total - size);
+        }
+        Some(removed)
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &str> {
-        self.0.keys().map(String::as_str)
+        self.map.keys().map(String::as_str)
     }
 
     pub fn extend(&mut self, tags: impl IntoIterator<Item = (String, String)>) {
         for (key, value) in tags {
-            self.0
-                .entry(key)
-                .or_default()
-                .insert(TagValue::Value(value));
+            self.insert(key, TagValue::Value(value));
         }
     }
 
+    /// Keeps only the tags for which `f` returns `true`. `f` may also change the values it keeps.
     pub fn retain(&mut self, mut f: impl FnMut(&str, &mut TagValueSet) -> bool) {
-        self.0.retain(|key, tags| f(key.as_str(), tags));
+        // `f` can change any value, so recompute the size of the kept tags in the same pass.
+        let mut size = 0;
+        self.map.retain(|key, values| {
+            let keep = f(key.as_str(), values);
+            if keep {
+                size += tag_size(key, values);
+            }
+            keep
+        });
+        self.size.store(size);
     }
 
     /// Reduces all the tag values to their single value, discarding any for which that value would
     /// be null.
     pub(super) fn reduce_to_single(&mut self) {
-        self.0
-            .iter_mut()
-            .for_each(|(_, values)| values.reduce_to_simple());
-        self.retain(|_, values| !values.is_empty());
+        self.retain(|_, values| {
+            values.reduce_to_simple();
+            !values.is_empty()
+        });
     }
 }
 
@@ -611,31 +788,32 @@ impl<const N: usize> From<[(String, String); N]> for MetricTags {
 
 impl FromIterator<(String, String)> for MetricTags {
     fn from_iter<T: IntoIterator<Item = (String, String)>>(tags: T) -> Self {
-        let mut result = Self::default();
+        // New tags have an unknown size, so build the map directly.
+        let mut map = BTreeMap::<String, TagValueSet>::new();
         for (key, value) in tags {
-            result
-                .0
-                .entry(key)
-                .or_default()
-                .insert(TagValue::Value(value));
+            map.entry(key).or_default().insert(TagValue::Value(value));
         }
-        result
+        Self::from_map(map)
     }
 }
 
 impl FromIterator<(String, TagValue)> for MetricTags {
     fn from_iter<T: IntoIterator<Item = (String, TagValue)>>(tags: T) -> Self {
-        let mut result = Self::default();
+        let mut map = BTreeMap::<String, TagValueSet>::new();
         for (key, value) in tags {
-            result.0.entry(key).or_default().insert(value);
+            map.entry(key).or_default().insert(value);
         }
-        result
+        Self::from_map(map)
     }
 }
 
 impl ByteSizeOf for MetricTags {
     fn allocated_bytes(&self) -> usize {
-        self.0.allocated_bytes()
+        self.size.load().unwrap_or_else(|| {
+            let size = self.map.allocated_bytes();
+            self.size.store(size);
+            size
+        })
     }
 }
 
@@ -661,11 +839,11 @@ mod test_support {
 
     impl Arbitrary for MetricTags {
         fn arbitrary(g: &mut Gen) -> Self {
-            Self(BTreeMap::arbitrary(g))
+            Self::from_map(BTreeMap::arbitrary(g))
         }
 
         fn shrink(&self) -> Box<dyn Iterator<Item = Self>> {
-            Box::new(self.0.shrink().map(Self))
+            Box::new(self.map.shrink().map(Self::from_map))
         }
     }
 }
@@ -969,5 +1147,119 @@ mod tests {
                 assert_eq!(set.as_single(), addition.as_option());
             }
         }
+    }
+
+    /// Whether the cached size is known and matches a fresh computation.
+    fn assert_size_cached(tags: &MetricTags, context: &str) {
+        assert_eq!(
+            tags.size.load(),
+            Some(tags.map.allocated_bytes()),
+            "wrong cached size after `{context}`"
+        );
+    }
+
+    #[test]
+    fn new_tags_are_measured_once() {
+        let tags = make_tags(&[("a", "1"), ("b", "2"), ("a", "3")]);
+        assert_eq!(tags.size.load(), None);
+        assert_eq!(tags.allocated_bytes(), tags.map.allocated_bytes());
+        assert_size_cached(&tags, "allocated_bytes");
+    }
+
+    #[test]
+    fn tags_size_is_kept_up_to_date_by_mutations() {
+        #[allow(clippy::type_complexity)]
+        let mutations: Vec<(&str, Box<dyn Fn(&mut MetricTags)>)> = vec![
+            ("insert_new", Box::new(|t| t.insert("new".into(), "value"))),
+            (
+                "insert_existing",
+                Box::new(|t| t.insert("a".into(), "another")),
+            ),
+            ("insert_duplicate", Box::new(|t| t.insert("a".into(), "1"))),
+            (
+                "insert_bare",
+                Box::new(|t| t.insert("a".into(), TagValue::Bare)),
+            ),
+            (
+                "replace_new",
+                Box::new(|t| _ = t.replace("new".into(), "value")),
+            ),
+            (
+                "replace_existing",
+                Box::new(|t| _ = t.replace("a".into(), "longer value")),
+            ),
+            (
+                "set_multi_value",
+                Box::new(|t| t.set_multi_value("b".into(), [TagValue::from("x"), TagValue::Bare])),
+            ),
+            ("remove", Box::new(|t| _ = t.remove("a"))),
+            ("remove_missing", Box::new(|t| _ = t.remove("missing"))),
+            ("remove_set", Box::new(|t| _ = t.remove_set("c"))),
+            (
+                "extend",
+                Box::new(|t| t.extend([("a".into(), "4".into()), ("d".into(), "5".into())])),
+            ),
+            ("retain", Box::new(|t| t.retain(|key, _| key != "b"))),
+            (
+                "retain_mutating",
+                Box::new(|t| {
+                    t.retain(|_, values| {
+                        values.insert(TagValue::from("added"));
+                        true
+                    });
+                }),
+            ),
+            ("reduce_to_single", Box::new(MetricTags::reduce_to_single)),
+        ];
+
+        for (name, mutate) in mutations {
+            let mut tags = make_tags(&[("a", "1"), ("b", "2"), ("c", "3")]);
+            tags.insert("c".into(), TagValue::Bare);
+            // Measure once, so that mutations update the cached size.
+            _ = tags.allocated_bytes();
+            mutate(&mut tags);
+            assert_size_cached(&tags, name);
+        }
+    }
+
+    #[test]
+    fn tags_of_unknown_size_are_measured_on_demand() {
+        let mut tags = MetricTags::from_map(make_tags(&[("a", "1"), ("b", "2")]).map);
+        assert_eq!(tags.size.load(), None);
+
+        // Mutations keep the size unknown rather than guessing it.
+        tags.insert("c".into(), "3");
+        assert_eq!(tags.size.load(), None);
+
+        assert_eq!(tags.allocated_bytes(), tags.map.allocated_bytes());
+        assert_size_cached(&tags, "allocated_bytes");
+    }
+
+    #[test]
+    fn tags_size_does_not_affect_equality_or_hashing() {
+        let measured = make_tags(&[("a", "1"), ("b", "2")]);
+        _ = measured.allocated_bytes();
+        let unmeasured = MetricTags::from_map(measured.map.clone());
+        assert_ne!(measured.size.load(), unmeasured.size.load());
+
+        let hash = |tags: &MetricTags| {
+            let mut hasher = DefaultHasher::new();
+            tags.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(measured, unmeasured);
+        assert_eq!(measured.cmp(&unmeasured), Ordering::Equal);
+        assert_eq!(hash(&measured), hash(&unmeasured));
+    }
+
+    #[test]
+    fn tags_serialize_as_a_plain_map() {
+        let tags = make_tags(&[("a", "1"), ("b", "2")]);
+        let encoded = serde_json::to_value(&tags).unwrap();
+        assert_eq!(encoded, json!({"a": "1", "b": "2"}));
+
+        let decoded: MetricTags = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, tags);
+        assert_eq!(decoded.allocated_bytes(), tags.map.allocated_bytes());
     }
 }

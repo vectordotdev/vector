@@ -106,7 +106,7 @@ impl FromLua for TagValueSet {
 
 impl FromLua for MetricTags {
     fn from_lua(value: LuaValue, lua: &Lua) -> LuaResult<Self> {
-        Ok(Self(BTreeMap::from_lua(value, lua)?))
+        Ok(Self::from_map(BTreeMap::from_lua(value, lua)?))
     }
 }
 
@@ -114,7 +114,7 @@ impl IntoLua for LuaMetricTags {
     fn into_lua(self, lua: &Lua) -> LuaResult<LuaValue> {
         match self.tag_mode {
             MetricTagMode::Full => Ok(LuaValue::Table(lua.create_table_from(
-                self.tags.0.into_iter().map(|(key, value)| {
+                self.tags.into_iter_sets().map(|(key, value)| {
                     let value: Vec<_> = value
                         .into_iter()
                         .filter_map(|tag_value| tag_value.into_option().into_lua(lua).ok())
@@ -445,7 +445,7 @@ mod test {
             MetricKind::Incremental,
             MetricValue::Counter { value: 1.0 },
         )
-        .with_tags(Some(MetricTags(BTreeMap::from([(
+        .with_tags(Some(MetricTags::from_map(BTreeMap::from([(
             "example tag".to_string(),
             TagValueSet::from(vec![
                 TagValue::from("a".to_string()),
@@ -755,7 +755,7 @@ mod test {
             MetricValue::Counter { value: 1.0 },
         )
         .with_namespace(Some("example_namespace"))
-        .with_tags(Some(MetricTags(BTreeMap::from([(
+        .with_tags(Some(MetricTags::from_map(BTreeMap::from([(
             "example tag".to_string(),
             TagValueSet::from(vec![
                 TagValue::from("a".to_string()),
