@@ -2,12 +2,11 @@ use std::{
     fmt,
     num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
-    slice,
 };
 
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser::SerializeMap as _};
 use snafu::{ResultExt, Snafu};
-use tracing::{Span, warn};
+use tracing::Span;
 use vector_common::{config::ComponentKey, finalization::Finalizable};
 use vector_config::configurable_component;
 
@@ -26,31 +25,40 @@ pub enum BufferBuildError {
     RequiresDataDir,
     #[snafu(display("error occurred when building buffer: {}", source))]
     FailedToBuildTopology { source: TopologyError },
-    #[snafu(display("`max_events` must be greater than zero"))]
-    InvalidMaxEvents,
 }
 
 #[derive(Deserialize, Serialize)]
-enum BufferTypeKind {
+enum BufferConfigKind {
     #[serde(rename = "memory")]
     Memory,
     #[serde(rename = "disk")]
     DiskV2,
+    #[serde(rename = "overflow")]
+    Overflow,
 }
 
-const ALL_FIELDS: [&str; 4] = ["type", "max_events", "max_size", "when_full"];
+const ALL_FIELDS: [&str; 6] = [
+    "type",
+    "max_events",
+    "max_size",
+    "when_full",
+    "memory",
+    "disk",
+];
 
-struct BufferTypeVisitor;
+struct BufferConfigVisitor;
 
-impl BufferTypeVisitor {
-    fn visit_map_impl<'de, A>(mut map: A) -> Result<BufferType, A::Error>
+impl BufferConfigVisitor {
+    fn visit_map_impl<'de, A>(mut map: A) -> Result<BufferConfig, A::Error>
     where
         A: de::MapAccess<'de>,
     {
-        let mut kind: Option<BufferTypeKind> = None;
+        let mut kind: Option<BufferConfigKind> = None;
         let mut max_events: Option<NonZeroUsize> = None;
         let mut max_size: Option<NonZeroU64> = None;
         let mut when_full: Option<WhenFull> = None;
+        let mut memory: Option<MemoryBufferSize> = None;
+        let mut disk: Option<DiskBufferSize> = None;
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
                 "type" => {
@@ -77,51 +85,65 @@ impl BufferTypeVisitor {
                     }
                     when_full = Some(map.next_value()?);
                 }
+                "memory" => {
+                    if memory.is_some() {
+                        return Err(de::Error::duplicate_field("memory"));
+                    }
+                    memory = Some(map.next_value()?);
+                }
+                "disk" => {
+                    if disk.is_some() {
+                        return Err(de::Error::duplicate_field("disk"));
+                    }
+                    disk = Some(map.next_value()?);
+                }
                 other => {
                     return Err(de::Error::unknown_field(other, &ALL_FIELDS));
                 }
             }
         }
-        let kind = kind.unwrap_or(BufferTypeKind::Memory);
+        let kind = kind.unwrap_or(BufferConfigKind::Memory);
         let when_full = when_full.unwrap_or_default();
-        match kind {
-            BufferTypeKind::Memory => {
-                let size = match (max_events, max_size) {
-                    (Some(_), Some(_)) => {
-                        return Err(de::Error::unknown_field(
-                            "max_events",
-                            &["type", "max_size", "when_full"],
-                        ));
-                    }
-                    (_, Some(max_size)) => {
-                        if let Ok(bounded_max_bytes) = usize::try_from(max_size.get()) {
-                            MemoryBufferSize::MaxSize(NonZeroUsize::new(bounded_max_bytes).unwrap())
-                        } else {
-                            return Err(de::Error::invalid_value(
-                                de::Unexpected::Unsigned(max_size.into()),
-                                &format!(
-                                    "Value for max_bytes must be a positive integer <= {}",
-                                    usize::MAX
-                                )
-                                .as_str(),
-                            ));
-                        }
-                    }
-                    _ => MemoryBufferSize::MaxEvents(
-                        max_events.unwrap_or_else(memory_buffer_default_max_events),
-                    ),
-                };
-                Ok(BufferType::Memory { size, when_full })
+        if !matches!(kind, BufferConfigKind::Overflow) {
+            if memory.is_some() {
+                return Err(de::Error::unknown_field(
+                    "memory",
+                    &["type", "max_events", "max_size", "when_full"],
+                ));
             }
-            BufferTypeKind::DiskV2 => {
+            if disk.is_some() {
+                return Err(de::Error::unknown_field(
+                    "disk",
+                    &["type", "max_events", "max_size", "when_full"],
+                ));
+            }
+        }
+        match kind {
+            BufferConfigKind::Memory => {
+                let size = parse_memory_size(max_events, max_size)?;
+                Ok(BufferConfig::Memory { size, when_full })
+            }
+            BufferConfigKind::DiskV2 => {
                 if max_events.is_some() {
                     return Err(de::Error::unknown_field(
                         "max_events",
                         &["type", "max_size", "when_full"],
                     ));
                 }
-                Ok(BufferType::DiskV2 {
+                Ok(BufferConfig::DiskV2 {
                     max_size: max_size.ok_or_else(|| de::Error::missing_field("max_size"))?,
+                    when_full,
+                })
+            }
+            BufferConfigKind::Overflow => {
+                if max_events.is_some() || max_size.is_some() {
+                    return Err(de::Error::custom(
+                        "overflow buffer limits must be configured in `memory` and `disk`",
+                    ));
+                }
+                Ok(BufferConfig::Overflow {
+                    memory: memory.ok_or_else(|| de::Error::missing_field("memory"))?,
+                    disk: disk.ok_or_else(|| de::Error::missing_field("disk"))?,
                     when_full,
                 })
             }
@@ -129,27 +151,27 @@ impl BufferTypeVisitor {
     }
 }
 
-impl<'de> de::Visitor<'de> for BufferTypeVisitor {
-    type Value = BufferType;
+impl<'de> de::Visitor<'de> for BufferConfigVisitor {
+    type Value = BufferConfig;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        formatter.write_str("enum BufferType")
+        formatter.write_str("a buffer object with type `memory`, `disk`, or `overflow`; buffer lists are no longer supported")
     }
 
     fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
     where
         A: de::MapAccess<'de>,
     {
-        BufferTypeVisitor::visit_map_impl(map)
+        BufferConfigVisitor::visit_map_impl(map)
     }
 }
 
-impl<'de> Deserialize<'de> for BufferType {
-    fn deserialize<D>(deserializer: D) -> Result<BufferType, D::Error>
+impl<'de> Deserialize<'de> for BufferConfig {
+    fn deserialize<D>(deserializer: D) -> Result<BufferConfig, D::Error>
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_map(BufferTypeVisitor)
+        deserializer.deserialize_any(BufferConfigVisitor)
     }
 }
 
@@ -207,10 +229,8 @@ impl DiskUsage {
 pub enum MemoryBufferSize {
     // Try max_size before the default max_events form so an explicit byte limit is coerced.
     // Doc string is duplicated here as a workaround due to a name collision with the `max_size`
-    // field with the DiskV2 variant of `BufferType`.
+    // field with the DiskV2 variant of `BufferConfig`.
     /// The maximum allowed amount of allocated memory the buffer can hold.
-    ///
-    /// If `type = "disk"` then must be at least ~256 megabytes (268435488 bytes).
     MaxSize(#[configurable(metadata(docs::type_unit = "bytes"))] NonZeroUsize),
 
     /// The maximum number of events allowed in the buffer.
@@ -218,18 +238,87 @@ pub enum MemoryBufferSize {
     MaxEvents(#[serde(default = "memory_buffer_default_max_events")] NonZeroUsize),
 }
 
-/// A specific type of buffer stage.
-#[configurable_component(no_deser)]
+// Nested YAML enums otherwise serialize as tags (for example, `!max_events 500`).
+fn serialize_memory_size<S: Serializer>(
+    size: &MemoryBufferSize,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut map = serializer.serialize_map(Some(1))?;
+    match size {
+        MemoryBufferSize::MaxSize(value) => map.serialize_entry("max_size", value)?,
+        MemoryBufferSize::MaxEvents(value) => map.serialize_entry("max_events", value)?,
+    }
+    map.end()
+}
+
+impl<'de> Deserialize<'de> for MemoryBufferSize {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Limits {
+            max_events: Option<NonZeroUsize>,
+            max_size: Option<NonZeroU64>,
+        }
+        let limits = Limits::deserialize(deserializer)?;
+        parse_memory_size(limits.max_events, limits.max_size)
+    }
+}
+
+fn parse_memory_size<E: de::Error>(
+    max_events: Option<NonZeroUsize>,
+    max_size: Option<NonZeroU64>,
+) -> Result<MemoryBufferSize, E> {
+    match (max_events, max_size) {
+        (Some(_), Some(_)) => Err(E::custom(
+            "only one of `max_events` and `max_size` can be configured for memory",
+        )),
+        (_, Some(max_size)) => usize::try_from(max_size.get())
+            .map(|size| {
+                MemoryBufferSize::MaxSize(NonZeroUsize::new(size).expect("size is nonzero"))
+            })
+            .map_err(|_| E::custom(format!("`max_size` must be <= {}", usize::MAX))),
+        (max_events, None) => Ok(MemoryBufferSize::MaxEvents(
+            max_events.unwrap_or_else(memory_buffer_default_max_events),
+        )),
+    }
+}
+
+/// The capacity of the disk portion of an overflow buffer.
+#[configurable_component]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DiskBufferSize {
+    /// The maximum size of the buffer on disk.
+    ///
+    /// Must be at least ~256 megabytes (268435488 bytes).
+    #[configurable(
+        validation(range(min = 268435488)),
+        metadata(docs::type_unit = "bytes")
+    )]
+    pub max_size: NonZeroU64,
+}
+
+/// Configures the buffering behavior for a sink.
+///
+/// Use a memory buffer, a disk buffer, or a memory buffer that overflows to disk.
+#[configurable_component(no_deser)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", tag = "type")]
-#[configurable(metadata(docs::enum_tag_description = "The type of buffer to use."))]
-pub enum BufferType {
+#[configurable(
+    title = "Configures the buffering behavior for this sink.",
+    metadata(docs::enum_tag_description = "The type of buffer to use."),
+    description = "Use a memory buffer, a disk buffer, or a memory buffer that overflows to disk. See the [Buffering Model](/docs/architecture/buffering-model/) for details."
+)]
+pub enum BufferConfig {
     /// A buffer stage backed by an in-memory channel provided by `tokio`.
     ///
     /// This is more performant, but less durable. Data will be lost if Vector is restarted
     /// forcefully or crashes.
     #[configurable(title = "Events are buffered in memory.")]
-    // BufferTypeVisitor defaults a missing type to memory.
+    // BufferConfigVisitor defaults a missing type to memory.
     #[configurable(metadata(serde::optional_tag = "type"))]
     Memory {
         /// The terms around how to express buffering limits, can be in size or `bytes_size`.
@@ -261,9 +350,26 @@ pub enum BufferType {
         #[serde(default)]
         when_full: WhenFull,
     },
+
+    /// Buffers in memory and writes to disk when memory is full.
+    ///
+    /// Both buffers are read concurrently, so event ordering is not guaranteed.
+    #[configurable(title = "Events are buffered in memory and overflow to disk.")]
+    Overflow {
+        /// The capacity of the memory buffer.
+        #[serde(serialize_with = "serialize_memory_size")]
+        memory: MemoryBufferSize,
+
+        /// The capacity of the disk buffer.
+        disk: DiskBufferSize,
+
+        /// Behavior when the disk buffer is full.
+        #[serde(default)]
+        when_full: WhenFull,
+    },
 }
 
-impl BufferType {
+impl BufferConfig {
     /// Gets the metadata around disk usage by the buffer, if supported.
     ///
     /// For buffer types that write to disk, `Some(value)` is returned with their usage metadata,
@@ -292,7 +398,11 @@ impl BufferType {
             None => None,
             Some(global_data_dir) => match self {
                 Self::Memory { .. } => None,
-                Self::DiskV2 { max_size, .. } => {
+                Self::DiskV2 { max_size, .. }
+                | Self::Overflow {
+                    disk: DiskBufferSize { max_size },
+                    ..
+                } => {
                     let data_dir = crate::variants::disk_v2::get_disk_v2_data_dir_path(
                         &global_data_dir,
                         id.id(),
@@ -304,127 +414,27 @@ impl BufferType {
         }
     }
 
-    /// Adds this buffer type as a stage to an existing [`TopologyBuilder`].
-    ///
-    /// # Errors
-    ///
-    /// If a required parameter is missing, or if there is an error building the topology itself, an
-    /// error variant will be returned describing the error
-    pub fn add_to_builder<T>(
-        &self,
-        builder: &mut TopologyBuilder<T>,
-        data_dir: Option<PathBuf>,
-        id: String,
-    ) -> Result<(), BufferBuildError>
-    where
-        T: Bufferable + Clone + Finalizable,
-    {
-        match *self {
-            BufferType::Memory { size, when_full } => {
-                builder.stage(MemoryBuffer::new(size), when_full);
-            }
-            BufferType::DiskV2 {
-                when_full,
-                max_size,
-            } => {
-                let data_dir = data_dir.ok_or(BufferBuildError::RequiresDataDir)?;
-                builder.stage(DiskV2Buffer::new(id, data_dir, max_size), when_full);
-            }
-        }
-
-        Ok(())
-    }
-}
-
-/// Buffer configuration.
-///
-/// Buffers are compromised of stages(*) that form a buffer _topology_, with input items being
-/// subject to configurable behavior when each stage reaches configured limits.  Buffers are
-/// configured for sinks, where backpressure from the sink can be handled by the buffer.  This
-/// allows absorbing temporary load, or potentially adding write-ahead-log behavior to a sink to
-/// increase the durability of a given Vector pipeline.
-///
-/// While we use the term "buffer topology" here, a buffer topology is referred to by the more
-/// common "buffer" or "buffers" shorthand.  This is related to buffers originally being a single
-/// component, where you could only choose which buffer type to use.  As we expand buffer
-/// functionality to allow chaining buffers together, you'll see "buffer topology" used in internal
-/// documentation to correctly reflect the internal structure.
-///
-// TODO: We need to limit chained buffers to only allowing a single copy of each buffer type to be
-// defined, otherwise, for example, two instances of the same disk buffer type in a single chained
-// buffer topology would try to both open the same buffer files on disk, which wouldn't work or
-// would go horribly wrong.
-#[configurable_component]
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[serde(untagged)]
-#[configurable(
-    title = "Configures the buffering behavior for this sink.",
-    description = r#"More information about the individual buffer types, and buffer behavior, can be found in the
-[Buffering Model][buffering_model] section.
-
-[buffering_model]: /docs/architecture/buffering-model/"#
-)]
-pub enum BufferConfig {
-    /// A single stage buffer topology.
-    Single(BufferType),
-
-    /// A chained buffer topology.
-    Chained(Vec<BufferType>),
-}
-
-impl Default for BufferConfig {
-    fn default() -> Self {
-        Self::Single(BufferType::Memory {
-            size: MemoryBufferSize::MaxEvents(memory_buffer_default_max_events()),
-            when_full: WhenFull::default(),
-        })
-    }
-}
-
-impl BufferConfig {
-    /// Returns true if any stage in this buffer configuration uses disk-based storage.
+    /// Returns whether this buffer uses disk storage.
     #[must_use]
     pub fn has_disk_stage(&self) -> bool {
-        self.stages()
-            .iter()
-            .any(|stage| matches!(stage, BufferType::DiskV2 { .. }))
+        !matches!(self, Self::Memory { .. })
     }
 
-    /// Gets all of the configured stages for this buffer.
+    /// The buffer type used for instrumentation.
     #[must_use]
-    pub fn stages(&self) -> &[BufferType] {
+    pub fn type_name(&self) -> &'static str {
         match self {
-            Self::Single(stage) => slice::from_ref(stage),
-            Self::Chained(stages) => stages.as_slice(),
+            Self::Memory { .. } => "memory",
+            Self::DiskV2 { .. } => "disk",
+            Self::Overflow { .. } => "overflow",
         }
     }
 
-    fn has_nonstandard_overflow(&self) -> bool {
-        let stages = self.stages();
-        let overflows = stages.iter().any(|stage| match stage {
-            BufferType::Memory { when_full, .. } | BufferType::DiskV2 { when_full, .. } => {
-                *when_full == WhenFull::Overflow
-            }
-        });
-        overflows
-            && !matches!(
-                stages,
-                [BufferType::Memory { .. }, BufferType::DiskV2 { .. }]
-            )
-    }
-
-    /// Builds the buffer components represented by this configuration.
-    ///
-    /// The caller gets back a `Sink` and `Stream` implementation that represent a way to push items
-    /// into the buffer, as well as pop items out of the buffer, respectively.
+    /// Builds the buffer sender and receiver.
     ///
     /// # Errors
     ///
-    /// If the buffer is configured with anything other than a single stage, an error variant will
-    /// be thrown.
-    ///
-    /// If a disk buffer stage is configured and the data directory provided is `None`, an error
-    /// variant will be thrown.
+    /// Returns an error if disk storage requires a missing data directory or a buffer cannot be opened.
     pub async fn build<T>(
         &self,
         data_dir: Option<PathBuf>,
@@ -434,209 +444,216 @@ impl BufferConfig {
     where
         T: Bufferable + Clone + Finalizable,
     {
-        if self.has_nonstandard_overflow() {
-            warn!(
-                %buffer_id,
-                stage_count = self.stages().len(),
-                "This buffer layout is deprecated. The only supported layout is memory -> disk. \
-                 Please refer to this github discussion for more information: \
-                 https://github.com/vectordotdev/vector/discussions/27607"
-            );
+        match *self {
+            Self::Memory { size, when_full } => {
+                TopologyBuilder::new(MemoryBuffer::new(size), when_full)
+                    .build(buffer_id, span)
+                    .await
+            }
+            Self::DiskV2 {
+                max_size,
+                when_full,
+            } => {
+                let data_dir = data_dir.ok_or(BufferBuildError::RequiresDataDir)?;
+                TopologyBuilder::new(
+                    DiskV2Buffer::new(buffer_id.clone(), data_dir, max_size),
+                    when_full,
+                )
+                .build(buffer_id, span)
+                .await
+            }
+            Self::Overflow {
+                memory,
+                disk,
+                when_full,
+            } => {
+                let data_dir = data_dir.ok_or(BufferBuildError::RequiresDataDir)?;
+                crate::topology::overflow::build(
+                    memory,
+                    DiskV2Buffer::new(buffer_id.clone(), data_dir, disk.max_size),
+                    when_full,
+                    buffer_id,
+                    span,
+                )
+                .await
+            }
         }
+        .context(FailedToBuildTopologySnafu)
+    }
+}
 
-        let mut builder = TopologyBuilder::default();
-
-        for stage in self.stages() {
-            stage.add_to_builder(&mut builder, data_dir.clone(), buffer_id.clone())?;
+impl Default for BufferConfig {
+    fn default() -> Self {
+        Self::Memory {
+            size: MemoryBufferSize::MaxEvents(memory_buffer_default_max_events()),
+            when_full: WhenFull::default(),
         }
-
-        builder
-            .build(buffer_id, span)
-            .await
-            .context(FailedToBuildTopologySnafu)
     }
 }
 
 #[cfg(test)]
-mod test {
+mod tests {
     use std::num::{NonZeroU64, NonZeroUsize};
 
-    use crate::{BufferConfig, BufferType, MemoryBufferSize, WhenFull};
+    use tracing::Span;
+    use vector_common::config::ComponentKey;
 
-    fn check_single_stage(source: &str, expected: BufferType) {
-        let config: BufferConfig = serde_yaml::from_str(source).unwrap();
-        assert_eq!(config.stages().len(), 1);
-        let actual = config.stages().first().unwrap();
-        assert_eq!(actual, &expected);
-    }
+    use super::{BufferBuildError, BufferConfig, DiskBufferSize, MemoryBufferSize};
+    use crate::{WhenFull, test::SizedRecord};
 
-    fn check_multiple_stages(source: &str, expected_stages: &[BufferType]) {
-        let config: BufferConfig = serde_yaml::from_str(source).unwrap();
-        assert_eq!(config.stages().len(), expected_stages.len());
-        for (actual, expected) in config.stages().iter().zip(expected_stages) {
-            assert_eq!(actual, expected);
-        }
+    fn parse(source: &str) -> BufferConfig {
+        serde_yaml::from_str(source).unwrap()
     }
 
     #[test]
-    fn nonstandard_overflow_topologies() {
-        let memory = |when_full| BufferType::Memory {
-            size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(100).unwrap()),
-            when_full,
-        };
-        let disk = |when_full| BufferType::DiskV2 {
-            max_size: NonZeroU64::new(268_435_488).unwrap(),
-            when_full,
-        };
-        let memory_overflow = memory(WhenFull::Overflow);
-        let memory_block = memory(WhenFull::Block);
-        let disk_overflow = disk(WhenFull::Overflow);
-        let disk_block = disk(WhenFull::Block);
-
-        assert!(!BufferConfig::Single(memory_block).has_nonstandard_overflow());
-        assert!(!BufferConfig::Single(disk_block).has_nonstandard_overflow());
-        assert!(BufferConfig::Single(memory_overflow).has_nonstandard_overflow());
-
-        for (stages, expected) in [
-            (vec![memory_overflow, disk_block], false),
-            (vec![memory_overflow, disk(WhenFull::DropNewest)], false),
-            (vec![memory_overflow, memory_block], true),
-            (vec![disk_overflow, memory_block], true),
-            (vec![disk_overflow, disk_block], true),
-            (vec![memory_overflow, memory_overflow, disk_block], true),
-        ] {
-            let config = BufferConfig::Chained(stages);
-            assert_eq!(config.has_nonstandard_overflow(), expected, "{config:?}");
-        }
-    }
-
-    const BUFFER_CONFIG_NO_MATCH_ERR: &str =
-        "data did not match any variant of untagged enum BufferConfig";
-
-    #[test]
-    fn parse_empty() {
-        let source = "";
-        let error = serde_yaml::from_str::<BufferConfig>(source).unwrap_err();
-        assert_eq!(error.to_string(), BUFFER_CONFIG_NO_MATCH_ERR);
-    }
-
-    #[test]
-    fn parse_only_invalid_keys() {
-        let source = "foo: 314";
-        let error = serde_yaml::from_str::<BufferConfig>(source).unwrap_err();
-        assert_eq!(error.to_string(), BUFFER_CONFIG_NO_MATCH_ERR);
-    }
-
-    #[test]
-    fn parse_partial_invalid_keys() {
-        let source = r"max_size: 100
-max_events: 42
-";
-        let error = serde_yaml::from_str::<BufferConfig>(source).unwrap_err();
-        assert_eq!(error.to_string(), BUFFER_CONFIG_NO_MATCH_ERR);
-    }
-
-    #[test]
-    fn parse_without_type_tag() {
-        check_single_stage(
-            r"
-          max_events: 100
-          ",
-            BufferType::Memory {
+    fn single_buffer_defaults_and_limits_are_preserved() {
+        assert_eq!(parse("{}"), BufferConfig::default());
+        assert_eq!(parse("type: memory"), BufferConfig::default());
+        assert_eq!(
+            parse("max_events: 100"),
+            BufferConfig::Memory {
                 size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(100).unwrap()),
                 when_full: WhenFull::Block,
-            },
+            }
         );
-    }
-
-    #[test]
-    fn parse_memory_with_byte_size_option() {
-        check_single_stage(
-            r"
-        max_size: 4096
-        ",
-            BufferType::Memory {
+        assert_eq!(
+            parse("max_size: 4096\nwhen_full: drop_newest"),
+            BufferConfig::Memory {
                 size: MemoryBufferSize::MaxSize(NonZeroUsize::new(4096).unwrap()),
-                when_full: WhenFull::Block,
-            },
-        );
-    }
-
-    #[test]
-    fn parse_multiple_stages() {
-        check_multiple_stages(
-            r"
-          - max_events: 42
-          - max_events: 100
-            when_full: drop_newest
-          ",
-            &[
-                BufferType::Memory {
-                    size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(42).unwrap()),
-                    when_full: WhenFull::Block,
-                },
-                BufferType::Memory {
-                    size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(100).unwrap()),
-                    when_full: WhenFull::DropNewest,
-                },
-            ],
-        );
-    }
-
-    #[test]
-    fn ensure_field_defaults_for_all_types() {
-        check_single_stage(
-            r"
-          type: memory
-          ",
-            BufferType::Memory {
-                size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(500).unwrap()),
-                when_full: WhenFull::Block,
-            },
-        );
-
-        check_single_stage(
-            r"
-          type: memory
-          max_events: 100
-          ",
-            BufferType::Memory {
-                size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(100).unwrap()),
-                when_full: WhenFull::Block,
-            },
-        );
-
-        check_single_stage(
-            r"
-          type: memory
-          when_full: drop_newest
-          ",
-            BufferType::Memory {
-                size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(500).unwrap()),
                 when_full: WhenFull::DropNewest,
-            },
+            }
         );
-
-        check_single_stage(
-            r"
-          type: memory
-          when_full: overflow
-          ",
-            BufferType::Memory {
-                size: MemoryBufferSize::MaxEvents(NonZeroUsize::new(500).unwrap()),
-                when_full: WhenFull::Overflow,
-            },
-        );
-
-        check_single_stage(
-            r"
-          type: disk
-          max_size: 1024
-          ",
-            BufferType::DiskV2 {
-                max_size: NonZeroU64::new(1024).unwrap(),
+        assert_eq!(
+            parse("type: disk\nmax_size: 268435488"),
+            BufferConfig::DiskV2 {
+                max_size: NonZeroU64::new(268_435_488).unwrap(),
                 when_full: WhenFull::Block,
-            },
+            }
         );
+    }
+
+    #[test]
+    fn overflow_defaults_and_roundtrip() {
+        for (limits, size) in [
+            (
+                "{}",
+                MemoryBufferSize::MaxEvents(NonZeroUsize::new(500).unwrap()),
+            ),
+            (
+                "{ max_events: 100 }",
+                MemoryBufferSize::MaxEvents(NonZeroUsize::new(100).unwrap()),
+            ),
+            (
+                "{ max_size: 4096 }",
+                MemoryBufferSize::MaxSize(NonZeroUsize::new(4096).unwrap()),
+            ),
+        ] {
+            for policy in ["block", "drop_newest"] {
+                let config = parse(&format!(
+                    "type: overflow\nmemory: {limits}\ndisk: {{ max_size: 268435488 }}\nwhen_full: {policy}"
+                ));
+                assert_eq!(
+                    config,
+                    BufferConfig::Overflow {
+                        memory: size,
+                        disk: DiskBufferSize {
+                            max_size: NonZeroU64::new(268_435_488).unwrap()
+                        },
+                        when_full: if policy == "block" {
+                            WhenFull::Block
+                        } else {
+                            WhenFull::DropNewest
+                        },
+                    }
+                );
+                assert_eq!(parse(&serde_yaml::to_string(&config).unwrap()), config);
+                assert_eq!(
+                    serde_json::from_value::<BufferConfig>(serde_json::to_value(&config).unwrap())
+                        .unwrap(),
+                    config
+                );
+            }
+        }
+        assert_eq!(
+            parse("type: overflow\nmemory: {}\ndisk: { max_size: 268435488 }"),
+            parse("type: overflow\nmemory: {}\ndisk: { max_size: 268435488 }\nwhen_full: block")
+        );
+    }
+
+    #[test]
+    fn rejects_lists_including_former_memory_to_disk_layout() {
+        for source in [
+            "[]",
+            "- type: memory",
+            "- type: memory\n  when_full: overflow\n- type: disk\n  max_size: 268435488",
+            "- type: disk\n  max_size: 268435488\n- type: memory",
+            "- type: memory\n- type: memory\n- type: disk\n  max_size: 268435488",
+        ] {
+            assert!(
+                serde_yaml::from_str::<BufferConfig>(source).is_err(),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_limits_fields_and_legacy_policy() {
+        for source in [
+            "",
+            "foo: 314",
+            "max_size: 100\nmax_events: 42",
+            "type: disk",
+            "type: disk\nmax_size: 268435488\nmax_events: 1",
+            "type: memory\nwhen_full: overflow",
+            "type: disk\nmax_size: 268435488\nwhen_full: overflow",
+            "type: overflow\nmemory: {}",
+            "type: overflow\ndisk: { max_size: 268435488 }",
+            "type: overflow\nmemory: {}\ndisk: {}",
+            "type: overflow\nmemory: { max_events: 1, max_size: 100 }\ndisk: { max_size: 268435488 }",
+            "type: overflow\nmemory: { max_events: 0 }\ndisk: { max_size: 268435488 }",
+            "type: overflow\nmemory: { max_size: 0 }\ndisk: { max_size: 268435488 }",
+            "type: overflow\nmemory: {}\ndisk: { max_size: 0 }",
+            "type: overflow\nmemory: { when_full: block }\ndisk: { max_size: 268435488 }",
+            "type: overflow\nmemory: {}\ndisk: { max_size: 268435488, when_full: block }",
+            "type: overflow\nmemory: { type: disk }\ndisk: { max_size: 268435488 }",
+            "type: overflow\nmemory: {}\ndisk: { max_size: 268435488 }\nwhen_full: overflow",
+            "type: overflow\nmemory: {}\ndisk: { max_size: 268435488 }\nmax_events: 10",
+            "type: memory\nmemory: {}",
+            "type: memory\ndisk: { max_size: 268435488 }",
+            "type: overflow\nmemory: {}\nmemory: {}\ndisk: { max_size: 268435488 }",
+        ] {
+            assert!(
+                serde_yaml::from_str::<BufferConfig>(source).is_err(),
+                "{source}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn overflow_requires_data_dir() {
+        let config = parse("type: overflow\nmemory: {}\ndisk: { max_size: 268435488 }");
+        assert!(matches!(
+            config
+                .build::<SizedRecord>(None, "test".into(), Span::none())
+                .await,
+            Err(BufferBuildError::RequiresDataDir)
+        ));
+    }
+
+    #[test]
+    fn overflow_and_disk_use_the_same_storage_path_and_capacity() {
+        let id = ComponentKey::from("sink");
+        let dir = Some(std::path::PathBuf::from("/tmp/data"));
+        let overflow = parse("type: overflow\nmemory: {}\ndisk: { max_size: 268435488 }");
+        let disk = parse("type: disk\nmax_size: 268435488");
+        let overflow_usage = overflow.disk_usage(dir.clone(), &id).unwrap();
+        let disk_usage = disk.disk_usage(dir.clone(), &id).unwrap();
+        assert_eq!(overflow_usage.data_dir(), disk_usage.data_dir());
+        assert_eq!(overflow_usage.max_size(), disk_usage.max_size());
+        assert_eq!(overflow_usage.id(), &id);
+        assert!(overflow.has_disk_stage());
+        assert!(overflow.disk_usage(None, &id).is_none());
+        assert!(!BufferConfig::default().has_disk_stage());
+        assert!(BufferConfig::default().disk_usage(dir, &id).is_none());
     }
 }

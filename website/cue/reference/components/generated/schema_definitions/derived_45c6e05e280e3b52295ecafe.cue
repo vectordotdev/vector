@@ -1,6 +1,12 @@
 package metadata
 
-_schemaDefinitions: "derived::vector_buffers::config::BufferType::6c60e9549d874ce4350c077a": object: options: {
+_schemaDefinitions: "derived::45c6e05e280e3b52295ecafe": object: options: {
+	disk: {
+		description:   "The capacity of the disk buffer."
+		relevant_when: #"type = "overflow""#
+		required:      true
+		type:          _schemaDefinitions["derived::b7e12b81484dc76fd86018bf"]
+	}
 	max_events: {
 		description:   "The maximum number of events allowed in the buffer."
 		relevant_when: #"type = "memory""#
@@ -8,13 +14,16 @@ _schemaDefinitions: "derived::vector_buffers::config::BufferType::6c60e9549d874c
 		type: uint: default: 500
 	}
 	max_size: {
-		description: """
-			The maximum allowed amount of allocated memory the buffer can hold.
-
-			If `type = "disk"` then must be at least ~256 megabytes (268435488 bytes).
-			"""
-		required: true
+		description:   "The maximum allowed amount of allocated memory the buffer can hold."
+		relevant_when: #"type = "memory" or type = "disk""#
+		required:      true
 		type: uint: unit: "bytes"
+	}
+	memory: {
+		description:   "The capacity of the memory buffer."
+		relevant_when: #"type = "overflow""#
+		required:      true
+		type:          _schemaDefinitions["vector_buffers::config::MemoryBufferSize"]
 	}
 	type: {
 		description: "The type of buffer to use."
@@ -35,6 +44,11 @@ _schemaDefinitions: "derived::vector_buffers::config::BufferType::6c60e9549d874c
 
 					This is more performant, but less durable. Data will be lost if Vector is restarted
 					forcefully or crashes.
+					"""
+				overflow: """
+					Events are buffered in memory and overflow to disk.
+
+					Both buffers are read concurrently, so event ordering is not guaranteed.
 					"""
 			}
 		}

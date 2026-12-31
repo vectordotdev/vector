@@ -47,25 +47,20 @@ impl Variant {
     where
         T: Bufferable + Clone + Finalizable,
     {
-        let mut builder = TopologyBuilder::default();
-        match self {
+        let builder = match self {
             Variant::Memory {
                 size, when_full, ..
-            } => {
-                builder.stage(MemoryBuffer::new(*size), *when_full);
-            }
+            } => TopologyBuilder::new(MemoryBuffer::new(*size), *when_full),
             Variant::DiskV2 {
                 max_size,
                 when_full,
                 data_dir,
                 id,
-            } => {
-                builder.stage(
-                    DiskV2Buffer::new(id.clone(), data_dir.clone(), *max_size),
-                    *when_full,
-                );
-            }
-        }
+            } => TopologyBuilder::new(
+                DiskV2Buffer::new(id.clone(), data_dir.clone(), *max_size),
+                *when_full,
+            ),
+        };
 
         let (sender, receiver) = builder
             .build(String::from("benches"), Span::none())

@@ -22,7 +22,7 @@ use tracing::{Instrument, Span};
 use vector_lib::{
     EstimatedJsonEncodedSizeOf,
     buffers::{
-        BufferType, WhenFull,
+        WhenFull,
         topology::{
             builder::TopologyBuilder,
             channel::{
@@ -682,10 +682,7 @@ impl<'a> Builder<'a> {
         let (tx, rx) = if let Some(buffer) = self.buffers.remove(key) {
             buffer
         } else {
-            let buffer_type = match sink.buffer.stages().first().expect("cant ever be empty") {
-                BufferType::Memory { .. } => "memory",
-                BufferType::DiskV2 { .. } => "disk",
-            };
+            let buffer_type = sink.buffer.type_name();
             let buffer_span = error_span!("sink", buffer_type);
             let buffer = sink
                 .buffer

@@ -11,7 +11,7 @@ use criterion::{
 };
 use tempfile::TempDir;
 use tokio::runtime::{Handle, Runtime};
-use vector_buffers::{BufferType, MemoryBufferSize, WhenFull};
+use vector_buffers::{BufferConfig, MemoryBufferSize, WhenFull};
 
 use crate::common::{init_instrumentation, war_measurement, wtr_measurement};
 
@@ -70,8 +70,8 @@ impl Drop for PathGuard {
     }
 }
 
-fn create_disk_v2_variant(_max_events: usize, max_size: u64) -> BufferType {
-    BufferType::DiskV2 {
+fn create_disk_v2_variant(_max_events: usize, max_size: u64) -> BufferConfig {
+    BufferConfig::DiskV2 {
         max_size: NonZeroU64::new(max_size).unwrap(),
         when_full: WhenFull::DropNewest,
     }
@@ -81,14 +81,14 @@ fn create_disk_v2_variant(_max_events: usize, max_size: u64) -> BufferType {
     clippy::cast_possible_truncation,
     reason = "Preserve the benchmark buffer-size conversion on all target widths. https://github.com/vectordotdev/vector/issues/23659"
 )]
-fn create_in_memory_variant(bound_by: BoundBy, max_events: usize, max_size: u64) -> BufferType {
+fn create_in_memory_variant(bound_by: BoundBy, max_events: usize, max_size: u64) -> BufferConfig {
     let size = match bound_by {
         BoundBy::Bytes => MemoryBufferSize::MaxSize(NonZeroUsize::new(max_size as usize).unwrap()),
         BoundBy::NumberEvents => {
             MemoryBufferSize::MaxEvents(NonZeroUsize::new(max_events).unwrap())
         }
     };
-    BufferType::Memory {
+    BufferConfig::Memory {
         size,
         when_full: WhenFull::DropNewest,
     }

@@ -11,3 +11,6 @@ pub use sender::*;
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) use receiver::{ReadOrigin, StageReceiver};
+pub(crate) use sender::StageSender;

@@ -193,44 +193,41 @@ Overflow buffers are **not yet suitable** for production workloads and may conta
 loss.**
 {{< /danger >}}
 
-Using the overflow behavior, operators can configure a **buffer topology**. This consists or two or
-more buffers, arranged sequentially, where one buffer can overflow to the next one in the topology,
-and so on, until either the last buffer is reached (which must either block or drop the event) or a
-buffer is found with available capacity.
+An overflow buffer always combines one memory buffer with one disk buffer. Vector first tries
+memory and writes to disk only when memory is full. This allows fast buffering during normal
+operation and additional capacity on disk when a sink falls behind.
 
-Instead of being forced to use only an in-memory buffer, which is limited by available memory, or
-being forced to use only a disk buffer, which decreases throughput even if the sink is not
-experiencing an issue, we can use the overflow mode to preferentially buffer events by first trying
-to use an in-memory buffer, and only falling back to a disk buffer is necessary.
-
-Here's a snippet of what it looks like to configure a buffer topology to use the overflow behavior:
-
+Configure it with `type: overflow` and separate memory and disk limits:
 
 ```yaml title="vector.yaml"
 sinks:
   overflow_test:
     type: blackhole
+    inputs: [my_source]
     buffer:
-    - type: memory
-      max_events: 1000
-      when_full: overflow
-    - type: disk
-      max_size: 1073741824 # 1GiB.
+      type: overflow
+      memory:
+        max_events: 1000
+      disk:
+        max_size: 1073741824 # 1GiB.
       when_full: drop_newest
 ```
 
-In this example, we have an in-memory channel with a maximum capacity of 1000 events overflowing to
-a disk buffer that can grow up to 1GiB in size, after which point it will drop new events until free
-space becomes available in the buffer.
+The memory limit can use either `max_events` or `max_size`, but not both. An empty `memory: {}`
+uses the default of 500 events. The disk limit must specify `max_size`, with the same minimum
+size and `data_dir` requirements as a standalone disk buffer.
 
-An important thing to note is that if space becomes available in the in-memory buffer, new events
-that Vector tries to buffer will go to in-memory buffer, even if there are still events in the disk
-buffer. Additionally, those new events in the in-memory buffer may be returned _before_ older events
-stored in the disk buffer. There are **no event ordering guarantees** when using the overflow behavior for
-a buffer topology.
+`when_full` controls what happens when an event reaches the disk buffer and disk is full:
+`block` (the default) applies backpressure, and `drop_newest` drops that event. Memory always
+overflows to disk; neither nested buffer takes its own `when_full` setting.
 
-Additionally, the last buffer in a buffer topology cannot be set to the overflow mode. Naturally,
-unless there is another buffer to overflow to, you must either block or drop an event when full.
+As soon as memory has capacity, new events go to memory even while disk has a backlog. Vector
+reads both buffers concurrently. There are **no event ordering guarantees** across the two buffers.
+Only events written and synchronized to disk survive a crash; events in memory are not durable.
+
+Buffer lists and `when_full: overflow` are no longer supported. Migrate a memory-to-disk list to
+the object above, keeping the memory limit, disk limit, and the disk buffer's `when_full` policy.
+Other buffer chains have no equivalent configuration.
 
 ## Recommended buffering configurations
 

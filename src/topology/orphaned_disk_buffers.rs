@@ -140,14 +140,8 @@ fn disk_buffer_directories(
     buffers: impl Iterator<Item = (ComponentKey, BufferConfig)>,
 ) -> HashSet<PathBuf> {
     buffers
-        .flat_map(|(id, buffer)| {
-            buffer
-                .stages()
-                .iter()
-                .filter_map(|stage| stage.disk_usage(data_dir.map(Path::to_path_buf), &id))
-                .map(|usage| usage.data_dir().to_path_buf())
-                .collect::<Vec<_>>()
-        })
+        .filter_map(|(id, buffer)| buffer.disk_usage(data_dir.map(Path::to_path_buf), &id))
+        .map(|usage| usage.data_dir().to_path_buf())
         .collect()
 }
 

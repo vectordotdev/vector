@@ -20,12 +20,9 @@ use tokio::{
 use tracing::{Span, debug, info};
 use tracing_subscriber::EnvFilter;
 use vector_buffers::{
-    BufferType, Bufferable, EventCount, MemoryBufferSize, WhenFull,
+    BufferConfig, Bufferable, EventCount, MemoryBufferSize, WhenFull,
     encoding::FixedEncodable,
-    topology::{
-        builder::TopologyBuilder,
-        channel::{BufferReceiver, BufferSender},
-    },
+    topology::channel::{BufferReceiver, BufferSender},
 };
 use vector_common::{
     byte_size_of::ByteSizeOf,
@@ -269,14 +266,12 @@ where
     let max_size_bytes = std::num::NonZeroU64::new(32 * 1024 * 1024 * 1024).unwrap();
     let when_full = WhenFull::Block;
 
-    let mut builder = TopologyBuilder::default();
-
     let variant = match buffer_type {
         "in-memory" => {
             info!(
                 "[buffer-perf] creating in-memory v2 buffer with max_events={max_size_events}, in blocking mode"
             );
-            BufferType::Memory {
+            BufferConfig::Memory {
                 size: MemoryBufferSize::MaxEvents(max_size_events),
                 when_full,
             }
@@ -285,7 +280,7 @@ where
             info!(
                 "[buffer-perf] creating disk v2 buffer with max_size={max_size_bytes}, in blocking mode"
             );
-            BufferType::DiskV2 {
+            BufferConfig::DiskV2 {
                 max_size: max_size_bytes,
                 when_full,
             }
@@ -296,11 +291,7 @@ where
     };
 
     variant
-        .add_to_builder(&mut builder, Some(data_dir), id)
-        .expect("should not fail to add variant to builder");
-
-    builder
-        .build(String::from("buffer_perf"), Span::none())
+        .build(Some(data_dir), id, Span::none())
         .await
         .expect("build should not fail")
 }

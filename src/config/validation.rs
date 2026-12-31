@@ -279,12 +279,7 @@ pub(super) async fn check_buffer_preconditions(config: &Config) -> Result<(), Ve
     let global_data_dir = config.global.data_dir.clone();
     let configured_disk_buffers = config
         .sinks()
-        .flat_map(|(id, sink)| {
-            sink.buffer
-                .stages()
-                .iter()
-                .filter_map(|stage| stage.disk_usage(global_data_dir.clone(), id))
-        })
+        .filter_map(|(id, sink)| sink.buffer.disk_usage(global_data_dir.clone(), id))
         .collect::<Vec<_>>();
 
     if configured_disk_buffers.is_empty() {
