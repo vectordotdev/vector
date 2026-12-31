@@ -3,7 +3,6 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt, io, iter,
-    net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -22,6 +21,7 @@ use tokio::{net::lookup_host, time::timeout};
 use vector_lib::sensitive_string::SensitiveString;
 
 use super::{
+    address::AddressSelector,
     config::{Conversion, MetricTypeOverride, SnmpVersion},
     convert::{Datum, NumericOid},
     transport::CountingSocket,
@@ -112,9 +112,10 @@ impl PollError {
             self,
             Self::Timeout { .. }
                 | Self::Connect { .. }
-                // The socket failed, for example because nothing listens on the agent's port.
+                // The host rejected the request, for example because nothing listens on the port.
+                // `Send` is left out, because it can be about a single request, such as a large one.
                 | Self::Protocol {
-                    source: snmp2::Error::Send | snmp2::Error::Receive
+                    source: snmp2::Error::Receive
                 }
         )
     }
@@ -193,13 +194,7 @@ pub(super) struct Agent {
     /// Bytes received during the current poll, over all of its sessions.
     received_bytes: Arc<AtomicUsize>,
     next_request_id: i32,
-    /// The address used by the latest session.
-    address: Option<SocketAddr>,
-    /// Whether to move to another of the host's addresses, at the latest when the next poll starts.
-    try_next_address: bool,
-    /// Whether the agent has responded during the current poll. From then on the poll stays on the
-    /// same address, because the host's addresses may belong to different agents.
-    responded: bool,
+    addresses: AddressSelector,
 }
 
 impl Agent {
@@ -217,9 +212,7 @@ impl Agent {
             session: None,
             received_bytes: Arc::default(),
             next_request_id: 1,
-            address: None,
-            try_next_address: false,
-            responded: false,
+            addresses: AddressSelector::default(),
         }
     }
 
@@ -228,8 +221,7 @@ impl Agent {
     /// Failures of individual requests are collected in the outcome instead of aborting the poll,
     /// unless the agent does not respond at all.
     pub(super) async fn poll(&mut self, plan: &PollPlan) -> PollOutcome {
-        self.responded = false;
-        if self.try_next_address {
+        if self.addresses.start_poll() {
             self.session = None;
         }
         let mut outcome = PollOutcome::default();
@@ -464,7 +456,7 @@ impl Agent {
         loop {
             let error = match self.attempt(&request).await {
                 Ok(response) => {
-                    self.responded = true;
+                    self.addresses.record_response();
                     return Ok(response);
                 }
                 Err(error) => error,
@@ -479,12 +471,8 @@ impl Agent {
             // response to the next one.
             self.session = None;
             resynced = false;
-            // An address may only handle some requests, such as those with small responses, so also
-            // change it after a request that failed every time. Not if retries are disabled: the
-            // next poll could then not come back if the other address does not work.
-            if !self.responded || (retries_left == 0 && self.settings.retries > 0) {
-                self.try_next_address = true;
-            }
+            self.addresses
+                .record_failure(retries_left, self.settings.retries);
             if retries_left == 0 {
                 return Err(error);
             }
@@ -527,27 +515,19 @@ impl Agent {
 
     async fn session(&mut self) -> Result<&mut TransportSession<CountingSocket>, PollError> {
         if self.session.is_none() {
-            let destination = match self.address {
-                Some(address) if self.responded => address,
-                current => {
-                    let addresses: Vec<_> = lookup_host((self.host.as_str(), self.port))
-                        .await
-                        .map_err(|source| PollError::Connect { source })?
-                        .collect();
-                    select_address(&addresses, current, self.try_next_address).ok_or_else(|| {
-                        PollError::Connect {
-                            source: io::Error::new(
-                                io::ErrorKind::NotFound,
-                                "host has no addresses",
-                            ),
-                        }
+            let destination = if let Some(address) = self.addresses.pinned() {
+                address
+            } else {
+                let addresses: Vec<_> = lookup_host((self.host.as_str(), self.port))
+                    .await
+                    .map_err(|source| PollError::Connect { source })?
+                    .collect();
+                self.addresses
+                    .select(&addresses)
+                    .ok_or_else(|| PollError::Connect {
+                        source: io::Error::new(io::ErrorKind::NotFound, "host has no addresses"),
                     })?
-                }
             };
-            if !self.responded {
-                self.try_next_address = false;
-            }
-            self.address = Some(destination);
             let community = self.settings.community.inner().as_bytes();
             let request_id = self.next_request_id;
             // Start each new session at a different request ID, so a stale datagram addressed to a
@@ -580,26 +560,6 @@ impl Agent {
         }
         Ok(self.session.as_mut().expect("session was just created"))
     }
-}
-
-/// Picks the address for a new session: `current`, or the one after it if `try_next` is set.
-///
-/// A host can have addresses that the agent does not listen on, such as an IPv6 address for an
-/// IPv4-only agent.
-fn select_address(
-    addresses: &[SocketAddr],
-    current: Option<SocketAddr>,
-    try_next: bool,
-) -> Option<SocketAddr> {
-    let position = addresses
-        .iter()
-        .position(|address| Some(*address) == current);
-    match position {
-        Some(position) if try_next => addresses.get(position + 1).or_else(|| addresses.first()),
-        Some(position) => addresses.get(position),
-        None => addresses.first(),
-    }
-    .copied()
 }
 
 #[derive(Default)]
@@ -750,80 +710,38 @@ mod tests {
         }
     }
 
-    #[test]
-    fn selects_addresses() {
-        let [first, second, other] =
-            ["[::1]:161", "127.0.0.1:161", "10.0.0.1:161"].map(|a| a.parse().unwrap());
-        let addresses = [first, second];
-
-        assert_eq!(select_address(&addresses, None, false), Some(first));
-        assert_eq!(select_address(&addresses, Some(first), false), Some(first));
-        assert_eq!(select_address(&addresses, Some(first), true), Some(second));
-        assert_eq!(select_address(&addresses, Some(second), true), Some(first));
-        // The host no longer resolves to the address that was in use.
-        assert_eq!(select_address(&addresses, Some(other), false), Some(first));
-        assert_eq!(select_address(&[], None, false), None);
-    }
-
-    /// Creates an agent whose every request fails, because nothing listens on its port.
-    fn silent_agent(retries: u32) -> Agent {
+    #[tokio::test]
+    async fn replaces_the_session_to_change_the_address() {
         let settings = SessionSettings {
             version: SnmpVersion::V2c,
             community: "public".to_string().into(),
             security: None,
             timeout: Duration::from_millis(100),
-            retries,
+            retries: 1,
             max_repetitions: 10,
         };
-        Agent::new(String::new(), "127.0.0.1".to_string(), 1, settings)
-    }
-
-    #[tokio::test]
-    async fn stays_on_the_address_that_responded() {
-        let resolved = SocketAddr::from(([127, 0, 0, 1], 1));
-        let responding = SocketAddr::from(([127, 0, 0, 2], 1));
-        let mut agent = silent_agent(0);
+        // Every request fails, because nothing listens on this port.
+        let mut agent = Agent::new(String::new(), "127.0.0.1".to_string(), 1, settings);
+        let responding = "127.0.0.2:1".parse().expect("address should parse");
+        agent.addresses.select(&[responding]);
+        agent.addresses.record_response();
         let oids = [NumericOid::parse("1.3.6.1").expect("OID should parse")];
-
-        // Once the agent has responded, the poll keeps its address, whatever the host resolves to.
-        agent.address = Some(responding);
-        agent.responded = true;
-        assert!(agent.request(Request::Get(&oids)).await.is_err());
-        assert_eq!(agent.address, Some(responding));
-        assert!(!agent.try_next_address);
-
-        // Without a response, the next attempt moves on.
-        agent.responded = false;
-        assert!(agent.request(Request::Get(&oids)).await.is_err());
-        assert_eq!(agent.address, Some(resolved));
-        assert!(agent.try_next_address);
-    }
-
-    #[tokio::test]
-    async fn changes_address_for_the_poll_after_a_failed_request() {
-        let resolved = SocketAddr::from(([127, 0, 0, 1], 1));
-        let responding = SocketAddr::from(([127, 0, 0, 2], 1));
-        let mut agent = silent_agent(1);
-        let oids = [NumericOid::parse("1.3.6.1").expect("OID should parse")];
-
-        agent.address = Some(responding);
-        agent.responded = true;
         assert!(agent.request(Request::Get(&oids)).await.is_err());
 
-        // The rest of the poll stays on the address.
+        // The rest of the poll stays on the address that responded.
         agent.session().await.expect("session should open");
-        assert_eq!(agent.address, Some(responding));
+        assert_eq!(agent.addresses.pinned(), Some(responding));
 
-        // The next poll replaces the open session.
+        // The next poll does not reuse the session.
         let plan = PollPlan {
             namespace: None,
             endpoint_tag: None,
             static_tags: BTreeMap::new(),
-            fields: vec![field("uptime")],
+            fields: Vec::new(),
             tables: Vec::new(),
         };
         agent.poll(&plan).await;
-        assert_eq!(agent.address, Some(resolved));
+        assert!(agent.session.is_none());
     }
 
     #[test]
