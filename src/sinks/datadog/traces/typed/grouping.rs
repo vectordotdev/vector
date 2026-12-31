@@ -6,7 +6,7 @@
 //! id join only that chunk. Events without one join the earliest matching chunk that
 //! does not yet contain the service.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{
     dd_proto, keys,
@@ -110,7 +110,20 @@ pub(crate) fn group_typed_traces(
             groups.push(group);
         }
     }
+    // Stats and serialization must see the same markers, derived only after all
+    // service partitions have joined their final wire chunk.
+    for group in &mut groups {
+        for tracer in &mut group.tracers {
+            for chunk in &mut tracer.chunks {
+                chunk.compute_top_level(&group.events);
+            }
+        }
+    }
     groups
+}
+
+fn has_native_context(event: &TraceEvent) -> bool {
+    event.datadog().agent().is_some() || event.datadog().chunk().is_some()
 }
 
 impl AgentGroup {
@@ -296,6 +309,59 @@ impl ChunkGroup {
         }
     }
 
+    fn compute_top_level(&mut self, events: &[TraceEvent]) {
+        // Native envelopes, including those restored through the OTLP bridge,
+        // already own their classification. Avoid even indexing native-only chunks.
+        if self
+            .event_indexes
+            .iter()
+            .all(|&index| has_native_context(&events[index]))
+        {
+            return;
+        }
+        let parents: HashMap<_, _> = self
+            .spans
+            .iter()
+            .enumerate()
+            .map(|(index, span)| (span.span_id, index))
+            .collect();
+        let mut offset = 0;
+        for &event_index in &self.event_indexes {
+            let event = &events[event_index];
+            let start = offset;
+            offset += event.spans().len();
+            if has_native_context(event) {
+                continue;
+            }
+            for (index, source) in (start..offset).zip(event.spans()) {
+                if [keys::TOP_LEVEL_KEY, keys::TRACER_TOP_LEVEL_KEY]
+                    .iter()
+                    .any(|key| {
+                        [&source.attributes, &event.resource().attributes]
+                            .iter()
+                            .filter_map(|attributes| attributes.get(key))
+                            .any(|value| !matches!(value, AttrValue::Null))
+                    })
+                {
+                    continue;
+                }
+                // Match Agent 7.84.6's default ComputeTopLevel rule:
+                // https://github.com/DataDog/datadog-agent/blob/255cf47d6a0eb25fbfba3c4fdaf8600fc6337662/pkg/trace/traceutil/trace.go#L127-L157
+                // Parent visibility is local to this chunk, not the entire trace.
+                let span = &self.spans[index];
+                let top = span.parent_id == 0
+                    || parents
+                        .get(&span.parent_id)
+                        .is_none_or(|&parent| self.spans[parent].service != span.service);
+                if top {
+                    self.spans[index]
+                        .metrics
+                        .insert(keys::TOP_LEVEL_KEY.to_owned(), 1.0);
+                }
+            }
+        }
+    }
+
     fn encode(&self) -> dd_proto::TraceChunk {
         dd_proto::TraceChunk {
             priority: self.priority,
@@ -469,12 +535,12 @@ fn normalize_tags(
 
 #[cfg(test)]
 mod tests {
-    use super::group_typed_traces;
+    use super::{group_typed_traces, keys};
     use crate::{
         event::typed_trace::{
             AttrValue, Attributes, DatadogAgentEnvelope, DatadogChunkContext, SamplingPriority,
         },
-        sinks::datadog::traces::typed::testutil::{Issues, event, span},
+        sinks::datadog::traces::typed::testutil::{Issues, event, span, span_id},
     };
 
     fn group(
@@ -487,6 +553,183 @@ mod tests {
 
     fn span_ids(group: &super::ChunkGroup) -> Vec<u64> {
         group.spans.iter().map(|span| span.span_id).collect()
+    }
+
+    #[test]
+    fn otlp_top_level_uses_the_complete_chunk_topology() {
+        // Child first: parent lookup must not depend on span or service arrival order.
+        let mut child = span(2, "same-service server");
+        child.parent_span_id = Some(span_id(1));
+        child.kind = crate::event::typed_trace::SpanKind::Server;
+        let mut orphan = span(3, "missing parent");
+        orphan.parent_span_id = Some(span_id(99));
+        let mut boundary = span(4, "service entry");
+        boundary.parent_span_id = Some(span_id(1));
+        let (groups, issues) = group(vec![
+            event(1, Some("api"), vec![child, orphan, span(1, "root")]),
+            event(1, Some("db"), vec![boundary]),
+        ]);
+        let chunk = &groups[0].tracers[0].chunks[0];
+        let markers: Vec<_> = chunk
+            .spans
+            .iter()
+            .map(|span| (span.span_id, span.metrics.get("_top_level").copied()))
+            .collect();
+        assert_eq!(
+            markers,
+            vec![(2, None), (3, Some(1.0)), (1, Some(1.0)), (4, Some(1.0))]
+        );
+        assert_eq!(issues.unexpected, Vec::<String>::new());
+    }
+
+    #[test]
+    fn otlp_parent_lookup_does_not_cross_chunk_boundaries() {
+        let mut child = span(2, "parent in another chunk");
+        child.parent_span_id = Some(span_id(1));
+        let (groups, _) = group(vec![
+            event(1, Some("api"), vec![span(1, "root")]),
+            event(1, Some("api"), vec![child]),
+        ]);
+        let chunks = &groups[0].tracers[0].chunks;
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[1].spans[0].metrics.get("_top_level"), Some(&1.0));
+    }
+
+    #[test]
+    fn null_top_level_markers_do_not_suppress_derivation() {
+        for key in [keys::TOP_LEVEL_KEY, keys::TRACER_TOP_LEVEL_KEY] {
+            for on_resource in [false, true] {
+                let mut child = span(2, "internal");
+                child.parent_span_id = Some(span_id(1));
+                let mut entry = span(3, "service-entry");
+                entry.parent_span_id = Some(span_id(1));
+                let mut events = vec![
+                    event(1, Some("api"), vec![span(1, "root"), child]),
+                    event(1, Some("db"), vec![entry]),
+                ];
+                for event in &mut events {
+                    if on_resource {
+                        event.resource_mut().attributes.insert(key, AttrValue::Null);
+                    } else {
+                        for span in event.spans_mut() {
+                            span.attributes.insert(key, AttrValue::Null);
+                        }
+                    }
+                }
+                let (groups, issues) = group(events);
+                let chunk = &groups[0].encode().tracer_payloads[0].chunks[0];
+                let markers: Vec<_> = chunk
+                    .spans
+                    .iter()
+                    .map(|span| span.metrics.get(keys::TOP_LEVEL_KEY).copied())
+                    .collect();
+                assert_eq!(
+                    markers,
+                    vec![Some(1.0), None, Some(1.0)],
+                    "{key}, resource={on_resource}"
+                );
+                assert!(chunk.spans.iter().all(|span| !span.meta.contains_key(key)));
+                assert_eq!(issues.malformed_attributes, 3);
+                assert_eq!(issues.unexpected.len(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn top_level_derivation_preserves_explicit_and_native_context() {
+        for key in ["_top_level", "_dd.top_level"] {
+            for value in [
+                AttrValue::Float(0.0),
+                AttrValue::Float(1.0),
+                AttrValue::String("custom".into()),
+            ] {
+                let mut explicit = event(1, Some("api"), vec![span(1, "explicit root")]);
+                explicit.spans_mut()[0]
+                    .attributes
+                    .insert(key, value.clone());
+                let (groups, _) = group(vec![explicit]);
+                let encoded = &groups[0].tracers[0].chunks[0].spans[0];
+                match &value {
+                    AttrValue::Float(value) => {
+                        assert_eq!(encoded.metrics.get(key), Some(value), "{key}: {value:?}");
+                    }
+                    AttrValue::String(value) => {
+                        assert_eq!(encoded.meta.get(key), Some(value), "{key}: {value:?}");
+                    }
+                    _ => unreachable!(),
+                }
+                if key == "_dd.top_level" {
+                    assert!(
+                        !encoded.metrics.contains_key("_top_level"),
+                        "{key}: {value:?}"
+                    );
+                }
+            }
+        }
+        for context in ["agent", "chunk"] {
+            let mut native = event(1, Some("api"), vec![span(1, "native root")]);
+            match context {
+                "agent" => native
+                    .datadog_mut()
+                    .set_agent(Some(DatadogAgentEnvelope::default())),
+                "chunk" => native
+                    .datadog_mut()
+                    .set_chunk(Some(DatadogChunkContext::default())),
+                _ => unreachable!(),
+            }
+            let (groups, _) = group(vec![native]);
+            assert!(
+                !groups[0].tracers[0].chunks[0].spans[0]
+                    .metrics
+                    .contains_key("_top_level"),
+                "{context}"
+            );
+        }
+    }
+
+    #[test]
+    fn top_level_preserves_resource_markers_and_mixed_native_chunks() {
+        for key in ["_top_level", "_dd.top_level"] {
+            let mut explicit = event(1, Some("api"), vec![span(1, "root")]);
+            explicit
+                .resource_mut()
+                .attributes
+                .insert(key, AttrValue::String("custom".into()));
+            let (groups, _) = group(vec![explicit]);
+            let encoded = &groups[0].tracers[0].chunks[0].spans[0];
+            assert_eq!(
+                encoded.meta.get(key).map(String::as_str),
+                Some("custom"),
+                "{key}"
+            );
+            assert!(!encoded.metrics.contains_key("_top_level"), "{key}");
+        }
+        for native_first in [true, false] {
+            let mut native = event(1, Some("native"), vec![span(1, "native root")]);
+            native
+                .datadog_mut()
+                .set_agent(Some(DatadogAgentEnvelope::default()));
+            let otlp = event(1, Some("otlp"), vec![span(2, "otlp root")]);
+            let events = if native_first {
+                vec![native, otlp]
+            } else {
+                vec![otlp, native]
+            };
+            let (groups, _) = group(events);
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].tracers[0].chunks.len(), 1);
+            let mut markers: Vec<_> = groups[0].tracers[0].chunks[0]
+                .spans
+                .iter()
+                .map(|span| (span.span_id, span.metrics.get("_top_level").copied()))
+                .collect();
+            markers.sort_by_key(|(id, _)| *id);
+            assert_eq!(
+                markers,
+                vec![(1, None), (2, Some(1.0))],
+                "native_first={native_first}"
+            );
+        }
     }
 
     #[test]

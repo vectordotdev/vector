@@ -3,6 +3,11 @@
 //! The tracer-payload keys match the legacy Datadog ingress shim so a
 //! `Datadog -> Vector -> Datadog` round trip restores `TracerPayload` scalars.
 
+/// Agent top-level marker, shared by encoding and stats eligibility.
+pub(crate) const TOP_LEVEL_KEY: &str = "_top_level";
+/// Tracer-supplied top-level marker; explicit values suppress derivation.
+pub(super) const TRACER_TOP_LEVEL_KEY: &str = "_dd.top_level";
+
 /// Sink-owned high half of a 128-bit trace ID.
 pub(super) const TID_TAG: &str = "_dd.p.tid";
 /// Typed span status message, written into `meta` when non-empty.

@@ -31,6 +31,7 @@ mod testutil;
 
 #[allow(unused_imports)] // `ChunkGroup` and `TracerGroup` are named by grouping tests.
 pub(crate) use grouping::{AgentGroup, ChunkGroup, TracerGroup, group_typed_traces};
+pub(crate) use keys::TOP_LEVEL_KEY;
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use string::dd_value_to_string;
 
@@ -62,6 +63,7 @@ mod tests {
             resource: resource.to_owned(),
             trace_id: 1,
             span_id,
+            metrics: [("_top_level".to_owned(), 1.0)].into(),
             meta: meta
                 .iter()
                 .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
