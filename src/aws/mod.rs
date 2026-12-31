@@ -276,16 +276,27 @@ where
     if let Some(timeout) = timeout {
         let mut timeout_config_builder = TimeoutConfig::builder();
 
-        let operation_timeout = timeout.operation_timeout();
-        let connect_timeout = timeout.connect_timeout();
-        let read_timeout = timeout.read_timeout();
+        // Only set the configured timeouts: passing `None` to the `set_*` methods disables a
+        // timeout instead of leaving the SDK's default in place.
+        if let Some(operation_timeout) = timeout.operation_timeout() {
+            timeout_config_builder =
+                timeout_config_builder.operation_timeout(Duration::from_secs(operation_timeout));
+        }
+        if let Some(connect_timeout) = timeout.connect_timeout() {
+            timeout_config_builder =
+                timeout_config_builder.connect_timeout(Duration::from_secs(connect_timeout));
+        }
+        if let Some(read_timeout) = timeout.read_timeout() {
+            timeout_config_builder =
+                timeout_config_builder.read_timeout(Duration::from_secs(read_timeout));
+        }
 
-        timeout_config_builder
-            .set_operation_timeout(operation_timeout.map(Duration::from_secs))
-            .set_connect_timeout(connect_timeout.map(Duration::from_secs))
-            .set_read_timeout(read_timeout.map(Duration::from_secs));
-
-        config_builder = config_builder.timeout_config(timeout_config_builder.build());
+        // The SDK treats an empty timeout configuration as disabling all timeouts, including its
+        // defaults, so only apply it when something is configured.
+        let timeout_config = timeout_config_builder.build();
+        if timeout_config.has_timeouts() {
+            config_builder = config_builder.timeout_config(timeout_config);
+        }
     }
 
     let config = config_builder.build();
