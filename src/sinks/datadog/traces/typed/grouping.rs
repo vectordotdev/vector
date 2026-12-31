@@ -47,7 +47,6 @@ pub(crate) struct AgentGroup {
 
 /// One wire `TracerPayload`.
 pub(crate) struct TracerGroup {
-    key: TracerKey,
     /// Tracks which `TRACER_ATTRIBUTE_KEYS` slots have already reported `AttrValue::Null`
     /// on this `TracerPayload`, so null attributes report once per payload even when a
     /// null event joins an existing payload created from missing/empty attributes.
@@ -139,7 +138,10 @@ impl AgentGroup {
     fn push_event(&mut self, event: TraceEvent, reporter: &mut impl TraceConversionReporter) {
         let event_index = self.events.len();
         let (key, null_attrs) = tracer_key(&event, reporter);
-        let index = self.tracers.iter().position(|tracer| tracer.key == key);
+        let index = self
+            .tracers
+            .iter()
+            .position(|tracer| tracer.matches_key(&key));
         let tracer = if let Some(index) = index {
             &mut self.tracers[index]
         } else {
@@ -170,20 +172,53 @@ impl AgentGroup {
 
 impl TracerGroup {
     fn from_key(key: TracerKey) -> Self {
+        let TracerKey {
+            hostname,
+            env,
+            container_id,
+            language_name,
+            language_version,
+            tracer_version,
+            runtime_id,
+            app_version,
+            tags,
+        } = key;
         Self {
-            hostname: key.hostname.clone(),
-            env: key.env.clone(),
-            container_id: key.container_id.clone(),
-            language_name: key.language_name.clone(),
-            language_version: key.language_version.clone(),
-            tracer_version: key.tracer_version.clone(),
-            runtime_id: key.runtime_id.clone(),
-            app_version: key.app_version.clone(),
-            tags: key.tags.clone(),
-            key,
             reported_null_attrs: [false; TRACER_ATTRIBUTE_KEYS.len()],
+            hostname,
+            env,
+            container_id,
+            language_name,
+            language_version,
+            tracer_version,
+            runtime_id,
+            app_version,
+            tags,
             chunks: Vec::new(),
         }
+    }
+
+    fn matches_key(&self, key: &TracerKey) -> bool {
+        let TracerKey {
+            hostname,
+            env,
+            container_id,
+            language_name,
+            language_version,
+            tracer_version,
+            runtime_id,
+            app_version,
+            tags,
+        } = key;
+        self.hostname == *hostname
+            && self.env == *env
+            && self.container_id == *container_id
+            && self.language_name == *language_name
+            && self.language_version == *language_version
+            && self.tracer_version == *tracer_version
+            && self.runtime_id == *runtime_id
+            && self.app_version == *app_version
+            && self.tags == *tags
     }
 
     fn report_null_attrs(
@@ -343,7 +378,6 @@ struct AgentKey {
     tags: BTreeMap<String, String>,
 }
 
-#[derive(Clone, Eq, PartialEq)]
 struct TracerKey {
     hostname: String,
     env: String,

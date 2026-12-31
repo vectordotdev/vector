@@ -714,10 +714,11 @@ maps use `dd_value_to_string` and omit top-level `Null`. Grouping keys and wire
 serialization both use this normalized result, so transform-authored state cannot
 produce inconsistent grouping or a sink failure.
 
-All equality used by the nested Datadog grouping steps is structural. Double values are
-compared by their IEEE-754 `to_bits()` representation, so a NaN equals the same preserved
-NaN payload and positive and negative zero remain distinct. This applies to normalized
-envelope doubles and doubles nested in resource or chunk attributes.
+All equality used by the nested Datadog grouping steps is structural. Envelope double
+values (`targetTPS`, `errorTPS`) are compared by their IEEE-754 `to_bits()`
+representation, so a NaN equals the same preserved NaN payload and positive and
+negative zero remain distinct. Resource attributes and tag maps are compared after
+projection via `dd_value_to_string`.
 
 Datadog egress groups events into wire `AgentPayload` / `TracerPayload` / `TraceChunk`
 structures by nested grouping keys. Request partition includes
