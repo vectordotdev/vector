@@ -1,7 +1,7 @@
 #![allow(missing_docs)]
 use std::{
     ffi::OsString,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -412,7 +412,7 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
                     .config
                     .graceful_shutdown_duration,
             );
-            let registered_handle = Arc::new(OnceLock::<ServiceStatusHandle>::new());
+            let registered_handle = Arc::new(Mutex::new(None::<ServiceStatusHandle>));
             let handler_status_handle = Arc::clone(&registered_handle);
             let event_handler = move |control_event| -> ServiceControlHandlerResult {
                 match control_event {
@@ -422,7 +422,9 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
 
                     // Handle stop
                     ServiceControl::Stop => {
-                        if let Some(status_handle) = handler_status_handle.get() {
+                        if let Ok(guard) = handler_status_handle.lock()
+                            && let Some(status_handle) = *guard
+                        {
                             _ = status_handle.set_service_status(ServiceStatus {
                                 service_type: SERVICE_TYPE,
                                 current_state: ServiceState::StopPending,
@@ -443,7 +445,9 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
 
             let status_handle =
                 windows_service::service_control_handler::register(SERVICE_NAME, event_handler)?;
-            _ = registered_handle.set(status_handle);
+            if let Ok(mut guard) = registered_handle.lock() {
+                *guard = Some(status_handle);
+            }
 
             status_handle.set_service_status(ServiceStatus {
                 service_type: SERVICE_TYPE,
@@ -458,22 +462,26 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
             let program_completion_status = runtime.block_on(app.run());
 
             // Tell the system that service has stopped.
-            status_handle.set_service_status(ServiceStatus {
-                service_type: SERVICE_TYPE,
-                current_state: ServiceState::Stopped,
-                controls_accepted: ServiceControlAccept::empty(),
-                exit_code: {
-                    if program_completion_status.success() {
-                        ServiceExitCode::Win32(NO_ERROR)
-                    } else {
-                        // we didn't gracefully shutdown within grace period.
-                        ServiceExitCode::Win32(ERROR)
-                    }
-                },
-                checkpoint: 0,
-                wait_hint: Duration::default(),
-                process_id: None,
-            })?;
+            if let Ok(mut guard) = registered_handle.lock()
+                && let Some(status_handle) = guard.take()
+            {
+                status_handle.set_service_status(ServiceStatus {
+                    service_type: SERVICE_TYPE,
+                    current_state: ServiceState::Stopped,
+                    controls_accepted: ServiceControlAccept::empty(),
+                    exit_code: {
+                        if program_completion_status.success() {
+                            ServiceExitCode::Win32(NO_ERROR)
+                        } else {
+                            // we didn't gracefully shutdown within grace period.
+                            ServiceExitCode::Win32(ERROR)
+                        }
+                    },
+                    checkpoint: 0,
+                    wait_hint: Duration::default(),
+                    process_id: None,
+                })?;
+            }
 
             Ok(())
         }
