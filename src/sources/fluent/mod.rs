@@ -447,11 +447,6 @@ impl FluentConfig {
             LogNamespace::Vector => Definition::new_with_default_metadata(
                 Kind::object(Collection::any()),
                 [log_namespace],
-            )
-            .optional_field(
-                &owned_value_path!("message"),
-                Kind::any(),
-                Some("message"),
             ),
         };
         let schema_definition = base_definition
@@ -1392,7 +1387,6 @@ mod tests {
             Kind::object(Collection::any()),
             [LogNamespace::Vector],
         )
-        .optional_field(&owned_value_path!("message"), Kind::any(), Some("message"))
         .with_metadata_field(
             &owned_value_path!("vector", "source_type"),
             Kind::bytes(),

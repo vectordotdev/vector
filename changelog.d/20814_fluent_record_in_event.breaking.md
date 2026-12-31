@@ -8,11 +8,4 @@ With `log_namespace: true`, the `fluent` source now puts the record fields at th
 
 In VRL, replace `%fluent.record.<field>` with `.<field>`.
 
-If a `remap` transform used `. = encode_json(%fluent.record)` to send the whole record to a sink with the `text` codec, also assign the `message` meaning to the encoded string. Otherwise the sink writes empty messages.
-
-```coffee
-. = encode_json(.)
-set_semantic_meaning(., "message")
-```
-
 authors: MinhazCodes-R
