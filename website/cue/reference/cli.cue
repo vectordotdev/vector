@@ -246,7 +246,11 @@ cli: {
 			options: _core_options
 		}
 		"generate": {
-			description: "Generate a Vector configuration containing a list of components"
+			description: """
+				Generate a Vector configuration containing a list of components. YAML and TOML output
+				is annotated with comments describing each component and its fields, with links to
+				the component reference documentation.
+				"""
 
 			flags: _default_flags & {
 				"fragment": {
