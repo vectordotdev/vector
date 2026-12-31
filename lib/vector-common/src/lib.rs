@@ -82,14 +82,14 @@ macro_rules! counter {
         let _name: $crate::internal_event::CounterName = $name;
         #[allow(clippy::disallowed_macros)]
         {
-            metrics::counter!(_name.as_str())
+            metrics::counter!(_name.into_str())
         }
     }};
     ($name:expr, $($rest:tt)*) => {{
         let _name: $crate::internal_event::CounterName = $name;
         #[allow(clippy::disallowed_macros)]
         {
-            metrics::counter!(_name.as_str(), $($rest)*)
+            metrics::counter!(_name.into_str(), $($rest)*)
         }
     }};
 }
@@ -101,14 +101,14 @@ macro_rules! histogram {
         let _name: $crate::internal_event::HistogramName = $name;
         #[allow(clippy::disallowed_macros)]
         {
-            metrics::histogram!(_name.as_str())
+            metrics::histogram!(_name.into_str())
         }
     }};
     ($name:expr, $($rest:tt)*) => {{
         let _name: $crate::internal_event::HistogramName = $name;
         #[allow(clippy::disallowed_macros)]
         {
-            metrics::histogram!(_name.as_str(), $($rest)*)
+            metrics::histogram!(_name.into_str(), $($rest)*)
         }
     }};
 }
@@ -120,14 +120,14 @@ macro_rules! gauge {
         let _name: $crate::internal_event::GaugeName = $name;
         #[allow(clippy::disallowed_macros)]
         {
-            metrics::gauge!(_name.as_str())
+            metrics::gauge!(_name.into_str())
         }
     }};
     ($name:expr, $($rest:tt)*) => {{
         let _name: $crate::internal_event::GaugeName = $name;
         #[allow(clippy::disallowed_macros)]
         {
-            metrics::gauge!(_name.as_str(), $($rest)*)
+            metrics::gauge!(_name.into_str(), $($rest)*)
         }
     }};
 }

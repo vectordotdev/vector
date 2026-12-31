@@ -137,7 +137,7 @@ mod tests {
         let mut logical_cpus = 0;
         for metric in metrics {
             match metric.name() {
-                name if name == CPU_SECS_TOTAL.as_str() => {
+                name if name == CPU_SECS_TOTAL.into_str() => {
                     assert_eq!(metric.kind(), MetricKind::Absolute);
                     let MetricValue::Counter { value } = metric.value() else {
                         panic!("expected a CPU time counter");
@@ -147,8 +147,8 @@ mod tests {
                     assert!(metric.tag_value(MODE).is_some());
                     assert!(metric.tag_value("cpu").is_some());
                 }
-                name if name == PHYSICAL_CPUS.as_str() => physical_cpus += 1,
-                name if name == LOGICAL_CPUS.as_str() => logical_cpus += 1,
+                name if name == PHYSICAL_CPUS.into_str() => physical_cpus += 1,
+                name if name == LOGICAL_CPUS.into_str() => logical_cpus += 1,
                 name => panic!("unrecognized CPU metric {name}"),
             }
         }
@@ -209,7 +209,7 @@ mod tests {
             let metrics = buffer.into_metrics();
             let counters = metrics
                 .iter()
-                .filter(|metric| metric.name() == CPU_SECS_TOTAL.as_str())
+                .filter(|metric| metric.name() == CPU_SECS_TOTAL.into_str())
                 .collect::<Vec<_>>();
             let expected = [
                 ("0", "idle", 4.0),
@@ -232,7 +232,7 @@ mod tests {
             }
             let physical_cpus = metrics
                 .iter()
-                .find(|metric| metric.name() == PHYSICAL_CPUS.as_str())
+                .find(|metric| metric.name() == PHYSICAL_CPUS.into_str())
                 .unwrap();
             assert_eq!(physical_cpus.value(), &MetricValue::Gauge { value: 2.0 });
         }

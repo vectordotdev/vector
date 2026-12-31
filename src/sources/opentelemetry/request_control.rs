@@ -377,7 +377,7 @@ mod tests {
         let metric = metrics
             .iter()
             .find(|metric| {
-                metric.name() == name.as_str()
+                metric.name() == name.into_str()
                     && metric.tag_value("protocol").as_deref() == Some(protocol)
             })
             .expect("request counter must be registered with its protocol");
@@ -393,7 +393,7 @@ mod tests {
             .capture_metrics();
         let metric = metrics
             .iter()
-            .find(|metric| metric.name() == GaugeName::ComponentRequestActive.as_str())
+            .find(|metric| metric.name() == GaugeName::ComponentRequestActive.into_str())
             .expect("active request gauge must be registered");
         match metric.value() {
             vector_lib::event::MetricValue::Gauge { value } => *value,
@@ -439,9 +439,9 @@ mod tests {
         }
         assert!(futures::poll!(&mut grpc_pending).is_pending());
         assert_eq!(active_requests(), 102.0);
-        assert_metric_absent(GaugeName::ComponentRequestConcurrencyLimit.as_str());
-        assert_metric_absent(CounterName::ComponentTimedOutRequestsTotal.as_str());
-        assert_metric_absent(CounterName::ComponentLoadShedRequestsTotal.as_str());
+        assert_metric_absent(GaugeName::ComponentRequestConcurrencyLimit.into_str());
+        assert_metric_absent(CounterName::ComponentTimedOutRequestsTotal.into_str());
+        assert_metric_absent(CounterName::ComponentLoadShedRequestsTotal.into_str());
         gate.add_permits(1);
         for request in requests {
             assert_eq!(request.await.unwrap().status(), StatusCode::OK);
@@ -472,7 +472,7 @@ mod tests {
             counter_value(CounterName::ComponentLoadShedRequestsTotal, "http"),
             1.0
         );
-        assert_metric_absent(CounterName::ComponentTimedOutRequestsTotal.as_str());
+        assert_metric_absent(CounterName::ComponentTimedOutRequestsTotal.into_str());
         drop(request);
         assert_eq!(active_requests(), 0.0);
         assert_eq!(control.semaphore.as_ref().unwrap().available_permits(), 1);
@@ -522,8 +522,8 @@ mod tests {
             counter_value(CounterName::ComponentTimedOutRequestsTotal, "grpc"),
             1.0
         );
-        assert_metric_absent(GaugeName::ComponentRequestConcurrencyLimit.as_str());
-        assert_metric_absent(CounterName::ComponentLoadShedRequestsTotal.as_str());
+        assert_metric_absent(GaugeName::ComponentRequestConcurrencyLimit.into_str());
+        assert_metric_absent(CounterName::ComponentLoadShedRequestsTotal.into_str());
     }
 
     #[tokio::test]
