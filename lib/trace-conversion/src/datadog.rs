@@ -752,6 +752,8 @@ fn float_field(value: Option<&Value>) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use chrono::TimeZone;
     use similar_asserts::assert_eq;
     use vector_core::event::{
@@ -1323,6 +1325,82 @@ mod tests {
         let typed = typed_from(&from_datadog_chunk(vec![span]));
         assert!(typed[0].spans()[0].attributes.get("n").is_none());
         assert!(!typed[0].spans()[0].datadog.meta_struct.contains_key("blob"));
+    }
+
+    #[test]
+    fn preserves_meta_struct_binary_and_empty_bytes() {
+        let msgpack = Bytes::from_static(&[
+            0x81, 0xa4, b'r', b'u', b'l', b'e', 0xc4, 0x03, 0xff, 0x00, 0xfe,
+        ]);
+        let empty = Bytes::new();
+
+        let mut span = datadog_span("api", 1, 10, "root");
+        object_mut(&mut span).insert(
+            "meta_struct".into(),
+            Value::Object(ObjectMap::from([
+                ("appsec".into(), Value::Bytes(msgpack.clone())),
+                ("empty".into(), Value::Bytes(empty.clone())),
+            ])),
+        );
+
+        let typed = typed_from(&from_datadog_chunk(vec![span]));
+        let span = &typed[0].spans()[0];
+        assert_eq!(
+            span.datadog.meta_struct,
+            BTreeMap::from([("appsec".into(), msgpack), ("empty".into(), empty)])
+        );
+        assert!(span.attributes.get("appsec").is_none());
+        assert!(span.attributes.get("empty").is_none());
+    }
+
+    #[test]
+    fn meta_struct_is_independent_of_scalar_attributes() {
+        let meta_bytes = Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]);
+        let metric_bytes = Bytes::from_static(&[0x80, 0xff]);
+
+        let mut span = with_service_meta(
+            with_service_meta(datadog_span("api", 1, 10, "root"), "shared_meta", "text"),
+            "_dd.meta_struct",
+            "literal",
+        );
+        let map = object_mut(&mut span);
+        map.insert(
+            "metrics".into(),
+            Value::Object(ObjectMap::from([(
+                "shared_metric".into(),
+                Value::Float(NotNan::new(2.5).unwrap()),
+            )])),
+        );
+        map.insert(
+            "meta_struct".into(),
+            Value::Object(ObjectMap::from([
+                ("shared_meta".into(), Value::Bytes(meta_bytes.clone())),
+                ("shared_metric".into(), Value::Bytes(metric_bytes.clone())),
+            ])),
+        );
+
+        let typed = typed_from(&from_datadog_chunk(vec![span]));
+        let span = &typed[0].spans()[0];
+        assert_eq!(span.dropped_attributes_count, DroppedCount::ZERO);
+        assert_eq!(
+            span.attributes.get("shared_meta"),
+            Some(&AttrValue::String("text".into()))
+        );
+        assert_eq!(
+            span.attributes.get("_dd.meta_struct"),
+            Some(&AttrValue::String("literal".into()))
+        );
+        assert_eq!(
+            span.attributes.get("shared_metric"),
+            Some(&AttrValue::Float(2.5))
+        );
+        assert_eq!(
+            span.datadog.meta_struct,
+            BTreeMap::from([
+                ("shared_meta".into(), meta_bytes),
+                ("shared_metric".into(), metric_bytes),
+            ])
+        );
     }
 
     #[test]
