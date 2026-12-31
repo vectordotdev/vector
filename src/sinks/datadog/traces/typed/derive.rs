@@ -16,7 +16,7 @@ const MAX_RESOURCE_LEN: usize = 5000;
 const MAX_TAG_LEN: usize = 200;
 
 /// Datadog Agent `semantics.ConceptDBSystem` key precedence (`pkg/trace/semantics/mappings.json`).
-const DB_SYSTEM_KEYS: &[&str] = &["db.system", "db.system.name"];
+const DB_SYSTEM_KEYS: &[&str] = &["db.system.name", "db.system"];
 
 /// Derives wire `Span.type` when [`crate::event::typed_trace::DatadogSpanContext::span_type`]
 /// is absent, following Datadog Agent `GetOTelSpanType`.
@@ -320,6 +320,16 @@ mod tests {
         derive_span_type(&span, &Resource::default()).to_owned()
     }
 
+    fn assert_client_db_types<'a>(cases: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>) {
+        for (key, input, expected) in cases {
+            assert_eq!(
+                kind_type(SpanKind::Client, key, Some(input)),
+                expected,
+                "{key}={input:?}",
+            );
+        }
+    }
+
     #[test]
     fn span_kind_and_non_sql_db_types_follow_agent_v2() {
         assert_eq!(kind_type(SpanKind::Server, "db.system", None), "web");
@@ -344,118 +354,108 @@ mod tests {
             "custom"
         );
 
-        let dedicated_systems = [
-            ("cassandra", "cassandra"),
-            ("redis", "redis"),
-            ("memcached", "memcached"),
-            ("mongodb", "mongodb"),
-            ("elasticsearch", "elasticsearch"),
-            ("opensearch", "opensearch"),
-        ];
-        for (db, expected) in dedicated_systems {
-            assert_eq!(
-                kind_type(SpanKind::Client, "db.system", Some(db)),
-                expected,
-                "db.system={db}"
-            );
-        }
+        assert_client_db_types(
+            [
+                ("cassandra", "cassandra"),
+                ("redis", "redis"),
+                ("memcached", "memcached"),
+                ("mongodb", "mongodb"),
+                ("elasticsearch", "elasticsearch"),
+                ("opensearch", "opensearch"),
+            ]
+            .into_iter()
+            .map(|(db, expected)| ("db.system", db, expected)),
+        );
 
-        let generic_db_systems = [
-            "hive",
-            "hbase",
-            "neo4j",
-            "couchbase",
-            "couchdb",
-            "cosmosdb",
-            "azure.cosmosdb",
-            "dynamodb",
-            "aws.dynamodb",
-            "geode",
-            "postgres",
-            "unknown_db",
-        ];
-        for db in generic_db_systems {
-            assert_eq!(
-                kind_type(SpanKind::Client, "db.system", Some(db)),
-                "db",
-                "db.system={db}"
-            );
-        }
+        assert_client_db_types(
+            [
+                "hive",
+                "hbase",
+                "neo4j",
+                "couchbase",
+                "couchdb",
+                "cosmosdb",
+                "azure.cosmosdb",
+                "dynamodb",
+                "aws.dynamodb",
+                "geode",
+                "postgres",
+                "unknown_db",
+            ]
+            .into_iter()
+            .map(|db| ("db.system", db, "db")),
+        );
 
         // Newer OTel semconv `db.system.name` attribute
         assert_eq!(
             kind_type(SpanKind::Client, "db.system.name", Some("postgresql")),
             "sql"
         );
-        // Non-fallback order: a raw non-empty `db.system` that normalizes to `""`
-        // does not fall back to `db.system.name` (matching Agent `lookupString`).
+        // Non-fallback order: a raw non-empty `db.system.name` that normalizes to `""`
+        // does not fall back to `db.system` (matching Agent `lookupString`).
         let mut span = span("query");
         span.kind = SpanKind::Client;
-        span.attributes.insert("db.system", "   ".into());
-        span.attributes
-            .insert("db.system.name", "postgresql".into());
+        span.attributes.insert("db.system.name", "   ".into());
+        span.attributes.insert("db.system", "postgresql".into());
         assert_eq!(derive_span_type(&span, &Resource::default()), "http");
     }
 
     #[test]
     fn sql_db_types_follow_agent_v2() {
-        let sql_systems = [
-            "other_sql",
-            "mssql",
-            "microsoft.sql_server",
-            "mysql",
-            "oracle",
-            "oracle.db",
-            "db2",
-            "ibm.db2",
-            "postgresql",
-            "redshift",
-            "aws.redshift",
-            "cloudscape",
-            "hsqldb",
-            "maxdb",
-            "sap.maxdb",
-            "ingres",
-            "actian.ingres",
-            "firstsql",
-            "edb",
-            "cache",
-            "intersystems.cache",
-            "firebird",
-            "firebirdsql",
-            "derby",
-            "informix",
-            "ibm.informix",
-            "mariadb",
-            "sqlite",
-            "sybase",
-            "teradata",
-            "vertica",
-            "h2",
-            "h2database",
-            "coldfusion",
-            "cockroachdb",
-            "progress",
-            "hanadb",
-            "sap.hana",
-            "adabas",
-            "softwareag.adabas",
-            "filemaker",
-            "instantdb",
-            "interbase",
-            "netezza",
-            "ibm.netezza",
-            "pervasive",
-            "pointbase",
-            "clickhouse",
-        ];
-        for db in sql_systems {
-            assert_eq!(
-                kind_type(SpanKind::Client, "db.system", Some(db)),
-                "sql",
-                "db.system={db}"
-            );
-        }
+        assert_client_db_types(
+            [
+                "other_sql",
+                "mssql",
+                "microsoft.sql_server",
+                "mysql",
+                "oracle",
+                "oracle.db",
+                "db2",
+                "ibm.db2",
+                "postgresql",
+                "redshift",
+                "aws.redshift",
+                "cloudscape",
+                "hsqldb",
+                "maxdb",
+                "sap.maxdb",
+                "ingres",
+                "actian.ingres",
+                "firstsql",
+                "edb",
+                "cache",
+                "intersystems.cache",
+                "firebird",
+                "firebirdsql",
+                "derby",
+                "informix",
+                "ibm.informix",
+                "mariadb",
+                "sqlite",
+                "sybase",
+                "teradata",
+                "vertica",
+                "h2",
+                "h2database",
+                "coldfusion",
+                "cockroachdb",
+                "progress",
+                "hanadb",
+                "sap.hana",
+                "adabas",
+                "softwareag.adabas",
+                "filemaker",
+                "instantdb",
+                "interbase",
+                "netezza",
+                "ibm.netezza",
+                "pervasive",
+                "pointbase",
+                "clickhouse",
+            ]
+            .into_iter()
+            .map(|db| ("db.system", db, "sql")),
+        );
     }
 
     #[test]
@@ -475,59 +475,44 @@ mod tests {
         span.attributes.insert("db.system", AttrValue::Integer(1));
         assert_eq!(derive_span_type(&span, &resource), "redis");
 
-        // Earlier concept key (`db.system`) on resource wins over later key (`db.system.name`) on span.
+        // Earlier concept key (`db.system.name`) on span wins over later key (`db.system`) on resource.
         span.attributes
             .insert("db.system.name", AttrValue::String("postgresql".into()));
-        assert_eq!(derive_span_type(&span, &resource), "redis");
+        assert_eq!(derive_span_type(&span, &resource), "sql");
 
-        // When `db.system` is absent/non-string on both, `db.system.name` is used.
+        // Earlier concept key (`db.system.name`) on resource wins over later key (`db.system`) on span.
+        span.attributes.remove("db.system.name");
+        span.attributes
+            .insert("db.system", AttrValue::String("postgresql".into()));
         resource
             .attributes
-            .insert("db.system", AttrValue::Integer(1));
+            .insert("db.system.name", AttrValue::String("redis".into()));
+        assert_eq!(derive_span_type(&span, &resource), "redis");
+
+        // When `db.system.name` is absent/non-string on both, `db.system` is used.
+        resource
+            .attributes
+            .insert("db.system.name", AttrValue::Integer(1));
         assert_eq!(derive_span_type(&span, &resource), "sql");
 
         // Non-string on both keys falls through to "http".
-        span.attributes
-            .insert("db.system.name", AttrValue::Integer(1));
+        span.attributes.insert("db.system", AttrValue::Integer(1));
+        resource
+            .attributes
+            .insert("db.system", AttrValue::Integer(1));
         assert_eq!(derive_span_type(&span, &resource), "http");
 
         // Tag value normalization (case, trailing illegal chars, collapsed internal illegal chars, all-illegal -> "").
-        assert_eq!(
-            kind_type(SpanKind::Client, "db.system", Some("Redis")),
-            "redis"
-        );
-        assert_eq!(
-            kind_type(SpanKind::Client, "db.system.name", Some("PostgreSQL")),
-            "sql"
-        );
-        assert_eq!(
-            kind_type(
-                SpanKind::Client,
-                "db.system.name",
-                Some("Microsoft.SQL_Server")
-            ),
-            "sql"
-        );
-        assert_eq!(
-            kind_type(SpanKind::Client, "db.system", Some("redis  ")),
-            "redis"
-        );
-        assert_eq!(
-            kind_type(SpanKind::Client, "db.system", Some("other  sql")),
-            "sql"
-        );
-        assert_eq!(
-            kind_type(SpanKind::Client, "db.system", Some("  redis")),
-            "db"
-        );
-        assert_eq!(
-            kind_type(SpanKind::Client, "db.system", Some("___")),
-            "http"
-        );
-        assert_eq!(
-            kind_type(SpanKind::Client, "db.system", Some("   ")),
-            "http"
-        );
+        assert_client_db_types([
+            ("db.system", "Redis", "redis"),
+            ("db.system.name", "PostgreSQL", "sql"),
+            ("db.system.name", "Microsoft.SQL_Server", "sql"),
+            ("db.system", "redis  ", "redis"),
+            ("db.system", "other  sql", "sql"),
+            ("db.system", "  redis", "db"),
+            ("db.system", "___", "http"),
+            ("db.system", "   ", "http"),
+        ]);
     }
 
     #[test]
