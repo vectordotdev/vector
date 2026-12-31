@@ -19,8 +19,7 @@ components: transforms: dedupe: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	configuration: generated.components.transforms.dedupe.configuration

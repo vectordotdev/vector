@@ -20,8 +20,7 @@ components: transforms: metric_to_log: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	configuration: generated.components.transforms.metric_to_log.configuration

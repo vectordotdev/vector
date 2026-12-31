@@ -33,7 +33,7 @@ use crate::{
     tls::TlsConfig,
 };
 
-pub struct CloudwatchLogsClientBuilder;
+pub(super) struct CloudwatchLogsClientBuilder;
 
 impl ClientBuilder for CloudwatchLogsClientBuilder {
     type Client = aws_sdk_cloudwatchlogs::client::Client;
@@ -64,21 +64,36 @@ fn retention_days<'de, D>(deserializer: D) -> Result<u32, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let days: u32 = Deserialize::deserialize(deserializer)?;
     const ALLOWED_VALUES: &[u32] = &[
         1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557,
         2922, 3288, 3653,
     ];
+    let days: u32 = Deserialize::deserialize(deserializer)?;
     if ALLOWED_VALUES.contains(&days) {
         Ok(days)
     } else {
-        let msg = format!("one of allowed values: {ALLOWED_VALUES:?}").to_owned();
+        let msg = format!("one of allowed values: {ALLOWED_VALUES:?}");
         let expected: &str = msg.as_str();
         Err(de::Error::invalid_value(
             de::Unexpected::Signed(days.into()),
             &expected,
         ))
     }
+}
+
+/// The [log group class][log_group_class] of a log group, set when Vector creates it.
+///
+/// [log_group_class]: https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/CloudWatch_Logs_Log_Classes.html
+#[configurable_component]
+#[derive(Clone, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LogGroupClass {
+    /// Standard log group class with the full set of CloudWatch Logs features.
+    #[default]
+    Standard,
+
+    /// Infrequent Access log group class with a lower ingestion cost and a reduced feature set.
+    InfrequentAccess,
 }
 
 /// Configuration for the `aws_cloudwatch_logs` sink.
@@ -157,7 +172,7 @@ pub struct CloudwatchLogsSinkConfig {
 
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     pub acknowledgements: AcknowledgementsConfig,
@@ -180,9 +195,22 @@ pub struct CloudwatchLogsSinkConfig {
 
     #[serde(flatten)]
     pub confinement: ConfinementConfig,
+
+    /// The [log group class][log_group_class] of the target log group.
+    ///
+    /// Only applies when Vector creates the log group, i.e. when `create_missing_group` is `true`.
+    ///
+    /// Defaults to `standard` when creating the group without this optional configuration.
+    ///
+    /// [log_group_class]: https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/CloudWatch_Logs_Log_Classes.html
+    #[serde(default)]
+    pub log_group_class: Option<LogGroupClass>,
 }
 
 impl CloudwatchLogsSinkConfig {
+    /// # Errors
+    /// Returns an error if the region cannot be resolved or the credentials or HTTP client
+    /// cannot be configured.
     pub async fn create_client(&self, proxy: &ProxyConfig) -> crate::Result<CloudwatchLogsClient> {
         create_client::<CloudwatchLogsClientBuilder>(
             &CloudwatchLogsClientBuilder {},
@@ -235,6 +263,7 @@ impl ValidatedSink for CloudwatchLogsSinkConfig {
                 .confine(&self.confinement, Self::NAME, "group_name")?;
         let batcher_settings = self.batch.into_batcher_settings()?;
         let headers = validate_headers(&self.request.headers)?;
+        self.encoding.validate()?;
 
         Ok(ValidatedCloudwatchLogs {
             group_template,
@@ -290,22 +319,23 @@ impl GenerateConfig for CloudwatchLogsSinkConfig {
 fn default_config(encoding: EncodingConfig) -> CloudwatchLogsSinkConfig {
     CloudwatchLogsSinkConfig {
         encoding,
-        group_name: Default::default(),
-        stream_name: Default::default(),
-        region: Default::default(),
+        group_name: Template::default(),
+        stream_name: UnconfinedTemplate::default(),
+        region: RegionOrEndpoint::default(),
         create_missing_group: true,
         create_missing_stream: true,
-        retention: Default::default(),
-        compression: Default::default(),
-        batch: Default::default(),
-        request: Default::default(),
-        tls: Default::default(),
-        assume_role: Default::default(),
-        auth: Default::default(),
-        acknowledgements: Default::default(),
-        kms_key: Default::default(),
-        tags: Default::default(),
-        confinement: Default::default(),
+        retention: Retention::default(),
+        compression: Compression::default(),
+        batch: BatchConfig::default(),
+        request: RequestConfig::default(),
+        tls: None,
+        assume_role: None,
+        auth: AwsAuthentication::default(),
+        acknowledgements: AcknowledgementsConfig::default(),
+        kms_key: None,
+        tags: None,
+        confinement: ConfinementConfig::default(),
+        log_group_class: None,
     }
 }
 
@@ -382,6 +412,18 @@ mod tests {
         let (name, value) = validated.headers.iter().next().unwrap();
         assert_eq!(name.inner(), "x-custom-header");
         assert_eq!(value, "custom-value");
+    }
+
+    #[test]
+    fn rejects_invalid_log_group_class() {
+        let mut config = serde_json::to_value(super::default_config(
+            JsonSerializerConfig::default().into(),
+        ))
+        .unwrap();
+        config["log_group_class"] = "gibberish".into();
+        let error = serde_json::from_value::<CloudwatchLogsSinkConfig>(config)
+            .expect_err("invalid log group class should be rejected");
+        assert!(error.to_string().contains("gibberish"), "{error}");
     }
 
     #[test]

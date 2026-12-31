@@ -6,6 +6,7 @@ use std::{
     sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
+use vector_lib::internal_event::{emit, register};
 
 use aws_sdk_s3::{Client as S3Client, operation::get_object::GetObjectError};
 use aws_sdk_sqs::{
@@ -40,12 +41,13 @@ use vector_lib::{
     source_sender::SendError,
 };
 
+use super::{BUCKET, METADATA, OBJECT, REGION, TIMESTAMP};
 use crate::{
     SourceSender,
     aws::{AwsAuthentication, AwsTimeout},
     codecs::Decoder,
     common::backoff::ExponentialBackoff,
-    config::{SourceAcknowledgementsConfig, SourceContext},
+    config::SourceContext,
     event::{BatchNotifier, BatchStatus, EstimatedJsonEncodedSizeOf, Event, LogEvent},
     internal_events::{
         EventsReceived, S3ObjectProcessingFailed, S3ObjectProcessingSucceeded,
@@ -59,6 +61,9 @@ use crate::{
     sources::aws_s3::AwsS3Config,
     tls::TlsConfig,
 };
+use vrl::value::Value;
+
+use super::{NotificationBatch, NotificationParser, S3ObjectReference};
 
 static SUPPORTED_S3_EVENT_VERSION: LazyLock<semver::VersionReq> =
     LazyLock::new(|| semver::VersionReq::parse("~2").unwrap());
@@ -101,15 +106,30 @@ pub(super) struct Config {
     #[configurable(validation(format = "uri"))]
     pub(super) queue_url: String,
 
+    /// Custom endpoint for SQS API requests. Defaults to the top-level `endpoint` if set.
+    #[configurable(metadata(docs::examples = "http://localhost:9324"))]
+    #[configurable(validation(format = "uri"))]
+    pub(super) endpoint: Option<String>,
+
     /// How long to wait while polling the queue for new messages, in seconds.
     ///
     /// Generally, this should not be changed unless instructed to do so, as if messages are available,
     /// they are always consumed, regardless of the value of `poll_secs`.
+    ///
+    /// Maps to the SQS `ReceiveMessage` `WaitTimeSeconds` parameter, which is
+    /// [capped at 20 seconds by AWS][aws_docs]. Values above 20 are rejected by AWS and result in
+    /// silent ingestion failure, so this field is constrained to the same range.
+    ///
+    /// [aws_docs]: https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_ReceiveMessage.html
     // NOTE: We restrict this to u32 for safe conversion to i32 later.
     // NOTE: This value isn't used as a `Duration` downstream, so we don't bother using `serde_with`
-    #[serde(default = "default_poll_secs")]
+    #[serde(
+        default = "default_poll_secs",
+        deserialize_with = "crate::common::sqs::deserialize_poll_secs"
+    )]
     #[derivative(Default(value = "default_poll_secs()"))]
     #[configurable(metadata(docs::type_unit = "seconds"))]
+    #[configurable(validation(range(max = 20)))]
     pub(super) poll_secs: u32,
 
     /// The visibility timeout to use for messages, in seconds.
@@ -158,7 +178,7 @@ pub(super) struct Config {
     /// Defaults to 10
     ///
     /// Should be set to a smaller value when the files are large to help prevent the ingestion of
-    /// one file from causing the other files to exceed the visibility_timeout. Valid values are 1 - 10
+    /// one file from causing the other files to exceed the `visibility_timeout`. Valid values are 1 - 10
     // NOTE: We restrict this to u32 for safe conversion to i32 later.
     #[serde(default = "default_max_number_of_messages")]
     #[derivative(Default(value = "default_max_number_of_messages()"))]
@@ -189,6 +209,12 @@ pub(super) struct Config {
     pub(super) deferred: Option<DeferredConfig>,
 }
 
+impl Config {
+    pub(super) fn endpoint_or(&self, fallback: Option<String>) -> Option<String> {
+        self.endpoint.clone().or(fallback)
+    }
+}
+
 pub(super) struct S3Options {
     pub(super) compression: super::Compression,
     pub(super) request_payer: Option<super::S3RequestPayer>,
@@ -210,6 +236,10 @@ const fn default_true() -> bool {
     true
 }
 
+const SOURCE_TYPE: &str = "source_type";
+const INGEST_TIMESTAMP: &str = "ingest_timestamp";
+const VECTOR: &str = "vector";
+
 #[derive(Debug, Snafu)]
 pub(super) enum IngestorNewError {
     #[snafu(display("Invalid value for max_number_of_messages {}", messages))]
@@ -228,6 +258,13 @@ pub enum ProcessingError {
         source: serde_json::Error,
         message_id: String,
     },
+    #[snafu(display("Could not parse SQS message with id {message_id}: {source}"))]
+    MessageParseError {
+        source: Box<dyn std::error::Error + Send + Sync>,
+        message_id: String,
+    },
+    #[snafu(display("Age-based deferral requires a notification publication timestamp"))]
+    MissingPublicationTimestamp,
     #[snafu(display("Failed to fetch s3://{}/{}: {}", bucket, key, source))]
     GetObject {
         source: SdkError<GetObjectError, HttpResponse>,
@@ -283,6 +320,10 @@ pub enum ProcessingError {
     },
 }
 
+// Box the large AWS errors so each iterator result stays small.
+type ProcessingBatches =
+    Box<dyn Iterator<Item = Result<NotificationBatch, Box<ProcessingError>>> + Send>;
+
 pub struct State {
     region: Region,
 
@@ -302,14 +343,20 @@ pub struct State {
     decoder: Decoder,
 
     deferred: Option<DeferredConfig>,
+    notification_parser: Option<Arc<dyn NotificationParser>>,
+    source_type: &'static str,
 }
 
 pub(super) struct Ingestor {
-    state: Arc<State>,
+    state: State,
 }
 
 impl Ingestor {
-    pub(super) async fn new(
+    #[allow(
+        clippy::cast_possible_wrap,
+        reason = "Preserve the existing numeric conversion semantics of this source. https://github.com/vectordotdev/vector/issues/23659"
+    )]
+    pub(super) fn new(
         region: Region,
         sqs_client: SqsClient,
         s3_client: S3Client,
@@ -323,7 +370,7 @@ impl Ingestor {
                 messages: config.max_number_of_messages,
             });
         }
-        let state = Arc::new(State {
+        let state = State {
             region,
 
             s3_client,
@@ -337,30 +384,41 @@ impl Ingestor {
             max_number_of_messages: config.max_number_of_messages as i32,
             client_concurrency: config
                 .client_concurrency
-                .map(|n| n.get())
-                .unwrap_or_else(crate::num_threads),
+                .map_or_else(vector_lib::num_threads, NonZeroUsize::get),
             visibility_timeout_secs: config.visibility_timeout_secs as i32,
             delete_message: config.delete_message,
             delete_failed_message: config.delete_failed_message,
             decoder,
 
             deferred: config.deferred,
-        });
+            notification_parser: None,
+            source_type: AwsS3Config::NAME,
+        };
 
         Ok(Ingestor { state })
+    }
+
+    pub(super) fn with_notification_parser(
+        mut self,
+        parser: Arc<dyn NotificationParser>,
+        source_type: &'static str,
+    ) -> Self {
+        self.state.notification_parser = Some(parser);
+        self.state.source_type = source_type;
+        self
     }
 
     pub(super) async fn run(
         self,
         cx: SourceContext,
-        acknowledgements: SourceAcknowledgementsConfig,
         log_namespace: LogNamespace,
     ) -> Result<(), ()> {
-        let acknowledgements = cx.do_acknowledgements(acknowledgements);
+        let acknowledgements = cx.acknowledgements;
+        let state = Arc::new(self.state);
         let mut handles = Vec::new();
-        for _ in 0..self.state.client_concurrency {
+        for _ in 0..state.client_concurrency {
             let process = IngestorProcess::new(
-                Arc::clone(&self.state),
+                Arc::clone(&state),
                 cx.out.clone(),
                 cx.shutdown.clone(),
                 log_namespace,
@@ -410,8 +468,8 @@ impl IngestorProcess {
             shutdown,
             acknowledgements,
             log_namespace,
-            bytes_received: register!(BytesReceived::from(Protocol::HTTP)),
-            events_received: register!(EventsReceived),
+            bytes_received: register(BytesReceived::from(Protocol::HTTP)),
+            events_received: register(EventsReceived),
             backoff: ExponentialBackoff::default().max_delay(Duration::from_secs(30)),
         }
     }
@@ -424,35 +482,36 @@ impl IngestorProcess {
             select! {
                 _ = &mut shutdown => break,
                 result = self.run_once() => {
-                    match result {
-                        Ok(()) => {
-                            // Reset backoff on successful receive
-                            self.backoff.reset();
-                        }
-                        Err(_) => {
-                            let delay = self.backoff.next().expect("backoff never ends");
-                            trace!(
-                                delay_ms = delay.as_millis(),
-                                "`run_once` failed, will retry after delay.",
-                            );
-                            tokio::time::sleep(delay).await;
-                        }
+                    if let Ok(()) = result {
+                        // Reset backoff on successful receive
+                        self.backoff.reset();
+                    } else {
+                        let delay = self.backoff.next().expect("backoff never ends");
+                        trace!(
+                            delay_ms = delay.as_millis(),
+                            "`run_once` failed, will retry after delay.",
+                        );
+                        tokio::time::sleep(delay).await;
                     }
                 },
             }
         }
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Splitting this source routine is deferred to keep the lint cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
+    )]
     async fn run_once(&mut self) -> Result<(), ()> {
         let messages = match self.receive_messages().await {
             Ok(messages) => {
-                emit!(SqsMessageReceiveSucceeded {
+                emit(SqsMessageReceiveSucceeded {
                     count: messages.len(),
                 });
                 messages
             }
             Err(err) => {
-                emit!(SqsMessageReceiveError { error: &err });
+                emit(SqsMessageReceiveError { error: &err });
                 return Err(());
             }
         };
@@ -477,8 +536,8 @@ impl IngestorProcess {
                 .unwrap_or_else(|| "<unknown>".to_owned());
             match self.handle_sqs_message(message.clone()).await {
                 Ok(()) => {
-                    emit!(SqsMessageProcessingSucceeded {
-                        message_id: &message_id
+                    emit(SqsMessageProcessingSucceeded {
+                        message_id: &message_id,
                     });
                     if self.state.delete_message {
                         trace!(
@@ -498,8 +557,8 @@ impl IngestorProcess {
                 Err(err) => {
                     match err {
                         ProcessingError::FileTooOld { .. } => {
-                            emit!(SqsMessageProcessingSucceeded {
-                                message_id: &message_id
+                            emit(SqsMessageProcessingSucceeded {
+                                message_id: &message_id,
                             });
                             if let Some(deferred) = &self.state.deferred {
                                 trace!(
@@ -534,7 +593,7 @@ impl IngestorProcess {
                             }
                         }
                         _ => {
-                            emit!(SqsMessageProcessingError {
+                            emit(SqsMessageProcessingError {
                                 message_id: &message_id,
                                 error: &err,
                             });
@@ -557,19 +616,19 @@ impl IngestorProcess {
             {
                 Ok(result) => {
                     if !result.successful.is_empty() {
-                        emit!(SqsMessageSentSucceeded {
+                        emit(SqsMessageSentSucceeded {
                             message_ids: result.successful,
-                        })
+                        });
                     }
 
                     if !result.failed.is_empty() {
-                        emit!(SqsMessageSentPartialError {
-                            entries: result.failed
-                        })
+                        emit(SqsMessageSentPartialError {
+                            entries: result.failed,
+                        });
                     }
                 }
                 Err(err) => {
-                    emit!(SqsMessageSendBatchError {
+                    emit(SqsMessageSendBatchError {
                         entries: cloned_entries,
                         error: err,
                     });
@@ -584,19 +643,19 @@ impl IngestorProcess {
                     // Batch deletes can have partial successes/failures, so we have to check
                     // for both cases and emit accordingly.
                     if !result.successful.is_empty() {
-                        emit!(SqsMessageDeleteSucceeded {
+                        emit(SqsMessageDeleteSucceeded {
                             message_ids: result.successful,
                         });
                     }
 
                     if !result.failed.is_empty() {
-                        emit!(SqsMessageDeletePartialError {
-                            entries: result.failed
+                        emit(SqsMessageDeletePartialError {
+                            entries: result.failed,
                         });
                     }
                 }
                 Err(err) => {
-                    emit!(SqsMessageDeleteBatchError {
+                    emit(SqsMessageDeleteBatchError {
                         entries: cloned_entries,
                         error: err,
                     });
@@ -606,101 +665,101 @@ impl IngestorProcess {
         Ok(())
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "Preserve the existing AWS SDK and processing error types"
+    )]
     async fn handle_sqs_message(&mut self, message: Message) -> Result<(), ProcessingError> {
-        let sqs_body = message.body.unwrap_or_default();
-        let sqs_body = serde_json::from_str::<SnsNotification>(sqs_body.as_ref())
-            .map(|notification| notification.message)
-            .unwrap_or(sqs_body);
-        let s3_event: SqsEvent =
-            serde_json::from_str(sqs_body.as_ref()).context(InvalidSqsMessageSnafu {
-                message_id: message
-                    .message_id
-                    .clone()
-                    .unwrap_or_else(|| "<empty>".to_owned()),
-            })?;
-
-        match s3_event {
-            SqsEvent::TestEvent(_s3_test_event) => {
-                debug!(?message.message_id, message = "Found S3 Test Event.");
-                Ok(())
+        let batches: ProcessingBatches = match &self.state.notification_parser {
+            Some(parser) => {
+                let message_id = message.message_id.unwrap_or_else(|| "<empty>".to_owned());
+                Box::new(
+                    parser
+                        .parse(message.body.as_deref().unwrap_or_default())
+                        .into_iter()
+                        .map(move |result| {
+                            result.map_err(|source| {
+                                Box::new(ProcessingError::MessageParseError {
+                                    source,
+                                    message_id: message_id.clone(),
+                                })
+                            })
+                        }),
+                )
             }
-            SqsEvent::Event(s3_event) => self.handle_s3_event(s3_event).await,
-        }
-    }
+            None => parse_s3_notification(message).map_err(|error| *error)?,
+        };
 
-    async fn handle_s3_event(&mut self, s3_event: S3Event) -> Result<(), ProcessingError> {
-        for record in s3_event.records {
-            self.handle_s3_event_record(record, self.log_namespace)
-                .await?
+        for batch in batches {
+            self.handle_notification_batch(batch.map_err(|error| *error)?)
+                .await?;
         }
         Ok(())
     }
 
-    async fn handle_s3_event_record(
+    #[allow(
+        clippy::result_large_err,
+        reason = "Preserve the existing AWS SDK and processing error types"
+    )]
+    async fn handle_notification_batch(
         &mut self,
-        s3_event: S3EventRecord,
-        log_namespace: LogNamespace,
+        batch: NotificationBatch,
     ) -> Result<(), ProcessingError> {
-        let event_version: semver::Version = s3_event.event_version.clone().into();
-        if !SUPPORTED_S3_EVENT_VERSION.matches(&event_version) {
-            return Err(ProcessingError::UnsupportedS3EventVersion {
-                version: event_version.clone(),
-            });
-        }
-
-        if s3_event.event_name.kind != "ObjectCreated" {
-            emit!(SqsS3EventRecordInvalidEventIgnored {
-                bucket: &s3_event.s3.bucket.name,
-                key: &s3_event.s3.object.key,
-                kind: &s3_event.event_name.kind,
-                name: &s3_event.event_name.name,
-            });
-            return Ok(());
-        }
-
-        // S3 has to send notifications to a queue in the same region so I don't think this will
-        // actually ever be hit unless messages are being forwarded from one queue to another
-        if self.state.region.as_ref() != s3_event.aws_region.as_str() {
-            return Err(ProcessingError::WrongRegion {
-                bucket: s3_event.s3.bucket.name.clone(),
-                key: s3_event.s3.object.key.clone(),
-                region: s3_event.aws_region,
-            });
-        }
-
-        if let Some(deferred) = &self.state.deferred {
-            let delta = Utc::now() - s3_event.event_time;
-            if delta.num_seconds() > deferred.max_age_secs as i64 {
-                return Err(ProcessingError::FileTooOld {
-                    bucket: s3_event.s3.bucket.name.clone(),
-                    key: s3_event.s3.object.key.clone(),
-                    deferred_queue: deferred.queue_url.clone(),
+        for object in &batch.objects {
+            if self.state.region.as_ref() != object.region {
+                return Err(ProcessingError::WrongRegion {
+                    bucket: object.bucket.clone(),
+                    key: object.key.clone(),
+                    region: object.region.clone(),
                 });
             }
         }
 
+        if let Some(deferred) = &self.state.deferred {
+            check_notification_age(&batch, deferred, Utc::now()).map_err(|error| *error)?;
+        }
+        for object in batch.objects {
+            self.handle_s3_object(object, self.log_namespace).await?;
+        }
+        Ok(())
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Splitting this source routine is deferred to keep the lint cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
+    )]
+    #[allow(
+        clippy::result_large_err,
+        reason = "Preserve the existing AWS SDK and processing error types"
+    )]
+    async fn handle_s3_object(
+        &mut self,
+        reference: S3ObjectReference,
+        log_namespace: LogNamespace,
+    ) -> Result<(), ProcessingError> {
         let download_start = Instant::now();
+        let source_type = self.state.source_type;
 
         let object_result = self
             .state
             .s3_client
             .get_object()
-            .bucket(s3_event.s3.bucket.name.clone())
-            .key(s3_event.s3.object.key.clone())
+            .bucket(reference.bucket.clone())
+            .key(reference.key.clone())
             .set_request_payer(self.state.s3_options.request_payer.map(Into::into))
             .send()
             .await
             .context(GetObjectSnafu {
-                bucket: s3_event.s3.bucket.name.clone(),
-                key: s3_event.s3.object.key.clone(),
+                bucket: reference.bucket.clone(),
+                key: reference.key.clone(),
             });
 
         let object = object_result?;
 
         debug!(
             message = "Got S3 object from SQS notification.",
-            bucket = s3_event.s3.bucket.name,
-            key = s3_event.s3.object.key,
+            bucket = reference.bucket,
+            key = reference.key,
         );
 
         let metadata = object.metadata;
@@ -714,7 +773,7 @@ impl IngestorProcess {
         let (batch, receiver) = BatchNotifier::maybe_new_with_receiver(self.acknowledgements);
         let object_reader = super::s3_object_decoder(
             self.state.s3_options.compression,
-            &s3_event.s3.object.key,
+            &reference.key,
             object.content_encoding.as_deref(),
             object.content_type.as_deref(),
             object.body,
@@ -757,7 +816,7 @@ impl IngestorProcess {
                     lines.map(|line| ((), line, ())),
                     line_agg::Logic::new(config.clone()),
                 )
-                .map(|(_src, line, _context, _lastline_context)| line),
+                .map(|aggregated| aggregated.line),
             ),
             None => lines,
         };
@@ -780,8 +839,9 @@ impl IngestorProcess {
                         handle_single_log(
                             log_event,
                             log_namespace,
-                            &s3_event,
-                            &metadata,
+                            source_type,
+                            &reference,
+                            metadata.as_ref(),
                             timestamp,
                         );
                     }
@@ -793,10 +853,10 @@ impl IngestorProcess {
         });
 
         let send_error = match self.out.send_event_stream(&mut stream).await {
-            Ok(_) => None,
+            Ok(()) => None,
             Err(SendError::Closed) => {
                 let (count, _) = stream.size_hint();
-                emit!(StreamClosedError { count });
+                emit(StreamClosedError { count });
                 Some(SendError::Closed)
             }
             Err(SendError::Timeout) => unreachable!("No timeout is configured here"),
@@ -806,13 +866,13 @@ impl IngestorProcess {
         // so we explicitly drop it so that we can again utilize `read_error` below.
         drop(stream);
 
-        let bucket = &s3_event.s3.bucket.name;
+        let bucket = &reference.bucket;
         let duration = download_start.elapsed();
 
         if read_error.is_some() {
-            emit!(S3ObjectProcessingFailed { bucket, duration });
+            emit(S3ObjectProcessingFailed { bucket, duration });
         } else {
-            emit!(S3ObjectProcessingSucceeded { bucket, duration });
+            emit(S3ObjectProcessingSucceeded { bucket, duration });
         }
 
         // The BatchNotifier is cloned for each LogEvent in the batch stream, but the last
@@ -822,14 +882,14 @@ impl IngestorProcess {
         if let Some(error) = read_error {
             Err(ProcessingError::ReadObject {
                 source: error,
-                bucket: s3_event.s3.bucket.name.clone(),
-                key: s3_event.s3.object.key.clone(),
+                bucket: reference.bucket.clone(),
+                key: reference.key.clone(),
             })
         } else if let Some(error) = send_error {
             Err(ProcessingError::PipelineSend {
                 source: error,
-                bucket: s3_event.s3.bucket.name.clone(),
-                key: s3_event.s3.object.key.clone(),
+                bucket: reference.bucket.clone(),
+                key: reference.key.clone(),
             })
         } else {
             match receiver {
@@ -840,30 +900,30 @@ impl IngestorProcess {
                         BatchStatus::Delivered => {
                             debug!(
                                 message = "S3 object from SQS delivered.",
-                                bucket = s3_event.s3.bucket.name,
-                                key = s3_event.s3.object.key,
+                                bucket = reference.bucket,
+                                key = reference.key,
                             );
                             Ok(())
                         }
                         BatchStatus::Errored => Err(ProcessingError::ErrorAcknowledgement {
-                            bucket: s3_event.s3.bucket.name,
-                            key: s3_event.s3.object.key,
-                            region: s3_event.aws_region,
+                            bucket: reference.bucket,
+                            key: reference.key,
+                            region: reference.region,
                         }),
                         BatchStatus::Rejected => {
                             if self.state.delete_failed_message {
                                 warn!(
                                     message =
                                         "S3 object from SQS was rejected. Deleting failed message.",
-                                    bucket = s3_event.s3.bucket.name,
-                                    key = s3_event.s3.object.key,
+                                    bucket = reference.bucket,
+                                    key = reference.key,
                                 );
                                 Ok(())
                             } else {
                                 Err(ProcessingError::ErrorAcknowledgement {
-                                    bucket: s3_event.s3.bucket.name,
-                                    key: s3_event.s3.object.key,
-                                    region: s3_event.aws_region,
+                                    bucket: reference.bucket,
+                                    key: reference.key,
+                                    region: reference.region,
                                 })
                             }
                         }
@@ -873,6 +933,10 @@ impl IngestorProcess {
         }
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "Preserve the existing AWS SDK and processing error types"
+    )]
     async fn receive_messages(
         &mut self,
     ) -> Result<Vec<Message>, SdkError<ReceiveMessageError, HttpResponse>> {
@@ -888,6 +952,10 @@ impl IngestorProcess {
             .await
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "Preserve the existing AWS SDK and processing error types"
+    )]
     async fn delete_messages(
         &mut self,
         entries: Vec<DeleteMessageBatchRequestEntry>,
@@ -901,6 +969,10 @@ impl IngestorProcess {
             .await
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "Preserve the existing AWS SDK and processing error types"
+    )]
     async fn send_messages(
         &mut self,
         entries: Vec<SendMessageBatchRequestEntry>,
@@ -916,34 +988,110 @@ impl IngestorProcess {
     }
 }
 
+#[allow(
+    clippy::cast_possible_wrap,
+    reason = "Preserve the existing numeric conversion semantics of this source. https://github.com/vectordotdev/vector/issues/23659"
+)]
+pub(super) fn check_notification_age(
+    batch: &NotificationBatch,
+    deferred: &DeferredConfig,
+    now: DateTime<Utc>,
+) -> Result<(), Box<ProcessingError>> {
+    if let Some(object) = batch.objects.first() {
+        let published_at = batch
+            .published_at
+            .ok_or(ProcessingError::MissingPublicationTimestamp)?;
+        if (now - published_at).num_seconds() > deferred.max_age_secs as i64 {
+            return Err(Box::new(ProcessingError::FileTooOld {
+                bucket: object.bucket.clone(),
+                key: object.key.clone(),
+                deferred_queue: deferred.queue_url.clone(),
+            }));
+        }
+    }
+    Ok(())
+}
+
+// Parse the whole message before any downloads, but validate records as we reach
+// them. This preserves delivery of earlier records if a later version is unsupported.
+fn parse_s3_notification(message: Message) -> Result<ProcessingBatches, Box<ProcessingError>> {
+    let sqs_body = message.body.unwrap_or_default();
+    let sqs_body = serde_json::from_str::<SnsNotification>(&sqs_body)
+        .map(|notification| notification.message)
+        .unwrap_or(sqs_body);
+    let s3_event: SqsEvent = serde_json::from_str(&sqs_body).context(InvalidSqsMessageSnafu {
+        message_id: message
+            .message_id
+            .clone()
+            .unwrap_or_else(|| "<empty>".to_owned()),
+    })?;
+    let records = match s3_event {
+        SqsEvent::TestEvent(_s3_test_event) => {
+            debug!(?message.message_id, message = "Found S3 Test Event.");
+            Vec::new()
+        }
+        SqsEvent::Event(s3_event) => s3_event.records,
+    };
+    Ok(Box::new(records.into_iter().filter_map(s3_record_batch)))
+}
+
+fn s3_record_batch(
+    record: S3EventRecord,
+) -> Option<Result<NotificationBatch, Box<ProcessingError>>> {
+    let event_version: semver::Version = record.event_version.into();
+    if !SUPPORTED_S3_EVENT_VERSION.matches(&event_version) {
+        return Some(Err(Box::new(ProcessingError::UnsupportedS3EventVersion {
+            version: event_version,
+        })));
+    }
+    if record.event_name.kind != "ObjectCreated" {
+        emit(SqsS3EventRecordInvalidEventIgnored {
+            bucket: &record.s3.bucket.name,
+            key: &record.s3.object.key,
+            kind: &record.event_name.kind,
+            name: &record.event_name.name,
+        });
+        return None;
+    }
+    Some(Ok(NotificationBatch::new(
+        vec![S3ObjectReference::new(
+            record.s3.bucket.name,
+            record.s3.object.key,
+            record.aws_region,
+        )],
+        Some(record.event_time),
+    )))
+}
+
 fn handle_single_log(
     log: &mut LogEvent,
     log_namespace: LogNamespace,
-    s3_event: &S3EventRecord,
-    metadata: &Option<HashMap<String, String>>,
+    source_type: &'static str,
+    reference: &S3ObjectReference,
+    metadata: Option<&HashMap<String, String>>,
     timestamp: Option<DateTime<Utc>>,
 ) {
     log_namespace.insert_source_metadata(
         AwsS3Config::NAME,
         log,
-        Some(LegacyKey::Overwrite(path!("bucket"))),
-        path!("bucket"),
-        Bytes::from(s3_event.s3.bucket.name.as_bytes().to_vec()),
+        Some(LegacyKey::Overwrite(path!(BUCKET))),
+        path!(BUCKET),
+        Value::from(reference.bucket.clone()),
     );
 
     log_namespace.insert_source_metadata(
         AwsS3Config::NAME,
         log,
-        Some(LegacyKey::Overwrite(path!("object"))),
-        path!("object"),
-        Bytes::from(s3_event.s3.object.key.as_bytes().to_vec()),
+        Some(LegacyKey::Overwrite(path!(OBJECT))),
+        path!(OBJECT),
+        Value::from(reference.key.clone()),
     );
     log_namespace.insert_source_metadata(
         AwsS3Config::NAME,
         log,
-        Some(LegacyKey::Overwrite(path!("region"))),
-        path!("region"),
-        Bytes::from(s3_event.aws_region.as_bytes().to_vec()),
+        Some(LegacyKey::Overwrite(path!(REGION))),
+        path!(REGION),
+        Value::from(reference.region.clone()),
     );
 
     if let Some(metadata) = metadata {
@@ -952,7 +1100,7 @@ fn handle_single_log(
                 AwsS3Config::NAME,
                 log,
                 Some(LegacyKey::Overwrite(path!(key))),
-                path!("metadata", key.as_str()),
+                path!(METADATA, key.as_str()),
                 value.clone(),
             );
         }
@@ -961,8 +1109,8 @@ fn handle_single_log(
     log_namespace.insert_vector_metadata(
         log,
         log_schema().source_type_key(),
-        path!("source_type"),
-        Bytes::from_static(AwsS3Config::NAME.as_bytes()),
+        path!(SOURCE_TYPE),
+        Value::from_static_str(source_type),
     );
 
     // This handles the transition from the original timestamp logic. Originally the
@@ -971,10 +1119,10 @@ fn handle_single_log(
     match log_namespace {
         LogNamespace::Vector => {
             if let Some(timestamp) = timestamp {
-                log.insert(metadata_path!(AwsS3Config::NAME, "timestamp"), timestamp);
+                log.insert(metadata_path!(AwsS3Config::NAME, TIMESTAMP), timestamp);
             }
 
-            log.insert(metadata_path!("vector", "ingest_timestamp"), Utc::now());
+            log.insert(metadata_path!(VECTOR, INGEST_TIMESTAMP), Utc::now());
         }
         LogNamespace::Legacy => {
             if let Some(timestamp_key) = log_schema().timestamp_key() {
@@ -984,7 +1132,7 @@ fn handle_single_log(
                 );
             }
         }
-    };
+    }
 }
 
 // https://docs.aws.amazon.com/sns/latest/dg/sns-sqs-as-subscriber.html
@@ -1151,7 +1299,7 @@ pub struct S3Object {
 mod urlencoded_string {
     use percent_encoding::{percent_decode, utf8_percent_encode};
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<String, D::Error>
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<String, D::Error>
     where
         D: serde::de::Deserializer<'de>,
     {
@@ -1174,7 +1322,7 @@ mod urlencoded_string {
         })
     }
 
-    pub fn serialize<S>(s: &str, serializer: S) -> Result<S::Ok, S::Error>
+    pub(super) fn serialize<S>(s: &str, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::ser::Serializer,
     {
@@ -1256,6 +1404,20 @@ fn test_s3_sns_testevent() {
 }
 
 #[test]
+fn sqs_endpoint_override() {
+    let config: Config = serde_yaml::from_str(indoc::indoc! {r#"
+        queue_url: "http://localhost:9324/queue/test"
+        endpoint: "http://localhost:9324"
+    "#})
+    .unwrap();
+    let shared = Some("http://localhost:9000".to_owned());
+    assert_eq!(
+        config.endpoint_or(shared).as_deref(),
+        Some("http://localhost:9324")
+    );
+}
+
+#[test]
 fn parse_sqs_config() {
     let config: Config = serde_yaml::from_str(
         r#"queue_url: "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
@@ -1267,6 +1429,9 @@ fn parse_sqs_config() {
         "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
     );
     assert!(config.deferred.is_none());
+    assert_eq!(config.endpoint_or(None), None);
+    let shared = Some("http://localhost:9000".to_owned());
+    assert_eq!(config.endpoint_or(shared.clone()), shared);
 
     let config: Config = serde_yaml::from_str(indoc::indoc! {r#"
         queue_url: "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
@@ -1382,4 +1547,50 @@ fn parse_sqs_config_without_auth_uses_default() {
     );
     // Auth should be None, allowing fallback to main auth
     assert!(config.auth.is_none());
+}
+
+#[test]
+fn parse_poll_secs() {
+    let config: Config = toml::from_str(
+        r#"
+            queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+        "#,
+    )
+    .unwrap();
+    assert_eq!(config.poll_secs, 15);
+
+    let config: Config = toml::from_str(
+        r#"
+            queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+            poll_secs = 0
+        "#,
+    )
+    .unwrap();
+    assert_eq!(config.poll_secs, 0);
+
+    let config: Config = toml::from_str(
+        r#"
+            queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+            poll_secs = 20
+        "#,
+    )
+    .unwrap();
+    assert_eq!(config.poll_secs, 20);
+
+    let err = toml::from_str::<Config>(
+        r#"
+            queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+            poll_secs = 21
+        "#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("an integer between 0 and 20"));
+
+    let err = toml::from_str::<Config>(
+        r#"
+            queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+            poll_secs = -1
+        "#,
+    );
+    assert!(err.is_err());
 }

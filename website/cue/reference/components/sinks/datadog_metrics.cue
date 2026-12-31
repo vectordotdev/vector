@@ -47,7 +47,7 @@ components: sinks: datadog_metrics: {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}

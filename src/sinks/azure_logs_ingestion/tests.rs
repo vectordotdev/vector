@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use futures::stream;
 use http::Response;
+use http_body_util::{BodyExt, Full};
 use std::time::Duration;
 use tokio::time::timeout;
 use vector_lib::config::log_schema;
@@ -116,8 +117,7 @@ async fn basic_config_error_with_no_auth() {
             let err_str = e.to_string();
             assert!(
                 err_str.contains("missing field `auth`"),
-                "Config parsing did not complain about missing auth field: {}",
-                err_str
+                "Config parsing did not complain about missing auth field: {err_str}"
             );
         }
     }
@@ -213,9 +213,74 @@ fn insert_timestamp_kv(log: &mut LogEvent) -> (String, String) {
 
 #[tokio::test]
 async fn correct_request() {
+    assert_correct_request(Compression::None).await;
+}
+
+#[tokio::test]
+async fn correct_gzip_request() {
+    assert_correct_request(Compression::gzip_default()).await;
+}
+
+#[tokio::test]
+async fn gzip_response_reports_uncompressed_size() {
+    use std::io::Write;
+
+    use super::service::{AzureLogsIngestionRequest, AzureLogsIngestionService, request_path};
+    use crate::{config::ProxyConfig, http::HttpClient, tls::MaybeTlsSettings};
+
+    let uncompressed = "repeated log ".repeat(100);
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(uncompressed.as_bytes()).unwrap();
+    let body = Bytes::from(encoder.finish().unwrap());
+    let wire_size = body.len();
+    assert!(wire_size < uncompressed.len());
+
+    let endpoint = spawn_blackhole_http_server(move |request| async move {
+        assert_eq!(request.headers()["content-encoding"], "gzip");
+        let body = request.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.len(), wire_size);
+        Ok(Response::builder()
+            .status(204)
+            .body(Full::default())
+            .unwrap())
+    })
+    .await;
+    let client = HttpClient::new(
+        MaybeTlsSettings::from_config(None, false).unwrap(),
+        &ProxyConfig::default(),
+    )
+    .unwrap();
+    let mut service = AzureLogsIngestionService::new(
+        client,
+        endpoint,
+        request_path("dcr-test", "Custom-UnitTest").unwrap(),
+        std::sync::Arc::new(create_mock_credential()),
+        "mock-scope".into(),
+    )
+    .unwrap();
+    let response = service
+        .call(AzureLogsIngestionRequest {
+            body,
+            compression: Compression::gzip_default(),
+            finalizers: EventFinalizers::default(),
+            metadata: RequestMetadata::new(
+                1,
+                uncompressed.len(),
+                uncompressed.len(),
+                wire_size,
+                GroupedCountByteSize::default(),
+            ),
+        })
+        .await
+        .unwrap();
+    assert_eq!(response.event_status(), EventStatus::Delivered);
+    assert_eq!(response.bytes_sent(), Some(uncompressed.len()));
+}
+
+async fn assert_correct_request(compression: Compression) {
     let credential = std::sync::Arc::new(create_mock_credential());
 
-    let config: AzureLogsIngestionConfig = serde_yaml::from_str(indoc::indoc! {r#"
+    let mut config: AzureLogsIngestionConfig = serde_yaml::from_str(indoc::indoc! {r#"
             endpoint: "http://localhost:9001"
             dcr_immutable_id: dcr-00000000000000000000000000000000
             stream_name: Custom-UnitTest
@@ -226,6 +291,8 @@ async fn correct_request() {
               azure_client_secret: mock-client-secret
         "#})
     .unwrap();
+
+    config.compression = compression.try_into().unwrap();
 
     let mut log1 = [("message", "hello")].iter().copied().collect::<LogEvent>();
     let (_timestamp_key1, timestamp_value1) = insert_timestamp_kv(&mut log1);
@@ -240,7 +307,7 @@ async fn correct_request() {
             endpoint_tx.send(request).await.unwrap();
             Ok(Response::builder()
                 .status(204)
-                .body(hyper::Body::empty())
+                .body(Full::default())
                 .unwrap())
         }
     })
@@ -251,14 +318,13 @@ async fn correct_request() {
     let validated = config.validate().unwrap();
     let (sink, healthcheck) = config
         .build_inner(
-            context,
+            &context,
             &validated,
             HttpEndpoint::new(mock_endpoint).unwrap(),
             credential,
             config.token_scope.clone(),
             config.timestamp_field.clone(),
         )
-        .await
         .unwrap();
 
     run_and_assert_sink_compliance(sink, stream::iter(vec![log1, log2]), &SINK_TAGS).await;
@@ -271,11 +337,11 @@ async fn correct_request() {
     let (parts, body) = request.into_parts();
     assert_eq!(&parts.method.to_string(), "POST");
 
-    let body_bytes: Bytes = http_body::Body::collect(body)
+    let body_bytes: Bytes = BodyExt::collect(body)
         .await
         .expect("failed to collect body")
         .to_bytes();
-    let body_json: serde_json::Value = serde_json::from_slice(&body_bytes[..]).unwrap();
+    let body_json = decode_request_body(&parts.headers, &body_bytes, compression);
     let expected_json = serde_json::json!([
         {
             "TimeGenerated": timestamp_value1,
@@ -289,6 +355,21 @@ async fn correct_request() {
     assert_eq!(body_json, expected_json);
 
     healthcheck.await.expect("Healthcheck failed");
+    let healthcheck_request = endpoint_rx.recv().await.unwrap();
+    assert!(
+        !healthcheck_request
+            .headers()
+            .contains_key("Content-Encoding")
+    );
+    assert_eq!(
+        healthcheck_request
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+        "[]"
+    );
 
     let headers = parts.headers;
     let authorization = headers.get("Authorization").unwrap();
@@ -298,6 +379,121 @@ async fn correct_request() {
         &parts.uri.path_and_query().unwrap().to_string(),
         "/dataCollectionRules/dcr-00000000000000000000000000000000/streams/Custom-UnitTest?api-version=2023-01-01"
     );
+}
+
+fn decode_request_body(
+    headers: &http::HeaderMap,
+    body_bytes: &[u8],
+    compression: Compression,
+) -> serde_json::Value {
+    assert_eq!(headers.get("Content-Type").unwrap(), "application/json");
+    assert_eq!(
+        headers
+            .get("Content-Length")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap(),
+        body_bytes.len()
+    );
+    let decoded = if compression.is_compressed() {
+        assert_eq!(headers.get("Content-Encoding").unwrap(), "gzip");
+        vector_common::decompression::CappedDecoder::gzip(body_bytes)
+            .decompress()
+            .unwrap()
+    } else {
+        assert!(!headers.contains_key("Content-Encoding"));
+        body_bytes.to_vec()
+    };
+    serde_json::from_slice(&decoded).unwrap()
+}
+
+#[tokio::test]
+async fn retries_transport_error() {
+    use hyper::{body::Incoming, service::service_fn};
+    use hyper_util::{
+        rt::{TokioExecutor, TokioIo},
+        server::conn::auto,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let (_guard, addr) = crate::test_util::addr::next_addr();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let server_requests = Arc::clone(&requests);
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let server = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            while connections.try_join_next().is_some() {}
+            let requests = Arc::clone(&server_requests);
+            connections.spawn(async move {
+                let service = service_fn(move |request: http::Request<Incoming>| {
+                    let requests = Arc::clone(&requests);
+                    async move {
+                        BodyExt::collect(request.into_body()).await.unwrap();
+                        if requests.fetch_add(1, Ordering::Relaxed) == 0 {
+                            Err(std::io::Error::other(
+                                "close the first connection without a response",
+                            ))
+                        } else {
+                            Ok(Response::builder()
+                                .status(204)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap())
+                        }
+                    }
+                });
+                if let Err(error) = auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await
+                {
+                    tracing::debug!(message = "Test server connection closed.", %error);
+                }
+            });
+        }
+    });
+    let config: AzureLogsIngestionConfig = serde_yaml::from_str(indoc::indoc! {r#"
+        endpoint: "http://localhost:9001"
+        dcr_immutable_id: dcr-00000000000000000000000000000000
+        stream_name: Custom-UnitTest
+        request:
+          retry_attempts: 1
+        auth:
+          azure_credential_kind: client_secret_credential
+          azure_tenant_id: "00000000-0000-0000-0000-000000000000"
+          azure_client_id: mock-client-id
+          azure_client_secret: mock-client-secret
+    "#})
+    .unwrap();
+    let (sink, _) = config
+        .build_inner(
+            &SinkContext::default(),
+            &config.validate().unwrap(),
+            HttpEndpoint::parse(&format!("http://{addr}")).unwrap(),
+            Arc::new(create_mock_credential()),
+            config.token_scope.clone(),
+            config.timestamp_field.clone(),
+        )
+        .unwrap();
+    let (batch, receiver) = crate::event::BatchNotifier::new_with_receiver();
+    let mut log = LogEvent::from("retry after connection closes");
+    insert_timestamp_kv(&mut log);
+    let events =
+        crate::test_util::map_event_batch_stream(stream::iter([Event::Log(log)]), Some(batch));
+    let status = timeout(Duration::from_secs(10), async {
+        sink.run(events).await.unwrap();
+        receiver.await
+    })
+    .await;
+    server.abort();
+
+    assert_eq!(status.unwrap(), crate::event::BatchStatus::Delivered);
+    assert_eq!(requests.load(Ordering::Relaxed), 2);
 }
 
 fn create_mock_credential() -> impl TokenCredential {
@@ -351,7 +547,7 @@ async fn mock_healthcheck_with_400_response() {
             Ok(Response::builder()
                 .status(400)
                 .header("Content-Type", "application/json")
-                .body(body.into())
+                .body(Full::new(Bytes::from(body)))
                 .unwrap())
         }
     })
@@ -363,14 +559,13 @@ async fn mock_healthcheck_with_400_response() {
     let validated = config.validate().unwrap();
     let (_sink, healthcheck) = config
         .build_inner(
-            context,
+            &context,
             &validated,
             HttpEndpoint::new(mock_endpoint).unwrap(),
             credential,
             config.token_scope.clone(),
             config.timestamp_field.clone(),
         )
-        .await
         .unwrap();
 
     let hc_err = healthcheck.await.unwrap_err();
@@ -378,13 +573,11 @@ async fn mock_healthcheck_with_400_response() {
     // Both generic 400 "Bad Request", and our mock error message should be present
     assert!(
         err_str.contains("Bad Request"),
-        "Healthcheck error does not contain 'Bad Request': {}",
-        err_str
+        "Healthcheck error does not contain 'Bad Request': {err_str}"
     );
     assert!(
         err_str.contains("Mock400ErrorResponse"),
-        "Healthcheck error does not contain 'Mock400ErrorResponse': {}",
-        err_str
+        "Healthcheck error does not contain 'Mock400ErrorResponse': {err_str}"
     );
 }
 
@@ -418,7 +611,7 @@ async fn mock_healthcheck_with_403_response() {
             Ok(Response::builder()
                 .status(403)
                 .header("Content-Type", "application/json")
-                .body(body.into())
+                .body(Full::new(Bytes::from(body)))
                 .unwrap())
         }
     })
@@ -430,21 +623,19 @@ async fn mock_healthcheck_with_403_response() {
     let validated = config.validate().unwrap();
     let (_sink, healthcheck) = config
         .build_inner(
-            context,
+            &context,
             &validated,
             HttpEndpoint::new(mock_endpoint).unwrap(),
             credential,
             config.token_scope.clone(),
             config.timestamp_field.clone(),
         )
-        .await
         .unwrap();
 
     let hc_err = healthcheck.await.unwrap_err();
     let err_str = hc_err.to_string();
     assert!(
         err_str.contains("Forbidden"),
-        "Healthcheck error does not contain 'Forbidden': {}",
-        err_str
+        "Healthcheck error does not contain 'Forbidden': {err_str}"
     );
 }

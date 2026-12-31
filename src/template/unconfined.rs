@@ -1,6 +1,13 @@
 use super::parsing::{parse_template, render_metric_field, render_timestamp};
-use super::*;
+use super::{
+    Bytes, ConfigurableString, Cow, EventRef, FixedOffset, Part, PathBuf, TemplateParseError,
+    TemplateRenderingError, TryFrom, UnconfinedTemplate, Value, fmt,
+};
 
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "Keep debug output focused on the source and rendering options."
+)]
 impl fmt::Debug for UnconfinedTemplate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UnconfinedTemplate")
@@ -47,7 +54,7 @@ impl TryFrom<Cow<'_, str>> for UnconfinedTemplate {
                 .iter()
                 .map(|part| match part {
                     Part::Literal(lit) => lit.len(),
-                    Part::Reference(_path) => 1,
+                    Part::Reference { .. } => 1,
                     Part::Strftime(parsed) => parsed.reserve_size(),
                 })
                 .sum();
@@ -69,23 +76,22 @@ impl From<UnconfinedTemplate> for String {
     }
 }
 
-impl fmt::Display for UnconfinedTemplate {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.src.fmt(f)
-    }
-}
-
 // This is safe because we literally defer to `String` for the schema of `UnconfinedTemplate`.
 impl ConfigurableString for UnconfinedTemplate {}
 
 impl UnconfinedTemplate {
     /// Set tz offset.
+    #[must_use]
     pub const fn with_tz_offset(mut self, tz_offset: Option<FixedOffset>) -> Self {
         self.tz_offset = tz_offset;
         self
     }
 
     /// Renders the given template with data from the event, returning raw bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a referenced field is missing from the event.
     pub fn render<'a>(
         &self,
         event: impl Into<EventRef<'a>>,
@@ -95,6 +101,9 @@ impl UnconfinedTemplate {
 
     /// Renders the given template with data from the event.
     ///
+    /// # Errors
+    ///
+    /// Returns an error if a referenced field is missing from the event.
     pub fn render_string<'a>(
         &self,
         event: impl Into<EventRef<'a>>,
@@ -113,25 +122,19 @@ impl UnconfinedTemplate {
             match part {
                 Part::Literal(lit) => out.push_str(lit),
                 Part::Strftime(items) => {
-                    out.push_str(&render_timestamp(items, event, self.tz_offset))
+                    out.push_str(&render_timestamp(items, event, self.tz_offset));
                 }
-                Part::Reference(key) => {
+                Part::Reference { source, path } => {
                     out.push_str(
                         &match event {
-                            EventRef::Log(log) => log
-                                .parse_path_and_get_value(key)
-                                .ok()
-                                .and_then(|v| v.map(Value::to_string_lossy)),
+                            EventRef::Log(log) => log.get(path).map(Value::to_string_lossy),
                             EventRef::Metric(metric) => {
-                                render_metric_field(key, metric).map(Cow::Borrowed)
+                                render_metric_field(source, metric).map(Cow::Borrowed)
                             }
-                            EventRef::Trace(trace) => trace
-                                .parse_path_and_get_value(key)
-                                .ok()
-                                .and_then(|v| v.map(Value::to_string_lossy)),
+                            EventRef::Trace(trace) => trace.get(path).map(Value::to_string_lossy),
                         }
                         .unwrap_or_else(|| {
-                            missing_keys.push(key.to_owned());
+                            missing_keys.push(source.to_owned());
                             Cow::Borrowed("")
                         }),
                     );
@@ -146,13 +149,14 @@ impl UnconfinedTemplate {
     }
 
     /// Returns the names of the fields that are rendered in this template.
+    #[must_use]
     pub fn get_fields(&self) -> Option<Vec<String>> {
         let parts: Vec<_> = self
             .parts
             .iter()
             .filter_map(|part| {
-                if let Part::Reference(r) = part {
-                    Some(r.to_owned())
+                if let Part::Reference { source, .. } = part {
+                    Some(source.to_owned())
                 } else {
                     None
                 }
@@ -166,6 +170,7 @@ impl UnconfinedTemplate {
     ///
     /// Sinks use this to derive a confinement boundary from the
     /// operator-authored portion of the template.
+    #[must_use]
     pub fn literal_prefix(&self) -> &str {
         let bytes = self.src.as_bytes();
         let mut i = 0;
@@ -188,16 +193,19 @@ impl UnconfinedTemplate {
     }
 
     /// Returns a reference to the template string.
+    #[must_use]
     pub const fn get_ref(&self) -> &str {
         self.src.as_str()
     }
 
     /// Returns `true` if this template string has a length of zero, and `false` otherwise.
+    #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.src.is_empty()
     }
 
     /// A dynamic template string contains sections that depend on the input event or time.
+    #[must_use]
     pub const fn is_dynamic(&self) -> bool {
         !self.is_static
     }

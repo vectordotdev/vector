@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use vector_lib::internal_event::{emit, register};
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use bytes::Bytes;
@@ -25,7 +26,7 @@ use vrl::{
 use warp::reject;
 
 use super::{
-    Compression,
+    COMMON_ATTRIBUTES_KEY, Compression, REQUEST_ID_KEY, SOURCE_ARN_KEY, TIMESTAMP_KEY,
     errors::{ParseRecordsSnafu, RequestError},
     models::{EncodedFirehoseRecord, FirehoseRequest, FirehoseResponse},
 };
@@ -44,6 +45,10 @@ use crate::{
     },
 };
 
+const SOURCE_TYPE_KEY: &str = "source_type";
+const INGEST_TIMESTAMP_KEY: &str = "ingest_timestamp";
+const VECTOR_KEY: &str = "vector";
+
 #[derive(Clone)]
 pub(super) struct Context {
     pub(super) compression: Compression,
@@ -56,7 +61,11 @@ pub(super) struct Context {
     pub(super) common_attributes: Vec<HttpConfigParamKind>,
 }
 
-/// Publishes decoded events from the FirehoseRequest to the pipeline
+#[allow(
+    clippy::too_many_lines,
+    reason = "Splitting this source routine is deferred to keep the lint cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
+)]
+/// Publishes decoded events from the `FirehoseRequest` to the pipeline
 pub(super) async fn firehose(
     request_id: String,
     source_arn: String,
@@ -65,7 +74,7 @@ pub(super) async fn firehose(
     mut context: Context,
 ) -> Result<impl warp::Reply, reject::Rejection> {
     let log_namespace = context.log_namespace;
-    let events_received = register!(EventsReceived);
+    let events_received = register(EventsReceived);
     let common_attributes_map =
         build_common_attributes_map(&context.common_attributes, &common_attributes);
 
@@ -104,16 +113,22 @@ pub(super) async fn firehose(
                             log_namespace.insert_vector_metadata(
                                 log,
                                 log_schema().source_type_key(),
-                                path!("source_type"),
-                                Bytes::from_static(AwsKinesisFirehoseConfig::NAME.as_bytes()),
+                                path!(SOURCE_TYPE_KEY),
+                                Value::from_static_str(AwsKinesisFirehoseConfig::NAME),
                             );
                             // This handles the transition from the original timestamp logic. Originally the
                             // `timestamp_key` was always populated by the `request.timestamp` time.
                             match log_namespace {
                                 LogNamespace::Vector => {
-                                    log.insert(metadata_path!("vector", "ingest_timestamp"), now);
                                     log.insert(
-                                        metadata_path!(AwsKinesisFirehoseConfig::NAME, "timestamp"),
+                                        metadata_path!(VECTOR_KEY, INGEST_TIMESTAMP_KEY),
+                                        now,
+                                    );
+                                    log.insert(
+                                        metadata_path!(
+                                            AwsKinesisFirehoseConfig::NAME,
+                                            TIMESTAMP_KEY
+                                        ),
                                         request.timestamp,
                                     );
                                 }
@@ -125,29 +140,29 @@ pub(super) async fn firehose(
                                         );
                                     }
                                 }
-                            };
+                            }
 
                             log_namespace.insert_source_metadata(
                                 AwsKinesisFirehoseConfig::NAME,
                                 log,
-                                Some(LegacyKey::InsertIfEmpty(path!("request_id"))),
-                                path!("request_id"),
-                                request_id.to_owned(),
+                                Some(LegacyKey::InsertIfEmpty(path!(REQUEST_ID_KEY))),
+                                path!(REQUEST_ID_KEY),
+                                request_id.clone(),
                             );
                             log_namespace.insert_source_metadata(
                                 AwsKinesisFirehoseConfig::NAME,
                                 log,
-                                Some(LegacyKey::InsertIfEmpty(path!("source_arn"))),
-                                path!("source_arn"),
-                                source_arn.to_owned(),
+                                Some(LegacyKey::InsertIfEmpty(path!(SOURCE_ARN_KEY))),
+                                path!(SOURCE_ARN_KEY),
+                                source_arn.clone(),
                             );
 
                             if !common_attributes_map.is_empty() {
                                 log_namespace.insert_source_metadata(
                                     AwsKinesisFirehoseConfig::NAME,
                                     log,
-                                    Some(LegacyKey::InsertIfEmpty(path!("common_attributes"))),
-                                    path!("common_attributes"),
+                                    Some(LegacyKey::InsertIfEmpty(path!(COMMON_ATTRIBUTES_KEY))),
+                                    path!(COMMON_ATTRIBUTES_KEY),
                                     common_attributes_map.clone(),
                                 );
                             }
@@ -166,7 +181,7 @@ pub(super) async fn firehose(
                     match context.out.send_batch(events).await {
                         Ok(()) => (),
                         Err(SendError::Closed) => {
-                            emit!(StreamClosedError { count });
+                            emit(StreamClosedError { count });
                             let error = RequestError::ShuttingDown {
                                 request_id: request_id.clone(),
                             };
@@ -237,9 +252,9 @@ fn decode_record(
 
     match compression {
         Compression::None => Ok(Bytes::from(buf)),
-        Compression::Gzip => decode_gzip(&buf[..]).with_context(|_| DecompressionSnafu {
-            compression: compression.to_owned(),
-        }),
+        Compression::Gzip => {
+            decode_gzip(&buf[..]).with_context(|_| DecompressionSnafu { compression })
+        }
         Compression::Auto => {
             if is_gzip(&buf) {
                 decode_gzip(&buf[..]).or_else(|error| {
@@ -251,9 +266,9 @@ fn decode_record(
                             compression: Compression::Gzip,
                         });
                     }
-                    emit!(AwsKinesisFirehoseAutomaticRecordDecodeError {
+                    emit(AwsKinesisFirehoseAutomaticRecordDecodeError {
                         compression: Compression::Gzip,
-                        error
+                        error,
                     });
                     Ok(Bytes::from(buf))
                 })

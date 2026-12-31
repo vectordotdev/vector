@@ -20,7 +20,7 @@ use vector_common::{Error, Result, internal_event::emit};
 use vector_core::event::{LogEvent, Value};
 use vrl::{owned_value_path, path};
 
-#[allow(warnings, clippy::all, clippy::pedantic, clippy::nursery)]
+#[allow(warnings, clippy::all, clippy::nursery)]
 mod dnstap_proto {
     include!(concat!(env!("OUT_DIR"), "/dnstap.rs"));
 }
@@ -81,6 +81,11 @@ static DNSTAP_MESSAGE_RESPONSE_TYPE_IDS: LazyLock<HashSet<i32>> = LazyLock::new(
 pub struct DnstapParser;
 
 impl DnstapParser {
+    // https://github.com/vectordotdev/vector/issues/23659
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "accept owned or borrowed ValuePath implementations consistently with the path composition API"
+    )]
     fn insert<'a, V>(
         event: &mut LogEvent,
         prefix: impl ValuePath<'a>,
@@ -93,6 +98,16 @@ impl DnstapParser {
         event.insert((PathPrefix::Event, prefix.concat(path)), value)
     }
 
+    /// Parse a dnstap frame into a log event.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the frame cannot be decoded as a dnstap protobuf message.
+    // https://github.com/vectordotdev/vector/issues/23659
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "preserve the owned frame API while retaining bytes for raw-data fallback"
+    )]
     pub fn parse(
         event: &mut LogEvent,
         frame: Bytes,
@@ -106,7 +121,7 @@ impl DnstapParser {
                 event,
                 &root,
                 &DNSTAP_VALUE_PATHS.server_identity,
-                String::from_utf8(server_id.clone()).unwrap_or_default(),
+                String::from_utf8(server_id).unwrap_or_default(),
             );
         }
 
@@ -253,7 +268,7 @@ impl DnstapParser {
 
         DnstapParser::parse_dnstap_message_type(
             event,
-            prefix.clone(),
+            prefix,
             dnstap_message_type_id,
             dnstap_message,
             parsing_options,
@@ -262,6 +277,12 @@ impl DnstapParser {
         Ok(())
     }
 
+    // https://github.com/vectordotdev/vector/issues/23659
+    #[allow(
+        clippy::needless_pass_by_value,
+        clippy::too_many_lines,
+        reason = "accept owned or borrowed ValuePath implementations consistently with the path composition API; keep the existing protocol field mapping together; splitting is deferred"
+    )]
     fn parse_dnstap_message_type<'a>(
         event: &mut LogEvent,
         prefix: impl ValuePath<'a>,
@@ -293,7 +314,7 @@ impl DnstapParser {
                         );
 
                         return Err(error);
-                    };
+                    }
                 }
 
                 if let Some(response_message) = dnstap_message.response_message {
@@ -317,7 +338,7 @@ impl DnstapParser {
                         );
 
                         return Err(error);
-                    };
+                    }
                 }
             }
             13 | 14 => {
@@ -344,7 +365,7 @@ impl DnstapParser {
                         );
 
                         return Err(error);
-                    };
+                    }
                 }
 
                 if let Some(update_response_message) = dnstap_message.response_message {
@@ -368,7 +389,7 @@ impl DnstapParser {
                         );
 
                         return Err(error);
-                    };
+                    }
                 }
             }
             _ => {
@@ -383,24 +404,27 @@ impl DnstapParser {
         Ok(())
     }
 
+    // https://github.com/vectordotdev/vector/issues/23659
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "accept owned or borrowed ValuePath implementations consistently with the path composition API"
+    )]
     fn parse_dnstap_message_time<'a>(
         event: &mut LogEvent,
         prefix: impl ValuePath<'a>,
-        time_sec: u64,
-        time_nsec: Option<u32>,
+        seconds: u64,
+        nanoseconds: Option<u32>,
         dnstap_message_type_id: i32,
         message: Option<&Vec<u8>>,
         type_ids: &HashSet<i32>,
     ) -> Result<()> {
-        if time_sec > i64::MAX as u64 {
-            return Err(Error::from("Cannot parse timestamp"));
-        }
+        let seconds = i64::try_from(seconds).map_err(|_| Error::from("Cannot parse timestamp"))?;
 
-        let (time_in_nanosec, query_time_nsec) = match time_nsec {
+        let (time_in_nanosec, query_nanoseconds) = match nanoseconds {
             Some(nsec) => {
-                if let Some(time_in_ns) = (time_sec as i64)
+                if let Some(time_in_ns) = seconds
                     .checked_mul(1_000_000_000)
-                    .and_then(|v| v.checked_add(nsec as i64))
+                    .and_then(|v| v.checked_add(i64::from(nsec)))
                 {
                     (time_in_ns, nsec)
                 } else {
@@ -408,7 +432,7 @@ impl DnstapParser {
                 }
             }
             None => {
-                if let Some(time_in_ns) = (time_sec as i64).checked_mul(1_000_000_000) {
+                if let Some(time_in_ns) = seconds.checked_mul(1_000_000_000) {
                     (time_in_ns, 0)
                 } else {
                     return Err(Error::from("Cannot parse timestamp"));
@@ -419,7 +443,7 @@ impl DnstapParser {
         if type_ids.contains(&dnstap_message_type_id) {
             DnstapParser::log_time(event, prefix.clone(), time_in_nanosec, "ns");
             let timestamp = Utc
-                .timestamp_opt(time_sec.try_into().unwrap(), query_time_nsec)
+                .timestamp_opt(seconds, query_nanoseconds)
                 .single()
                 .ok_or("Invalid timestamp")?;
             if let Some(timestamp_key) = log_schema().timestamp_key() {
@@ -461,19 +485,8 @@ impl DnstapParser {
         }
 
         if let Some(query_address) = dnstap_message.query_address.as_ref() {
-            let source_address = if socket_family == 1 {
-                if query_address.len() < 4 {
-                    return Err(Error::from("Cannot parse query_address"));
-                }
-                let address_buffer: [u8; 4] = query_address[0..4].try_into()?;
-                IpAddr::V4(Ipv4Addr::from(address_buffer))
-            } else {
-                if query_address.len() < 16 {
-                    return Err(Error::from("Cannot parse query_address"));
-                }
-                let address_buffer: [u8; 16] = query_address[0..16].try_into()?;
-                IpAddr::V6(Ipv6Addr::from(address_buffer))
-            };
+            let source_address = parse_dnstap_address(socket_family, query_address)
+                .ok_or_else(|| Error::from("Cannot parse query_address"))?;
 
             DnstapParser::insert(
                 event,
@@ -493,19 +506,8 @@ impl DnstapParser {
         }
 
         if let Some(response_address) = dnstap_message.response_address.as_ref() {
-            let response_addr = if socket_family == 1 {
-                if response_address.len() < 4 {
-                    return Err(Error::from("Cannot parse response_address"));
-                }
-                let address_buffer: [u8; 4] = response_address[0..4].try_into()?;
-                IpAddr::V4(Ipv4Addr::from(address_buffer))
-            } else {
-                if response_address.len() < 16 {
-                    return Err(Error::from("Cannot parse response_address"));
-                }
-                let address_buffer: [u8; 16] = response_address[0..16].try_into()?;
-                IpAddr::V6(Ipv6Addr::from(address_buffer))
-            };
+            let response_addr = parse_dnstap_address(socket_family, response_address)
+                .ok_or_else(|| Error::from("Cannot parse response_address"))?;
 
             DnstapParser::insert(
                 event,
@@ -518,11 +520,11 @@ impl DnstapParser {
         if let Some(response_port) = dnstap_message.response_port {
             DnstapParser::insert(
                 event,
-                prefix.clone(),
+                prefix,
                 &DNSTAP_VALUE_PATHS.response_port,
                 response_port,
             );
-        };
+        }
         Ok(())
     }
 
@@ -535,7 +537,7 @@ impl DnstapParser {
         DnstapParser::insert(event, prefix.clone(), &DNSTAP_VALUE_PATHS.time, time);
         DnstapParser::insert(
             event,
-            prefix.clone(),
+            prefix,
             &DNSTAP_VALUE_PATHS.time_precision,
             time_precision.to_string(),
         );
@@ -548,12 +550,17 @@ impl DnstapParser {
     ) {
         DnstapParser::insert(
             event,
-            prefix.clone(),
+            prefix,
             &DNSTAP_VALUE_PATHS.raw_data,
             BASE64_STANDARD.encode(raw_dns_message),
         );
     }
 
+    // https://github.com/vectordotdev/vector/issues/23659
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "accept owned or borrowed ValuePath implementations consistently with the path composition API"
+    )]
     fn parse_dns_query_message<'a>(
         event: &mut LogEvent,
         prefix: impl ValuePath<'a>,
@@ -610,7 +617,7 @@ impl DnstapParser {
         DnstapParser::log_edns(
             event,
             prefix.concat(&DNSTAP_VALUE_PATHS.opt_pseudo_section),
-            &msg.opt_pseudo_section,
+            msg.opt_pseudo_section.as_ref(),
         );
 
         Ok(())
@@ -661,18 +668,28 @@ impl DnstapParser {
         );
         DnstapParser::insert(
             event,
-            prefix.clone(),
+            prefix,
             &DNSTAP_VALUE_PATHS.ar_count,
             header.additional_count,
         );
     }
 
+    // https://github.com/vectordotdev/vector/issues/23659
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "accept owned or borrowed ValuePath implementations consistently with the path composition API"
+    )]
     fn log_dns_query_message_query_section<'a>(
         event: &mut LogEvent,
         prefix: impl ValuePath<'a>,
         questions: &[QueryQuestion],
     ) {
         for (i, query) in questions.iter().enumerate() {
+            // https://github.com/vectordotdev/vector/issues/23659
+            #[allow(
+                clippy::cast_possible_wrap,
+                reason = "indices come from non-zero-sized DNS record collections bounded by isize::MAX"
+            )]
             let index_segment = path!(i as isize);
             DnstapParser::log_dns_query_question(event, prefix.concat(index_segment), query);
         }
@@ -705,12 +722,17 @@ impl DnstapParser {
         );
         DnstapParser::insert(
             event,
-            prefix.clone(),
+            prefix,
             &DNSTAP_VALUE_PATHS.class,
             question.class.clone(),
         );
     }
 
+    // https://github.com/vectordotdev/vector/issues/23659
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "accept owned or borrowed ValuePath implementations consistently with the path composition API"
+    )]
     fn parse_dns_update_message<'a>(
         event: &mut LogEvent,
         prefix: impl ValuePath<'a>,
@@ -813,7 +835,7 @@ impl DnstapParser {
 
         DnstapParser::insert(
             event,
-            prefix.clone(),
+            prefix,
             &DNSTAP_VALUE_PATHS.ad_count,
             header.additional_count,
         );
@@ -846,16 +868,21 @@ impl DnstapParser {
         );
         DnstapParser::insert(
             event,
-            prefix.clone(),
+            prefix,
             &DNSTAP_VALUE_PATHS.zone_class,
             zone.class.clone(),
         );
     }
 
+    // https://github.com/vectordotdev/vector/issues/23659
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "accept owned or borrowed ValuePath implementations consistently with the path composition API"
+    )]
     fn log_edns<'a>(
         event: &mut LogEvent,
         prefix: impl ValuePath<'a>,
-        opt_section: &Option<OptPseudoSection>,
+        opt_section: Option<&OptPseudoSection>,
     ) {
         if let Some(edns) = opt_section {
             DnstapParser::insert(
@@ -891,8 +918,15 @@ impl DnstapParser {
         }
     }
 
+    // https://github.com/vectordotdev/vector/issues/23659
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "accept owned or borrowed ValuePath implementations consistently with the path composition API"
+    )]
     fn log_edns_ede<'a>(event: &mut LogEvent, prefix: impl ValuePath<'a>, options: &[EDE]) {
         options.iter().enumerate().for_each(|(i, entry)| {
+            // https://github.com/vectordotdev/vector/issues/23659
+            #[allow(clippy::cast_possible_wrap, reason = "indices come from non-zero-sized DNS record collections bounded by isize::MAX")]
             let index_segment = path!(i as isize);
             DnstapParser::log_edns_ede_entry(event, prefix.concat(index_segment), entry);
         });
@@ -909,21 +943,23 @@ impl DnstapParser {
             DnstapParser::insert(event, prefix.clone(), &DNSTAP_VALUE_PATHS.purpose, purpose);
         }
         if let Some(extra_text) = entry.extra_text() {
-            DnstapParser::insert(
-                event,
-                prefix.clone(),
-                &DNSTAP_VALUE_PATHS.extra_text,
-                extra_text,
-            );
+            DnstapParser::insert(event, prefix, &DNSTAP_VALUE_PATHS.extra_text, extra_text);
         }
     }
 
+    // https://github.com/vectordotdev/vector/issues/23659
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "accept owned or borrowed ValuePath implementations consistently with the path composition API"
+    )]
     fn log_edns_options<'a>(
         event: &mut LogEvent,
         prefix: impl ValuePath<'a>,
         options: &[EdnsOptionEntry],
     ) {
         options.iter().enumerate().for_each(|(i, opt)| {
+            // https://github.com/vectordotdev/vector/issues/23659
+            #[allow(clippy::cast_possible_wrap, reason = "indices come from non-zero-sized DNS record collections bounded by isize::MAX")]
             let index_segment = path!(i as isize);
             DnstapParser::log_edns_opt(event, prefix.concat(index_segment), opt);
         });
@@ -944,18 +980,28 @@ impl DnstapParser {
         );
         DnstapParser::insert(
             event,
-            prefix.clone(),
+            prefix,
             &DNSTAP_VALUE_PATHS.opt_data,
             opt.opt_data.clone(),
         );
     }
 
+    // https://github.com/vectordotdev/vector/issues/23659
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "accept owned or borrowed ValuePath implementations consistently with the path composition API"
+    )]
     fn log_dns_message_record_section<'a>(
         event: &mut LogEvent,
         prefix: impl ValuePath<'a>,
         records: &[DnsRecord],
     ) {
         for (i, record) in records.iter().enumerate() {
+            // https://github.com/vectordotdev/vector/issues/23659
+            #[allow(
+                clippy::cast_possible_wrap,
+                reason = "indices come from non-zero-sized DNS record collections bounded by isize::MAX"
+            )]
             let index_segment = path!(i as isize);
             DnstapParser::log_dns_record(event, prefix.concat(index_segment), record);
         }
@@ -994,18 +1040,45 @@ impl DnstapParser {
                 event,
                 prefix.clone(),
                 &DNSTAP_VALUE_PATHS.rdata,
-                rdata.to_string(),
+                rdata.clone(),
             );
-        };
+        }
         if let Some(rdata_bytes) = &record.rdata_bytes {
             DnstapParser::insert(
                 event,
-                prefix.clone(),
+                prefix,
                 &DNSTAP_VALUE_PATHS.rdata_bytes,
                 BASE64_STANDARD.encode(rdata_bytes),
             );
-        };
+        }
     }
+}
+
+/// Parse a dnstap socket address (`query_address`/`response_address`) into an [`IpAddr`].
+///
+/// The dnstap spec defines `INET` (IPv4) addresses as 4 octets and `INET6` addresses as
+/// 16 octets. Some producers (such as `CoreDNS`, via Go's `net.IP`) emit a 16-byte
+/// IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) while reporting `socket_family = INET`,
+/// so those are unwrapped to IPv4. Returns `None` when the buffer is too short for the
+/// indicated family.
+fn parse_dnstap_address(socket_family: i32, address: &[u8]) -> Option<IpAddr> {
+    if socket_family == SocketFamily::Inet as i32 {
+        // Some producers send a 16-byte IPv4-mapped IPv6 address even when socket_family
+        // reports INET; unwrap it to IPv4 so the real client address is preserved.
+        if address.len() >= 16 {
+            let buf: [u8; 16] = address[0..16].try_into().ok()?;
+            if let Some(v4) = Ipv6Addr::from(buf).to_ipv4_mapped() {
+                return Some(IpAddr::V4(v4));
+            }
+        }
+        // Standard IPv4 address: leading 4 octets.
+        let buf: [u8; 4] = address.get(0..4)?.try_into().ok()?;
+        return Some(IpAddr::V4(Ipv4Addr::from(buf)));
+    }
+
+    // INET6 (or any other reported family): 16-octet IPv6 address.
+    let buf: [u8; 16] = address.get(0..16)?.try_into().ok()?;
+    Some(IpAddr::V6(Ipv6Addr::from(buf)))
 }
 
 fn to_socket_family_name(socket_family: i32) -> Result<&'static str> {
@@ -1384,12 +1457,18 @@ mod tests {
 
     #[test]
     fn test_parse_dnstap_data_with_invalid_timestamp() {
-        fn test_one_timestamp_parse(time_sec: u64, time_nsec: Option<u32>) -> Result<()> {
+        fn test_one_timestamp_parse(seconds: u64, nanoseconds: Option<u32>) -> Result<()> {
             let mut event = LogEvent::default();
             let root = owned_value_path!();
             let type_ids = HashSet::from([1]);
             DnstapParser::parse_dnstap_message_time(
-                &mut event, &root, time_sec, time_nsec, 1, None, &type_ids,
+                &mut event,
+                &root,
+                seconds,
+                nanoseconds,
+                1,
+                None,
+                &type_ids,
             )
         }
         // okay case
@@ -1405,16 +1484,16 @@ mod tests {
             test_one_timestamp_parse((i64::MAX / 1_000_000_000) as u64, Some(u32::MAX)).is_err()
         );
         // cannot be parsed by timestamp_opt
-        assert!(test_one_timestamp_parse(96, Some(1616928816)).is_err());
+        assert!(test_one_timestamp_parse(96, Some(1_616_928_816)).is_err());
     }
 
     #[test]
     fn test_parse_dnstap_message_socket_family_bad_addr() {
         // while parsing address is optional, but in this function assume otherwise
-        fn test_one_input(socket_family: i32, msg: DnstapMessage) -> Result<()> {
+        fn test_one_input(socket_family: i32, msg: &DnstapMessage) -> Result<()> {
             let mut event = LogEvent::default();
             let root = owned_value_path!();
-            DnstapParser::parse_dnstap_message_socket_family(&mut event, &root, socket_family, &msg)
+            DnstapParser::parse_dnstap_message_socket_family(&mut event, &root, socket_family, msg)
         }
         // all bad cases which can panic
         {
@@ -1422,14 +1501,14 @@ mod tests {
                 query_address: Some(vec![]),
                 ..Default::default()
             };
-            assert!(test_one_input(1, message).is_err());
+            assert!(test_one_input(1, &message).is_err());
         }
         {
             let message = DnstapMessage {
                 query_address: Some(vec![]),
                 ..Default::default()
             };
-            assert!(test_one_input(2, message).is_err());
+            assert!(test_one_input(2, &message).is_err());
         }
 
         {
@@ -1437,15 +1516,46 @@ mod tests {
                 response_address: Some(vec![]),
                 ..Default::default()
             };
-            assert!(test_one_input(1, message).is_err());
+            assert!(test_one_input(1, &message).is_err());
         }
         {
             let message = DnstapMessage {
                 response_address: Some(vec![]),
                 ..Default::default()
             };
-            assert!(test_one_input(2, message).is_err());
+            assert!(test_one_input(2, &message).is_err());
         }
+    }
+
+    #[test]
+    fn test_parse_dnstap_address_handles_ipv4_mapped_inet() {
+        // Standard 4-byte IPv4 address reported as INET.
+        assert_eq!(
+            parse_dnstap_address(1, &[10, 221, 7, 182]),
+            Some(IpAddr::V4(Ipv4Addr::new(10, 221, 7, 182)))
+        );
+
+        // Regression for #25181: CoreDNS (via Go's net.IP) can report socket_family = INET
+        // while sending the address as a 16-byte IPv4-mapped IPv6 value (::ffff:10.221.7.182).
+        // Previously only the leading 4 (zero) bytes were read, yielding 0.0.0.0.
+        let mapped = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 221, 7, 182];
+        assert_eq!(
+            parse_dnstap_address(1, &mapped),
+            Some(IpAddr::V4(Ipv4Addr::new(10, 221, 7, 182)))
+        );
+
+        // A genuine 16-byte IPv6 address reported as INET6 is preserved as-is.
+        let v6 = [
+            0x20, 0x01, 0x05, 0x02, 0x70, 0x94, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x30,
+        ];
+        assert_eq!(
+            parse_dnstap_address(2, &v6),
+            Some(IpAddr::V6("2001:502:7094::30".parse().unwrap()))
+        );
+
+        // Too-short buffers still fail to parse.
+        assert_eq!(parse_dnstap_address(1, &[1, 2]), None);
+        assert_eq!(parse_dnstap_address(2, &[1, 2, 3, 4]), None);
     }
 
     #[test]

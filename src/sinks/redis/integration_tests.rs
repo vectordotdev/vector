@@ -53,8 +53,8 @@ async fn redis_sink_sentinel_reaches_primary() {
         },
         sentinel_service: Some("vector".to_owned()),
         sentinel_connect: None,
-        acknowledgements: Default::default(),
-        confinement: Default::default(),
+        acknowledgements: AcknowledgementsConfig::default(),
+        confinement: crate::template::ConfinementConfig::default(),
     };
 
     let mut redis_connection = cnf.build_connection().await.unwrap();
@@ -99,8 +99,8 @@ async fn redis_sink_sentinel_rpush() {
         },
         sentinel_service: Some("vector".to_owned()),
         sentinel_connect: None,
-        acknowledgements: Default::default(),
-        confinement: Default::default(),
+        acknowledgements: AcknowledgementsConfig::default(),
+        confinement: crate::template::ConfinementConfig::default(),
     };
 
     let mut events: Vec<Event> = Vec::new();
@@ -174,8 +174,8 @@ async fn redis_sink_list_lpush() {
         },
         sentinel_service: None,
         sentinel_connect: None,
-        acknowledgements: Default::default(),
-        confinement: Default::default(),
+        acknowledgements: AcknowledgementsConfig::default(),
+        confinement: crate::template::ConfinementConfig::default(),
     };
 
     let mut events: Vec<Event> = Vec::new();
@@ -249,8 +249,8 @@ async fn redis_sink_list_rpush() {
         },
         sentinel_service: None,
         sentinel_connect: None,
-        acknowledgements: Default::default(),
-        confinement: Default::default(),
+        acknowledgements: AcknowledgementsConfig::default(),
+        confinement: crate::template::ConfinementConfig::default(),
     };
 
     let mut events: Vec<Event> = Vec::new();
@@ -325,8 +325,8 @@ async fn redis_sink_sorted_set_zadd() {
         },
         sentinel_service: None,
         sentinel_connect: None,
-        acknowledgements: Default::default(),
-        confinement: Default::default(),
+        acknowledgements: AcknowledgementsConfig::default(),
+        confinement: crate::template::ConfinementConfig::default(),
     };
 
     let mut events: Vec<Event> = Vec::new();
@@ -417,8 +417,8 @@ async fn redis_sink_channel() {
         },
         sentinel_service: None,
         sentinel_connect: None,
-        acknowledgements: Default::default(),
-        confinement: Default::default(),
+        acknowledgements: AcknowledgementsConfig::default(),
+        confinement: crate::template::ConfinementConfig::default(),
     };
 
     // Publish events.
@@ -496,8 +496,8 @@ async fn redis_sink_channel_data_volume_tags() {
         },
         sentinel_service: None,
         sentinel_connect: None,
-        acknowledgements: Default::default(),
-        confinement: Default::default(),
+        acknowledgements: AcknowledgementsConfig::default(),
+        confinement: crate::template::ConfinementConfig::default(),
     };
 
     // Publish events.
@@ -520,6 +520,72 @@ async fn redis_sink_channel_data_volume_tags() {
             assert_eq!(received_msg_num, num_events);
             break;
         }
+    }
+}
+
+#[tokio::test]
+async fn redis_sink_string() {
+    trace_init();
+
+    let key_prefix = format!("test-{}", random_string(10));
+    let key = Template::try_from(format!("{key_prefix}-{{{{num}}}}"))
+        .expect("should not fail to create key template");
+    debug!("Test key name: {key}.");
+    let mut rng = rand::rng();
+    let num_events = rng.random_range(10..20);
+    debug!("Test events num: {num_events}.");
+
+    let cnf = RedisSinkConfig {
+        endpoint: OneOrMany::One(redis_server()),
+        key: key.clone(),
+        encoding: JsonSerializerConfig::default().into(),
+        data_type: DataTypeConfig::String,
+        list_option: None,
+        sorted_set_option: None,
+        batch: BatchConfig::default(),
+        request: TowerRequestConfig {
+            rate_limit_num: u64::MAX,
+            ..Default::default()
+        },
+        sentinel_service: None,
+        sentinel_connect: None,
+        acknowledgements: AcknowledgementsConfig::default(),
+        confinement: crate::template::ConfinementConfig::default(),
+    };
+
+    let mut events: Vec<Event> = Vec::new();
+    for i in 0..num_events {
+        let s: String = i.to_string();
+        let mut e = LogEvent::from(s);
+        e.insert(vrl::event_path!("num"), i);
+        events.push(e.into());
+    }
+    let input = stream::iter(events.clone().into_iter().map(Into::into));
+
+    // Publish events.
+    let cnf2 = cnf.clone();
+    assert_sink_compliance(&SINK_TAGS, async move {
+        let cx = SinkContext::default();
+        let (sink, _healthcheck) = cnf2.build(cx).await.unwrap();
+        sink.run(input).await
+    })
+    .await
+    .expect("Running sink failed");
+
+    let mut conn = cnf
+        .build_connection()
+        .await
+        .unwrap()
+        .get_connection_manager()
+        .await
+        .unwrap()
+        .connection;
+
+    for i in 0..num_events {
+        let e = events.get(i).unwrap().as_log();
+        let s = serde_json::to_string(e).unwrap_or_default();
+        let val: String = conn.get(format!("{key_prefix}-{i}")).await.unwrap();
+        assert_eq!(val, s);
     }
 }
 
@@ -549,8 +615,8 @@ async fn redis_sink_metrics() {
         },
         sentinel_service: None,
         sentinel_connect: None,
-        acknowledgements: Default::default(),
-        confinement: Default::default(),
+        acknowledgements: AcknowledgementsConfig::default(),
+        confinement: crate::template::ConfinementConfig::default(),
     };
 
     // Create a mix of counter and gauge metrics
@@ -561,14 +627,18 @@ async fn redis_sink_metrics() {
             Metric::new(
                 format!("counter_{i}"),
                 MetricKind::Absolute,
-                MetricValue::Counter { value: i as f64 },
+                MetricValue::Counter {
+                    value: f64::from(u32::try_from(i).expect("test index fits in u32")),
+                },
             )
         } else {
             // Gauge metrics
             Metric::new(
                 format!("gauge_{i}"),
                 MetricKind::Absolute,
-                MetricValue::Gauge { value: i as f64 },
+                MetricValue::Gauge {
+                    value: f64::from(u32::try_from(i).expect("test index fits in u32")),
+                },
             )
         };
         events.push(metric.into());
@@ -616,12 +686,18 @@ async fn redis_sink_metrics() {
             // Counter metrics
             assert_eq!(json["name"], format!("counter_{i}"));
             assert_eq!(json["kind"], "absolute");
-            assert_eq!(json["counter"]["value"], i as f64);
+            assert_eq!(
+                json["counter"]["value"],
+                f64::from(u32::try_from(i).expect("test index fits in u32"))
+            );
         } else {
             // Gauge metrics
             assert_eq!(json["name"], format!("gauge_{i}"));
             assert_eq!(json["kind"], "absolute");
-            assert_eq!(json["gauge"]["value"], i as f64);
+            assert_eq!(
+                json["gauge"]["value"],
+                f64::from(u32::try_from(i).expect("test index fits in u32"))
+            );
         }
 
         // Verify that the name matches what we expect
@@ -651,8 +727,8 @@ async fn redis_sink_traces() {
             request: TowerRequestConfig::default(),
             sentinel_service: None,
             sentinel_connect: None,
-            acknowledgements: Default::default(),
-            confinement: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
+            confinement: crate::template::ConfinementConfig::default(),
         };
 
         // Build the sink

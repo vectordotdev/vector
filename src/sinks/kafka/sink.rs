@@ -1,4 +1,5 @@
 use std::time::Duration;
+use vector_lib::internal_event::emit;
 
 use rdkafka::{
     ClientConfig,
@@ -17,6 +18,7 @@ use crate::{
     sinks::{
         kafka::{request_builder::KafkaRequestBuilder, service::KafkaService},
         prelude::*,
+        util::partitioner::render_partition_value,
     },
 };
 
@@ -27,7 +29,7 @@ pub(super) enum BuildError {
     KafkaCreateFailed { source: KafkaError },
 }
 
-pub struct KafkaSink {
+pub(crate) struct KafkaSink {
     transformer: Transformer,
     encoder: Encoder<()>,
     service: RateLimit<KafkaService>,
@@ -37,7 +39,7 @@ pub struct KafkaSink {
 }
 
 pub(crate) fn create_producer(
-    client_config: ClientConfig,
+    client_config: &ClientConfig,
 ) -> crate::Result<FutureProducer<KafkaStatisticsContext>> {
     let producer = client_config
         .create_with_context(KafkaStatisticsContext {
@@ -51,7 +53,7 @@ pub(crate) fn create_producer(
 impl KafkaSink {
     pub(crate) fn new(config: KafkaSinkConfig, topic: ConfinedTemplate) -> crate::Result<Self> {
         let producer_config = config.to_rdkafka()?;
-        let producer = create_producer(producer_config)?;
+        let producer = create_producer(&producer_config)?;
         let transformer = config.encoding.transformer();
         let serializer = config.encoding.build()?;
         let encoder = Encoder::<()>::new(serializer);
@@ -79,27 +81,12 @@ impl KafkaSink {
         };
 
         input
-            .filter_map(|event| {
-                // Compute the topic.
-                future::ready(
-                    self.topic
-                        .render_string(&event)
-                        .map_err(|error| {
-                            emit!(TemplateRenderingError {
-                                field: None,
-                                drop_event: true,
-                                error,
-                            });
-                        })
-                        .ok()
-                        .map(|topic| (topic, event)),
-                )
-            })
+            .filter_map(|event| future::ready(render_topic(&self.topic, event)))
             .request_builder(default_request_builder_concurrency_limit(), request_builder)
             .filter_map(|request| async {
                 match request {
                     Err(error) => {
-                        emit!(SinkRequestBuildError { error });
+                        emit(SinkRequestBuildError { error });
                         None
                     }
                     Ok(req) => Some(req),
@@ -151,5 +138,56 @@ pub(crate) async fn healthcheck(
 impl StreamSink<Event> for KafkaSink {
     async fn run(self: Box<Self>, input: BoxStream<'_, Event>) -> Result<(), ()> {
         self.run_inner(input).await
+    }
+}
+
+fn render_topic(topic: &ConfinedTemplate, mut event: Event) -> Option<(String, Event)> {
+    match render_partition_value(topic.render_string(&event), "topic") {
+        Ok(PartitionDecision::Route(topic)) => Some((topic, event)),
+        Ok(PartitionDecision::Discard) => None,
+        Err(error) => {
+            error.record_failure(&event.take_finalizers());
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vector_lib::event::{BatchNotifier, BatchStatus, LogEvent};
+    use vrl::event_path;
+
+    use super::*;
+    use crate::template::ConfinementConfig;
+
+    async fn run_with_topic(topic: &str, log: LogEvent) -> BatchStatus {
+        let topic_template = Template::try_from(topic.to_owned()).unwrap();
+        let confined = topic_template
+            .confine(
+                &ConfinementConfig::default(),
+                KafkaSinkConfig::NAME,
+                "topic",
+            )
+            .unwrap();
+        let (batch, receiver) = BatchNotifier::new_with_receiver();
+        let event = Event::Log(log.with_batch_notifier(&batch));
+        drop(batch);
+        let rendered = render_topic(&confined, event);
+        assert!(rendered.is_none());
+        receiver.await
+    }
+
+    #[tokio::test]
+    async fn missing_field_in_topic_template_rejects_event() {
+        let status = run_with_topic("logs-{{ missing_field }}", LogEvent::default()).await;
+        assert_eq!(status, BatchStatus::Rejected);
+    }
+
+    #[tokio::test]
+    async fn confined_topic_value_is_intentional_discard() {
+        let mut log = LogEvent::default();
+        log.insert(event_path!("tenant"), "../../etc");
+        let status = run_with_topic("logs/{{ tenant }}", log).await;
+        assert_eq!(status, BatchStatus::Delivered);
     }
 }

@@ -7,7 +7,7 @@ use criterion::{
 };
 use indexmap::IndexMap;
 use vector::transforms::reduce::{config::ReduceConfig, transform::Reduce};
-use vector_lib::transform::Transform;
+use vector_lib::{lookup::lookup_v2::ConfigTargetPath, transform::Transform};
 
 use crate::common::{FixedLogStream, consume};
 
@@ -20,10 +20,15 @@ struct Param {
 
 impl fmt::Display for Param {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.slug,)
+        write!(f, "{}", self.slug)
     }
 }
 
+// https://github.com/vectordotdev/vector/issues/23659
+#[allow(
+    clippy::default_trait_access,
+    reason = "Keep inferred defaults where concrete type names need a separate import or API cleanup."
+)]
 fn reduce(c: &mut Criterion) {
     let mut group: BenchmarkGroup<WallTime> =
         c.benchmark_group("vector::transforms::reduce::Reduce");
@@ -36,12 +41,12 @@ fn reduce(c: &mut Criterion) {
     {
         let param = &Param {
             slug: "proof_of_concept",
-            input: fixed_stream.clone(),
+            input: fixed_stream,
             reduce_config: ReduceConfig {
                 expire_after_ms: Duration::from_secs(30),
                 end_every_period_ms: None,
                 flush_period_ms: Duration::from_secs(1),
-                group_by: vec![String::from("message")],
+                group_by: vec![ConfigTargetPath::from("message")],
                 merge_strategies: IndexMap::default(),
                 ends_when: None,
                 starts_when: None,
@@ -66,10 +71,10 @@ fn reduce(c: &mut Criterion) {
                     },
                     |(reduce, input)| async {
                         let output = reduce.transform_events(input);
-                        consume(output)
+                        consume(output);
                     },
                     BatchSize::SmallInput,
-                )
+                );
         });
     }
 }
@@ -78,7 +83,7 @@ criterion_group!(
     name = benches;
     config = Criterion::default()
         .warm_up_time(Duration::from_secs(5))
-        .measurement_time(Duration::from_secs(120))
+        .measurement_time(Duration::from_mins(2))
         // degree of noise to ignore in measurements, here 1%
         .noise_threshold(0.01)
         // likelihood of noise registering as difference, here 5%

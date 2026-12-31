@@ -1,11 +1,11 @@
 use std::{
     fmt, io, mem,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use bytecheck::CheckBytes;
@@ -35,6 +35,35 @@ use super::{
 use crate::buffer_usage_data::BufferUsageHandle;
 
 pub const LEDGER_LEN: usize = align16(mem::size_of::<ArchivedLedgerState>());
+
+/// How often [`wait_for_disk_buffer_lock_release`] checks whether the lock has been released.
+const LOCK_RELEASE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+fn lock_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("buffer.lock")
+}
+
+/// Waits for at most `timeout` until nothing holds the lock of the disk buffer in `data_dir`.
+///
+/// A buffer's background tasks can keep its lock for a moment after its reader and writer are
+/// dropped. Returns `false` if the lock is still held when `timeout` passes. A lock file that cannot
+/// be opened counts as released, so that opening the buffer reports the error.
+pub async fn wait_for_disk_buffer_lock_release(data_dir: &Path, timeout: Duration) -> bool {
+    let path = lock_path(data_dir);
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        // The probe's own lock, if it takes one, is released when the lock file is dropped.
+        let held = matches!(
+            LockFile::open(&path).and_then(|mut lock| lock.try_lock()),
+            Ok(false)
+        );
+        let now = tokio::time::Instant::now();
+        if !held || now >= deadline {
+            return !held;
+        }
+        tokio::time::sleep_until(deadline.min(now + LOCK_RELEASE_POLL_INTERVAL)).await;
+    }
+}
 
 /// Error that occurred during calls to [`Ledger`].
 #[derive(Debug, Snafu)]
@@ -160,6 +189,23 @@ impl Default for LedgerState {
     }
 }
 
+/// Compute a reader file ID that is `offset` files ahead of `current`,
+/// wrapping around at `MAX_FILE_ID`.
+fn offset_file_id(current: u16, offset: u16) -> u16 {
+    offset_file_id_with_max(current, offset, MAX_FILE_ID)
+}
+
+/// Wrapping file-id arithmetic, parameterized by the wrap-around value.
+///
+/// Uses `u32` arithmetic so the addition doesn't wrap in `u16` before the
+/// modulo is applied. With `max == u16::MAX`, an expression like
+/// `65534u16.wrapping_add(2) % max` would wrap to `0` and yield `0` instead of
+/// the correct `1`. See issue #25440.
+fn offset_file_id_with_max(current: u16, offset: u16, max: u16) -> u16 {
+    let next = (u32::from(current) + u32::from(offset)) % u32::from(max);
+    u16::try_from(next).expect("value modulo max always fits in u16")
+}
+
 impl ArchivedLedgerState {
     fn get_current_writer_file_id(&self) -> u16 {
         self.writer_current_data_file.load(Ordering::Acquire)
@@ -192,7 +238,7 @@ impl ArchivedLedgerState {
     }
 
     fn get_offset_reader_file_id(&self, offset: u16) -> u16 {
-        self.get_current_reader_file_id().wrapping_add(offset) % MAX_FILE_ID
+        offset_file_id(self.get_current_reader_file_id(), offset)
     }
 
     fn increment_reader_file_id(&self) -> u16 {
@@ -247,6 +293,8 @@ where
     writer_notify: Notify,
     // Tracks when writer has fully shutdown.
     writer_done: AtomicBool,
+    // Tracks when the reader has been dropped, after which a writer waiting for space never wakes.
+    reader_closed: AtomicBool,
     // Number of pending record acknowledgements that have yeet to be consumed by the reader.
     pending_acks: AtomicU64,
     // The file ID offset of the reader past the acknowledged reader file ID.
@@ -579,6 +627,18 @@ where
         self.writer_done.load(Ordering::Acquire)
     }
 
+    /// Marks the reader as closed and wakes a writer waiting for it, so that the writer can fail
+    /// instead of waiting for space the reader will never free.
+    pub fn mark_reader_closed(&self) {
+        self.reader_closed.store(true, Ordering::Release);
+        self.notify_reader_waiters();
+    }
+
+    /// Returns `true` if the reader was marked as closed.
+    pub fn is_reader_closed(&self) -> bool {
+        self.reader_closed.load(Ordering::Acquire)
+    }
+
     /// Increments the pending acknowledgement counter by the given amount.
     pub fn increment_pending_acks(&self, amount: u64) {
         self.pending_acks.fetch_add(amount, Ordering::AcqRel);
@@ -626,11 +686,11 @@ where
         let new_reader_file_id = self.state().increment_reader_file_id();
 
         // We ignore the return value because when the value is already zero, we don't want to do an
-        // update, so we return `None`, which causes `fetch_update` to return `Err`.  It's not
+        // update, so we return `None`, which causes `try_update` to return `Err`.  It's not
         // really an error, we just wanted to avoid the extra atomic compare/exchange.
         //
         // Basically, this call is actually infallible for our purposes.
-        let result = self.unacked_reader_file_id_offset.fetch_update(
+        let result = self.unacked_reader_file_id_offset.try_update(
             Ordering::Release,
             Ordering::Relaxed,
             |n| {
@@ -652,16 +712,11 @@ where
     /// receives `true` is responsible for flushing the necessary files.
     pub fn should_flush(&self) -> bool {
         let last_flush = self.last_flush.load();
-        if last_flush.elapsed() > self.config.flush_interval
+        last_flush.elapsed() > self.config.flush_interval
             && self
                 .last_flush
                 .compare_exchange(last_flush, Instant::now())
                 .is_ok()
-        {
-            return true;
-        }
-
-        false
     }
 
     /// Flushes the memory-mapped file backing the ledger to disk.
@@ -746,8 +801,7 @@ where
         // TODO: It'd be nice to incorporate this within `Filesystem` to fully encapsulate _all_
         // file I/O, but the code is so specific, including the drop guard for the lock file, that I
         // don't know if it's worth it.
-        let ledger_lock_path = config.data_dir.join("buffer.lock");
-        let mut lock = LockFile::open(&ledger_lock_path).context(IoSnafu)?;
+        let mut lock = LockFile::open(&lock_path(&config.data_dir)).context(IoSnafu)?;
         if !lock.try_lock().context(IoSnafu)? {
             return Err(LedgerLoadCreateError::LedgerLockAlreadyHeld);
         }
@@ -819,6 +873,7 @@ where
             reader_notify: Notify::new(),
             writer_notify: Notify::new(),
             writer_done: AtomicBool::new(false),
+            reader_closed: AtomicBool::new(false),
             pending_acks: AtomicU64::new(0),
             unacked_reader_file_id_offset: AtomicU16::new(0),
             data_file_cleanup: DataFileCleanupState::new(cleanup_reader_file_id),
@@ -839,13 +894,21 @@ where
         Ok(ledger)
     }
 
+    /// Spawns the task that applies reader acknowledgements to the ledger.
+    ///
+    /// The task holds only a weak reference so that dropping the last buffer handle releases the
+    /// ledger, and its lock file, immediately instead of whenever the task next gets polled.
     #[must_use]
-    pub(super) fn spawn_finalizer(self: Arc<Self>) -> OrderedFinalizer<u64> {
+    pub(super) fn spawn_finalizer(self: &Arc<Self>) -> OrderedFinalizer<u64> {
         let (finalizer, mut stream) = OrderedFinalizer::new(None);
+        let ledger = Arc::downgrade(self);
         vector_common::spawn_in_current_span(async move {
             while let Some((_status, amount)) = stream.next().await {
-                self.increment_pending_acks(amount);
-                self.notify_writer_waiters();
+                let Some(ledger) = ledger.upgrade() else {
+                    break;
+                };
+                ledger.increment_pending_acks(amount);
+                ledger.notify_writer_waiters();
             }
         });
         finalizer
@@ -897,5 +960,43 @@ where
             .field("writer_done", &self.writer_done.load(Ordering::Acquire))
             .field("last_flush", &self.last_flush.load())
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{offset_file_id, offset_file_id_with_max};
+    use crate::variants::disk_v2::common::MAX_FILE_ID;
+
+    #[test]
+    fn offset_file_id_wraps_at_max() {
+        // No wrap.
+        assert_eq!(offset_file_id(0, 0), 0);
+        assert_eq!(offset_file_id(0, 1), 1);
+        assert_eq!(offset_file_id(1, 2), 3);
+
+        // Wrap around `MAX_FILE_ID`.
+        let max = MAX_FILE_ID;
+        assert_eq!(offset_file_id(max - 1, 1), 0);
+        assert_eq!(offset_file_id(max - 1, 2), 1);
+        assert_eq!(offset_file_id(max - 2, 3), 1);
+    }
+
+    #[test]
+    fn offset_file_id_does_not_wrap_u16_before_modulo() {
+        // Regression for #25440: the previous implementation computed
+        // `current.wrapping_add(offset) % max` in `u16`, so when
+        // `current + offset` exceeded `u16::MAX` the value wrapped *before* the
+        // modulo, collapsing distinct offsets to the same id. This is only
+        // reachable when `max == u16::MAX` (the production value), so exercise
+        // that here regardless of the test-only `MAX_FILE_ID`.
+        let max = u16::MAX;
+
+        // With the old code: 65534.wrapping_add(1) % 65535 == 0 (correct), but
+        // 65534.wrapping_add(2) % 65535 == 0 (wrong, should be 1).
+        assert_eq!(offset_file_id_with_max(65534, 1, max), 0);
+        assert_eq!(offset_file_id_with_max(65534, 2, max), 1);
+        assert_eq!(offset_file_id_with_max(65534, 3, max), 2);
+        assert_eq!(offset_file_id_with_max(65533, 5, max), 3);
     }
 }

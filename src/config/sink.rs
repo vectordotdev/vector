@@ -1,12 +1,10 @@
-#![allow(clippy::let_underscore_must_use)]
-
 use std::{any::Any, cell::RefCell, path::PathBuf, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use derivative::Derivative;
 use dyn_clone::DynClone;
 use serde::Serialize;
 use serde_with::serde_as;
+use stream_cancel::Tripwire;
 use vector_lib::{
     buffers::{BufferConfig, BufferType},
     config::{AcknowledgementsConfig, GlobalOptions, Input},
@@ -24,10 +22,9 @@ use vector_vrl_metrics::MetricsStorage;
 use super::{
     ComponentKey, DynValidatedSink, ProxyConfig, Resource, dot_graph::GraphConfig, schema,
 };
-use crate::{
-    extra_context::ExtraContext,
-    sinks::{Healthcheck, util::UriSerde},
-};
+use vector_lib::extra_context::ExtraContext;
+
+use crate::sinks::{Healthcheck, util::UriSerde};
 
 pub type BoxedSink = Box<dyn SinkConfig>;
 
@@ -59,9 +56,7 @@ impl<T: SinkConfig + 'static> From<T> for BoxedSink {
 
 /// Fully resolved sink component.
 #[configurable_component]
-#[configurable(metadata(docs::component_base_type = "sink"))]
-#[derive(Clone, Derivative)]
-#[derivative(Debug)]
+#[derive(Clone, derive_more::Debug)]
 pub struct SinkOuter<T>
 where
     T: Configurable + Serialize + 'static,
@@ -78,7 +73,7 @@ where
     #[configurable(deprecated, metadata(docs::hidden), validation(format = "uri"))]
     pub healthcheck_uri: Option<UriSerde>,
 
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
+    #[serde(default, deserialize_with = "crate::serde::object_only")]
     pub healthcheck: SinkHealthcheckOptions,
 
     #[serde(default, skip_serializing_if = "vector_lib::serde::is_default")]
@@ -86,6 +81,26 @@ where
 
     #[serde(default, skip_serializing_if = "vector_lib::serde::is_default")]
     pub proxy: ProxyConfig,
+
+    /// Enable CPU usage metrics for this sink.
+    ///
+    /// When set to `true`, each poll of the sink task, and of the tasks it spawns (such as request
+    /// building or HTTP connections), is timed using the OS thread CPU clock and the accumulated
+    /// nanoseconds are reported as the `component_cpu_usage_ns_total` counter, tagged with
+    /// `component_id`, `component_kind`, and `component_type`.
+    ///
+    /// Defaults to `false`. Enable only for sinks where CPU attribution is needed, as it adds a
+    /// `clock_gettime` call on every future poll.
+    ///
+    /// CPU spent on threads or tasks that a third-party library manages on its own is not
+    /// included. Notably, the `kafka` sink compresses batches and performs TLS and network I/O on
+    /// librdkafka threads.
+    ///
+    /// On Windows, `component_cpu_usage_ns_total` is a rough estimate: thread CPU time advances
+    /// only at the scheduler clock tick (typically 15.6 ms), so short polls are counted either as
+    /// zero or as a whole tick.
+    #[serde(default, skip_serializing_if = "vector_lib::serde::is_default")]
+    pub measure_cpu_usage: bool,
 
     #[serde(flatten)]
     #[configurable(metadata(docs::hidden))]
@@ -98,7 +113,7 @@ where
     /// or diffed (see `#[serde(skip)]`), and is shared (via `Arc`) so enrichment-table-derived
     /// sinks can carry it without cloning the underlying value.
     #[serde(skip)]
-    #[derivative(Debug = "ignore")]
+    #[debug(skip)]
     pub(crate) validated: Option<Arc<dyn Any + Send + Sync>>,
 }
 
@@ -111,6 +126,16 @@ where
     /// Every sink participates in the validated lifecycle, so the validated state is
     /// always present (filled in during config compilation) and the sink is built
     /// through the `DynValidatedSink` boundary.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sink or its healthcheck cannot be built, for example when an
+    /// HTTP client, credentials, or other environment-dependent resources cannot be set up.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the validated state is missing because the sink was not validated during
+    /// config compilation, or if its type does not match the sink's expected validated state type.
     pub async fn build(&self, cx: SinkContext) -> crate::Result<(VectorSink, Healthcheck)> {
         let validated = self
             .validated
@@ -126,12 +151,13 @@ where
     {
         SinkOuter {
             inputs: Inputs::from_iter(inputs),
-            buffer: Default::default(),
+            buffer: BufferConfig::default(),
             healthcheck: SinkHealthcheckOptions::default(),
             healthcheck_uri: None,
             inner: inner.into(),
-            proxy: Default::default(),
-            graph: Default::default(),
+            proxy: ProxyConfig::default(),
+            measure_cpu_usage: false,
+            graph: GraphConfig::default(),
             validated: None,
         }
     }
@@ -151,11 +177,11 @@ where
         if self.healthcheck_uri.is_some() && self.healthcheck.uri.is_some() {
             warn!(
                 "Both `healthcheck.uri` and `healthcheck_uri` options are specified. Using value of `healthcheck.uri`."
-            )
+            );
         } else if self.healthcheck_uri.is_some() {
             warn!(
                 "The `healthcheck_uri` option has been deprecated, use `healthcheck.uri` instead."
-            )
+            );
         }
         SinkHealthcheckOptions {
             uri: self
@@ -191,6 +217,7 @@ where
             healthcheck: self.healthcheck,
             healthcheck_uri: self.healthcheck_uri,
             proxy: self.proxy,
+            measure_cpu_usage: self.measure_cpu_usage,
             graph: self.graph,
             validated: self.validated,
         }
@@ -236,15 +263,6 @@ impl Default for SinkHealthcheckOptions {
             enabled: true,
             uri: None,
             timeout: default_healthcheck_timeout(),
-        }
-    }
-}
-
-impl From<bool> for SinkHealthcheckOptions {
-    fn from(enabled: bool) -> Self {
-        Self {
-            enabled,
-            ..Default::default()
         }
     }
 }
@@ -327,20 +345,36 @@ pub struct SinkContext {
     /// Extra context data provided by the running app and shared across all components. This can be
     /// used to pass shared settings or other data from outside the components.
     pub extra_context: ExtraContext,
+
+    /// Resolves to `true` when the topology detaches this sink's input to replace the sink, for
+    /// example when a configuration reload reuses the sink's buffer.
+    ///
+    /// The detached input also ends, but a sink cannot tell that apart from a normal end of input
+    /// (for example during shutdown), and it cannot see the end at all while it still holds a
+    /// prefetched event. Sinks that retry failed sends indefinitely can watch this to stop
+    /// retrying against a destination that is being reconfigured. `None` when the sink is not
+    /// run by a topology.
+    pub input_detach: Option<Tripwire>,
 }
 
 impl Default for SinkContext {
+    // https://github.com/vectordotdev/vector/issues/23659
+    #[allow(
+        clippy::default_trait_access,
+        reason = "Preserve inferred default types"
+    )]
     fn default() -> Self {
         Self {
-            healthcheck: Default::default(),
-            globals: Default::default(),
+            healthcheck: SinkHealthcheckOptions::default(),
+            globals: GlobalOptions::default(),
             enrichment_tables: Default::default(),
-            metrics_storage: Default::default(),
-            proxy: Default::default(),
+            metrics_storage: MetricsStorage::default(),
+            proxy: ProxyConfig::default(),
             schema: Default::default(),
             app_name: crate::get_app_name().to_string(),
             app_name_slug: crate::get_slugified_app_name(),
-            extra_context: Default::default(),
+            extra_context: ExtraContext::default(),
+            input_detach: None,
         }
     }
 }

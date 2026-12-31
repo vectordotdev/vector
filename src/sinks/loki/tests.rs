@@ -4,7 +4,7 @@ use std::sync::{
 };
 
 use futures::{StreamExt, stream};
-use hyper::Body;
+use http_body_util::Full;
 use vector_lib::config::{log_schema, proxy::ProxyConfig};
 use vrl::event_path;
 
@@ -14,12 +14,56 @@ use crate::{
     sinks::{
         prelude::*,
         util::{
-            HttpEndpoint,
+            HttpEndpoint, UriSerde,
             test::{build_test_server, build_test_server_generic, load_sink},
         },
     },
     test_util,
 };
+
+#[rstest::rstest]
+#[case(400, 1)]
+#[case(429, 2)]
+#[case(500, 2)]
+#[case(501, 1)]
+#[tokio::test]
+async fn rejects_failed_requests(#[case] status: u16, #[case] expected_requests: usize) {
+    let (_guard, addr) = test_util::addr::next_addr();
+    let config = format!(
+        r#"
+            endpoint = "http://{addr}"
+            labels = {{test_name = "rejected"}}
+            encoding.codec = "json"
+            request.retry_attempts = 1
+        "#
+    );
+    let (config, cx) = load_sink::<LokiConfig>(&config).unwrap();
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let server_requests = Arc::clone(&requests);
+    let (_rx, _trigger, server) = build_test_server_generic(addr, move || {
+        server_requests.fetch_add(1, Ordering::Relaxed);
+        http::Response::builder()
+            .status(status)
+            .body(Full::default())
+            .unwrap()
+    });
+    let server = tokio::spawn(server);
+    let (sink, _) = SinkConfig::build(&config, cx).await.unwrap();
+    let (batch, receiver) = crate::event::BatchNotifier::new_with_receiver();
+    let events = test_util::map_event_batch_stream(
+        stream::iter([Event::Log(LogEvent::from("rejected request"))]),
+        Some(batch),
+    );
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        sink.run(events).await.unwrap();
+        receiver.await
+    })
+    .await;
+    server.abort();
+
+    assert_eq!(status.unwrap(), crate::event::BatchStatus::Rejected);
+    assert_eq!(requests.load(Ordering::Relaxed), expected_requests);
+}
 
 #[test]
 fn generate_config() {
@@ -37,8 +81,8 @@ async fn interpolate_labels() {
     "#,
     )
     .unwrap();
-    let client = config.build_client(cx).unwrap();
-    let mut sink = LokiSink::new(config, client).unwrap();
+    let client = config.build_client(&cx).unwrap();
+    let mut sink = LokiSink::new(&config, client).unwrap();
 
     let mut e1 = Event::Log(LogEvent::from("hello world"));
 
@@ -84,8 +128,8 @@ async fn use_label_from_dropped_fields() {
         "#,
     )
     .unwrap();
-    let client = config.build_client(cx).unwrap();
-    let mut sink = LokiSink::new(config, client).unwrap();
+    let client = config.build_client(&cx).unwrap();
+    let mut sink = LokiSink::new(&config, client).unwrap();
 
     let mut e1 = Event::Log(LogEvent::from("hello world"));
 
@@ -105,7 +149,7 @@ async fn use_label_from_dropped_fields() {
 
 #[tokio::test]
 async fn healthcheck_includes_auth() {
-    let (mut config, _cx) = load_sink::<LokiConfig>(
+    let (mut config, cx) = load_sink::<LokiConfig>(
         r#"
             endpoint = "http://localhost:3100"
             labels = {test_name = "placeholder"}
@@ -127,11 +171,16 @@ async fn healthcheck_includes_auth() {
     let tls =
         TlsSettings::from_options(config.tls.as_ref()).expect("could not create TLS settings");
     let proxy = ProxyConfig::default();
-    let client = HttpClient::new(tls, &proxy).expect("could not create HTTP client");
+    let client = HttpClient::new(tls.into(), &proxy).expect("could not create HTTP client");
 
-    healthcheck(config.endpoint.clone(), config.auth.clone(), client)
-        .await
-        .expect("healthcheck failed");
+    healthcheck(
+        config.endpoint.clone(),
+        config.auth.clone(),
+        cx.healthcheck.uri,
+        client,
+    )
+    .await
+    .expect("healthcheck failed");
 
     let output = rx.take(1).collect::<Vec<_>>().await;
     assert_eq!(
@@ -139,6 +188,65 @@ async fn healthcheck_includes_auth() {
             "Basic dXNlcm5hbWU6c29tZV9wYXNzd29yZA=="
         )),
         output[0].0.headers.get("authorization")
+    );
+}
+
+#[tokio::test]
+async fn healthcheck_uses_configured_uri_with_uri_auth_precedence() {
+    let (config, _cx) = load_sink::<LokiConfig>(
+        r#"
+            endpoint = "http://localhost:3100"
+            labels = {test_name = "placeholder"}
+            encoding.codec = "json"
+            auth.strategy = "basic"
+            auth.user = "username"
+            auth.password = "some_password"
+        "#,
+    )
+    .unwrap();
+
+    let (_guard, addr) = test_util::addr::next_addr();
+    let (rx, _trigger, server) = build_test_server(addr);
+    tokio::spawn(server);
+
+    // Credentials embedded in the configured healthcheck URI take precedence
+    // over the sink auth ("user:pass", not "username:some_password"). The path
+    // `/health` shares no segment with the default `/ready` append path, so the
+    // assertions below prove the configured URI is used verbatim.
+    let healthcheck_uri: UriSerde = format!("http://user:pass@{addr}/health")
+        .parse()
+        .expect("could not create healthcheck URI");
+
+    let tls =
+        TlsSettings::from_options(config.tls.as_ref()).expect("could not create TLS settings");
+    let proxy = ProxyConfig::default();
+    let client = HttpClient::new(tls.into(), &proxy).expect("could not create HTTP client");
+
+    healthcheck(
+        config.endpoint.clone(),
+        config.auth.clone(),
+        Some(healthcheck_uri),
+        client,
+    )
+    .await
+    .expect("healthcheck failed");
+
+    let (parts, _) = rx
+        .take(1)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .next()
+        .expect("healthcheck made no request");
+    // The configured URI is probed verbatim...
+    assert_eq!(parts.uri.path(), "/health");
+    // ...and the default `ready` append path is not used.
+    assert_ne!(parts.uri.path(), "/ready");
+    assert_eq!(
+        parts.headers.get("authorization"),
+        Some(&http::header::HeaderValue::from_static(
+            "Basic dXNlcjpwYXNz"
+        )),
     );
 }
 
@@ -154,8 +262,8 @@ async fn sink_uses_validated_endpoint_and_auth() {
         "#
     );
     let (config, cx) = load_sink::<LokiConfig>(&config).unwrap();
-    let client = config.build_client(cx).unwrap();
-    let sink = LokiSink::new(config, client).unwrap();
+    let client = config.build_client(&cx).unwrap();
+    let sink = LokiSink::new(&config, client).unwrap();
 
     let (mut rx, _trigger, server) = build_test_server(addr);
     tokio::spawn(server);
@@ -201,7 +309,7 @@ async fn healthcheck_fallback_requests_base_path_with_trailing_slash() {
         };
         http::Response::builder()
             .status(status)
-            .body(Body::empty())
+            .body(Full::default())
             .unwrap()
     });
     tokio::spawn(server);
@@ -209,9 +317,9 @@ async fn healthcheck_fallback_requests_base_path_with_trailing_slash() {
     let tls =
         TlsSettings::from_options(config.tls.as_ref()).expect("could not create TLS settings");
     let proxy = ProxyConfig::default();
-    let client = HttpClient::new(tls, &proxy).expect("could not create HTTP client");
+    let client = HttpClient::new(tls.into(), &proxy).expect("could not create HTTP client");
 
-    healthcheck(config.endpoint.clone(), config.auth.clone(), client)
+    healthcheck(config.endpoint.clone(), config.auth.clone(), None, client)
         .await
         .expect("healthcheck failed");
 
@@ -224,7 +332,7 @@ async fn healthcheck_fallback_requests_base_path_with_trailing_slash() {
 #[tokio::test]
 async fn healthcheck_grafana_cloud() {
     test_util::trace_init();
-    let (config, _cx) = load_sink::<LokiConfig>(
+    let (config, cx) = load_sink::<LokiConfig>(
         r#"
             endpoint = "http://logs-prod-us-central1.grafana.net"
             encoding.codec = "json"
@@ -236,11 +344,16 @@ async fn healthcheck_grafana_cloud() {
     let tls =
         TlsSettings::from_options(config.tls.as_ref()).expect("could not create TLS settings");
     let proxy = ProxyConfig::default();
-    let client = HttpClient::new(tls, &proxy).expect("could not create HTTP client");
+    let client = HttpClient::new(tls.into(), &proxy).expect("could not create HTTP client");
 
-    healthcheck(config.endpoint.clone(), config.auth.clone(), client)
-        .await
-        .expect("healthcheck failed");
+    healthcheck(
+        config.endpoint.clone(),
+        config.auth.clone(),
+        cx.healthcheck.uri,
+        client,
+    )
+    .await
+    .expect("healthcheck failed");
 }
 
 #[tokio::test]
@@ -253,8 +366,8 @@ async fn timestamp_out_of_range() {
     "#,
     )
     .unwrap();
-    let client = config.build_client(cx).unwrap();
-    let mut sink = LokiSink::new(config, client).unwrap();
+    let client = config.build_client(&cx).unwrap();
+    let mut sink = LokiSink::new(&config, client).unwrap();
 
     let mut e1 = LogEvent::from("hello world");
     if let Some(timestamp_key) = log_schema().timestamp_key_target_path() {
@@ -283,8 +396,8 @@ async fn structured_metadata_as_json() {
         "#,
     )
     .unwrap();
-    let client = config.build_client(cx).unwrap();
-    let mut sink = LokiSink::new(config, client).unwrap();
+    let client = config.build_client(&cx).unwrap();
+    let mut sink = LokiSink::new(&config, client).unwrap();
 
     let mut e1 = Event::Log(LogEvent::from("hello world"));
     e1.as_mut_log().insert(event_path!("foo"), "bar");

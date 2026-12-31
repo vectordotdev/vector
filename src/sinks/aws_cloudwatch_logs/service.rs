@@ -35,7 +35,7 @@ use vector_lib::{
 use crate::sinks::{
     aws_cloudwatch_logs::{
         CloudwatchKey,
-        config::{CloudwatchLogsSinkConfig, Retention},
+        config::{CloudwatchLogsSinkConfig, LogGroupClass, Retention},
         request,
         retry::CloudwatchRetryLogic,
         sink::BatchCloudwatchRequest,
@@ -61,7 +61,7 @@ type Svc = Buffer<
 >;
 
 #[derive(Debug)]
-pub enum CloudwatchError {
+pub(super) enum CloudwatchError {
     Put(SdkError<PutLogEventsError, HttpResponse>),
     DescribeLogStreams(SdkError<DescribeLogStreamsError, HttpResponse>),
     CreateStream(SdkError<CreateLogStreamError, HttpResponse>),
@@ -106,7 +106,7 @@ impl From<SdkError<DescribeLogStreamsError, HttpResponse>> for CloudwatchError {
 }
 
 #[derive(Debug)]
-pub struct CloudwatchResponse {
+pub(super) struct CloudwatchResponse {
     events_byte_size: GroupedCountByteSize,
 }
 
@@ -131,7 +131,7 @@ impl DriverResponse for CloudwatchResponse {
 }
 
 impl CloudwatchLogsPartitionSvc {
-    pub fn new(
+    pub(super) fn new(
         config: CloudwatchLogsSinkConfig,
         client: CloudwatchLogsClient,
         headers: BTreeMap<OrderedHeaderName, HeaderValue>,
@@ -210,7 +210,7 @@ impl Service<BatchCloudwatchRequest> for CloudwatchLogsPartitionSvc {
 }
 
 impl CloudwatchLogsSvc {
-    pub fn new(
+    pub(super) fn new(
         config: CloudwatchLogsSinkConfig,
         key: &CloudwatchKey,
         client: CloudwatchLogsClient,
@@ -225,7 +225,8 @@ impl CloudwatchLogsSvc {
         let retention = config.retention.clone();
 
         let kms_key = config.kms_key.clone();
-        let tags = config.tags.clone();
+        let tags = config.tags;
+        let log_group_class = config.log_group_class;
 
         CloudwatchLogsSvc {
             headers,
@@ -237,12 +238,13 @@ impl CloudwatchLogsSvc {
             retention,
             kms_key,
             tags,
+            log_group_class,
             token: None,
             token_rx: None,
         }
     }
 
-    pub fn process_events(&self, mut events: Vec<InputLogEvent>) -> Vec<Vec<InputLogEvent>> {
+    pub(super) fn process_events(mut events: Vec<InputLogEvent>) -> Vec<Vec<InputLogEvent>> {
         // Sort by timestamp
         events.sort_by_key(|e| e.timestamp);
 
@@ -298,7 +300,7 @@ impl Service<Vec<InputLogEvent>> for CloudwatchLogsSvc {
 
     fn call(&mut self, req: Vec<InputLogEvent>) -> Self::Future {
         if self.token_rx.is_none() {
-            let event_batches = self.process_events(req);
+            let event_batches = Self::process_events(req);
 
             let (tx, rx) = oneshot::channel();
             self.token_rx = Some(rx);
@@ -310,9 +312,10 @@ impl Service<Vec<InputLogEvent>> for CloudwatchLogsSvc {
                 self.group_name.clone(),
                 self.create_missing_group,
                 self.create_missing_stream,
-                self.retention.clone(),
+                &self.retention,
                 self.kms_key.clone(),
                 self.tags.clone(),
+                self.log_group_class.clone(),
                 event_batches,
                 self.token.take(),
                 tx,
@@ -323,7 +326,7 @@ impl Service<Vec<InputLogEvent>> for CloudwatchLogsSvc {
     }
 }
 
-pub struct CloudwatchLogsSvc {
+pub(super) struct CloudwatchLogsSvc {
     client: CloudwatchLogsClient,
     headers: BTreeMap<OrderedHeaderName, HeaderValue>,
     stream_name: String,
@@ -333,6 +336,7 @@ pub struct CloudwatchLogsSvc {
     retention: Retention,
     kms_key: Option<String>,
     tags: Option<HashMap<String, String>>,
+    log_group_class: Option<LogGroupClass>,
     token: Option<String>,
     token_rx: Option<oneshot::Receiver<Option<String>>>,
 }
@@ -344,7 +348,7 @@ impl EncodedLength for InputLogEvent {
 }
 
 #[derive(Clone)]
-pub struct CloudwatchLogsPartitionSvc {
+pub(super) struct CloudwatchLogsPartitionSvc {
     config: CloudwatchLogsSinkConfig,
     headers: BTreeMap<OrderedHeaderName, HeaderValue>,
     clients: HashMap<CloudwatchKey, Svc>,

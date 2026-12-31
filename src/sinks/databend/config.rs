@@ -1,12 +1,6 @@
-#![expect(
-    clippy::let_underscore_must_use,
-    reason = "derivative's Debug derive with ignored fields expands to a must_use let binding"
-)]
-
 use std::{collections::BTreeMap, sync::Arc};
 
 use databend_client::APIClient as DatabendAPIClient;
-use derivative::Derivative;
 use futures::future::FutureExt;
 use tower::ServiceBuilder;
 use vector_lib::{
@@ -85,7 +79,7 @@ pub struct DatabendConfig {
 
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     pub acknowledgements: AcknowledgementsConfig,
@@ -114,11 +108,10 @@ impl SinkConfig for DatabendConfig {
     }
 }
 
-#[derive(Clone, Derivative)]
-#[derivative(Debug)]
+#[derive(Clone, derive_more::Debug)]
 pub struct ValidatedDatabend {
     // Omitted: `endpoint` embeds the basic-auth username/password in its URL.
-    #[derivative(Debug = "ignore")]
+    #[debug(skip)]
     endpoint: String,
     request_settings: TowerRequestSettings,
     batch_settings: BatcherSettings,
@@ -144,7 +137,7 @@ impl ValidatedSink for DatabendConfig {
             .uri
             .authority()
             .ok_or("Endpoint missing authority")?;
-        let endpoint = match self.endpoint.uri.scheme().map(|s| s.as_str()) {
+        let endpoint = match self.endpoint.uri.scheme().map(http::uri::Scheme::as_str) {
             Some("databend") => self.endpoint.to_string(),
             // for backward compatibility, build DSN from endpoint
             Some("http") => format!("databend://{authority}/?sslmode=disable"),

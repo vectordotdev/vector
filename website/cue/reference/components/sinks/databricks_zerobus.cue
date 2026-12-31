@@ -4,11 +4,11 @@ components: sinks: databricks_zerobus: {
 	title: "Databricks Zerobus"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "beta"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "beta"
+		egress_method:     "batch"
 		service_providers: ["Databricks"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -40,7 +40,7 @@ components: sinks: databricks_zerobus: {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}
@@ -57,7 +57,6 @@ components: sinks: databricks_zerobus: {
 				""",
 		]
 		warnings: []
-		notices: []
 	}
 
 	configuration: generated.components.sinks.databricks_zerobus.configuration

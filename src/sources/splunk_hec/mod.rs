@@ -1,23 +1,20 @@
 use std::{
     collections::HashMap,
-    convert::Infallible,
     net::{Ipv4Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
+use vector_lib::internal_event::{emit, register};
 
 use bytes::{Buf, Bytes, BytesMut};
 use chrono::{DateTime, TimeZone, Utc};
 use futures::FutureExt;
-use http::StatusCode;
-use hyper::{Server, service::make_service_fn};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{
     Deserializer, Value as JsonValue,
     de::{Read as JsonRead, StrRead},
 };
 use snafu::Snafu;
-use tokio::net::TcpStream;
 use tokio_util::codec::Decoder as _;
 use tower::ServiceBuilder;
 use tracing::Span;
@@ -40,7 +37,6 @@ use vector_lib::{
     schema::meaning,
     sensitive_string::SensitiveString,
     source_sender::SendError,
-    tls::MaybeTlsIncomingStream,
 };
 use vrl::{
     path::{OwnedTargetPath, PathPrefix, ValuePath as _},
@@ -49,7 +45,10 @@ use vrl::{
 use warp::{
     Filter, Reply,
     filters::BoxedFilter,
-    http::header::{CONTENT_TYPE, HeaderValue},
+    http::{
+        StatusCode,
+        header::{CONTENT_TYPE, HeaderValue},
+    },
     path,
     reject::Rejection,
     reply::Response,
@@ -68,11 +67,10 @@ use crate::{
     common::http::ErrorMessage,
     config::{DataType, Resource, SourceConfig, SourceContext, SourceOutput, log_schema},
     event::{Event, LogEvent, Value},
-    http::{KeepaliveConfig, MaxConnectionAgeLayer, build_http_trace_layer},
+    http::{KeepaliveConfig, MaxConnectionAgeLayer, build_http_trace_layer, serve},
     internal_events::{
         EventsReceived, HttpBytesReceived, SplunkHecRequestBodyInvalidError, SplunkHecRequestError,
     },
-    serde::bool_or_struct,
     sources::util::{decompression::CappedDecoder, http::capped_body},
     tls::{MaybeTlsSettings, TlsAcceptorReloader, TlsEnableableConfig},
 };
@@ -86,6 +84,14 @@ pub const SOURCE: &str = "splunk_source";
 pub const SOURCETYPE: &str = "splunk_sourcetype";
 
 const X_SPLUNK_REQUEST_CHANNEL: &str = "x-splunk-request-channel";
+
+/// Source metadata field names used in the `Vector` log namespace.
+const HOST: &str = "host";
+const INDEX_METADATA: &str = "index";
+const SOURCE_METADATA: &str = "source";
+const SOURCETYPE_METADATA: &str = "sourcetype";
+/// Event field holding a non-string `line` value from the `/event` endpoint.
+const LINE: &str = "line";
 
 /// Configuration for the `splunk_hec` source.
 #[configurable_component(source("splunk_hec", "Receive logs from Splunk."))]
@@ -124,7 +130,7 @@ pub struct SplunkConfig {
 
     tls: Option<TlsEnableableConfig>,
 
-    #[serde(deserialize_with = "bool_or_struct")]
+    #[serde(deserialize_with = "crate::serde::object_only")]
     acknowledgements: HecAcknowledgementsConfig,
 
     /// The namespace to use for logs. This overrides the global settings.
@@ -206,10 +212,10 @@ impl Default for SplunkConfig {
             token: None,
             valid_tokens: None,
             tls: None,
-            acknowledgements: Default::default(),
+            acknowledgements: HecAcknowledgementsConfig::default(),
             store_hec_token: false,
             log_namespace: None,
-            keepalive: Default::default(),
+            keepalive: KeepaliveConfig::default(),
             event: CodecConfig::default(),
             raw: CodecConfig::default(),
         }
@@ -223,10 +229,15 @@ fn default_socket_address() -> SocketAddr {
 impl SplunkConfig {
     /// The source's TLS configuration, if any. Exposed so a wrapping source can build a
     /// [`TlsAcceptorReloader`] and watch the certificate files for rotation.
+    #[must_use]
     pub const fn tls_config(&self) -> Option<&TlsEnableableConfig> {
         self.tls.as_ref()
     }
 
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if TLS or the configured event decoders cannot be built.
     /// Build the source serving a runtime-swappable TLS acceptor when `tls_reloader` is set.
     pub async fn build_with_tls_reloader(
         &self,
@@ -249,7 +260,7 @@ impl SplunkConfig {
 
         let event_service = source.event_service(out.clone());
         let raw_service = source.raw_service(out);
-        let health_service = source.health_service();
+        let health_service = SplunkSource::health_service();
         let ack_service = source.ack_service();
         let options = SplunkSource::options();
 
@@ -275,27 +286,24 @@ impl SplunkConfig {
         let keepalive_settings = self.keepalive.clone();
         Ok(Box::pin(async move {
             let span = Span::current();
-            let make_svc = make_service_fn(move |conn: &MaybeTlsIncomingStream<TcpStream>| {
-                let svc = ServiceBuilder::new()
-                    .layer(build_http_trace_layer(span.clone()))
-                    .option_layer(keepalive_settings.max_connection_age_secs.map(|secs| {
-                        MaxConnectionAgeLayer::new(
-                            Duration::from_secs(secs),
-                            keepalive_settings.max_connection_age_jitter_factor,
-                            conn.peer_addr(),
-                        )
-                    }))
-                    .service(warp::service(services.clone()));
-                futures_util::future::ok::<_, Infallible>(svc)
-            });
-
-            Server::builder(hyper::server::accept::from_stream(listener.accept_stream()))
-                .serve(make_svc)
-                .with_graceful_shutdown(shutdown.map(|_| ()))
-                .await
-                .map_err(|err| {
-                    error!("An error occurred: {:?}.", err);
-                })?;
+            serve(
+                listener.accept_stream(),
+                shutdown.map(|_| ()),
+                move |conn| {
+                    ServiceBuilder::new()
+                        .layer(build_http_trace_layer(span.clone()))
+                        .option_layer(keepalive_settings.max_connection_age_secs.map(|secs| {
+                            MaxConnectionAgeLayer::new(
+                                Duration::from_secs(secs),
+                                keepalive_settings.max_connection_age_jitter_factor,
+                                conn.peer_addr(),
+                            )
+                        }))
+                        .service(warp::service(services.clone()))
+                },
+            )
+            .await
+            .inspect_err(|err| error!("An error occurred: {err:?}."))?;
 
             Ok(())
         }))
@@ -309,6 +317,10 @@ impl SourceConfig for SplunkConfig {
         self.build_with_tls_reloader(cx, None).await
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Splitting this source routine is deferred to keep the lint cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
+    )]
     fn outputs(&self, global_log_namespace: LogNamespace) -> Vec<SourceOutput> {
         let log_namespace = global_log_namespace.merge(self.log_namespace);
 
@@ -320,7 +332,7 @@ impl SourceConfig for SplunkConfig {
             LogNamespace::Legacy => {
                 let definition = vector_lib::schema::Definition::empty_legacy_namespace()
                     .with_event_field(
-                        &owned_value_path!("line"),
+                        &owned_value_path!(LINE),
                         Kind::object(Collection::empty())
                             .or_array(Collection::empty())
                             .or_undefined(),
@@ -366,7 +378,7 @@ impl SourceConfig for SplunkConfig {
                         .host_key()
                         .cloned()
                         .map(LegacyKey::InsertIfEmpty),
-                    &owned_value_path!("host"),
+                    &owned_value_path!(HOST),
                     Kind::bytes(),
                     Some(meaning::HOST),
                 )
@@ -407,7 +419,7 @@ impl SourceConfig for SplunkConfig {
                         owned_value_path!(INDEX),
                         event_has_decoder,
                     )),
-                    &owned_value_path!("index"),
+                    &owned_value_path!(INDEX_METADATA),
                     Kind::bytes(),
                     None,
                 )
@@ -417,7 +429,7 @@ impl SourceConfig for SplunkConfig {
                         owned_value_path!(SOURCE),
                         event_has_decoder,
                     )),
-                    &owned_value_path!("source"),
+                    &owned_value_path!(SOURCE_METADATA),
                     Kind::bytes(),
                     Some(meaning::SERVICE),
                 )
@@ -428,7 +440,7 @@ impl SourceConfig for SplunkConfig {
                         owned_value_path!(SOURCETYPE),
                         event_has_decoder,
                     )),
-                    &owned_value_path!("sourcetype"),
+                    &owned_value_path!(SOURCETYPE_METADATA),
                     Kind::bytes(),
                     None,
                 ),
@@ -476,7 +488,10 @@ impl SplunkSource {
         cx: SourceContext,
     ) -> Self {
         let log_namespace = cx.log_namespace(config.log_namespace);
-        let acknowledgements = cx.do_acknowledgements(config.acknowledgements.enabled.into());
+        let acknowledgements = config
+            .acknowledgements
+            .enabled
+            .unwrap_or(cx.acknowledgements);
         let shutdown = cx.shutdown;
         let valid_tokens = config
             .valid_tokens
@@ -499,15 +514,19 @@ impl SplunkSource {
             idx_ack,
             store_hec_token: config.store_hec_token,
             log_namespace,
-            events_received: register!(EventsReceived),
+            events_received: register(EventsReceived),
             event_decoder,
             raw_decoder,
         }
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Splitting this source routine is deferred to keep the lint cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
+    )]
     fn event_service(&self, out: SourceSender) -> BoxedFilter<(Response,)> {
         let splunk_channel_query_param = warp::query::<HashMap<String, String>>()
-            .map(|qs: HashMap<String, String>| qs.get("channel").map(|v| v.to_owned()));
+            .map(|qs: HashMap<String, String>| qs.get("channel").map(ToOwned::to_owned));
         let splunk_channel_header = warp::header::optional::<String>(X_SPLUNK_REQUEST_CHANNEL);
 
         let splunk_channel = splunk_channel_header
@@ -531,7 +550,7 @@ impl SplunkSource {
             .and(splunk_channel)
             .and(warp::addr::remote())
             .and(warp::header::optional::<String>("X-Forwarded-For"))
-            .and(self.gzip())
+            .and(Self::gzip())
             .and(capped_body())
             .and(warp::path::full())
             .and_then(
@@ -563,7 +582,7 @@ impl SplunkSource {
                         } else {
                             (body.len(), String::from_utf8_lossy(body.as_ref()))
                         };
-                        emit!(HttpBytesReceived {
+                        emit(HttpBytesReceived {
                             byte_size,
                             http_path: path.as_str(),
                             protocol,
@@ -668,7 +687,7 @@ impl SplunkSource {
             .and(SplunkSource::required_channel())
             .and(warp::addr::remote())
             .and(warp::header::optional::<String>("X-Forwarded-For"))
-            .and(self.gzip())
+            .and(Self::gzip())
             .and(capped_body())
             .and(warp::path::full())
             .and_then(
@@ -684,7 +703,7 @@ impl SplunkSource {
                     let idx_ack = idx_ack.clone();
                     let events_received = events_received.clone();
                     let decoder = decoder.clone();
-                    emit!(HttpBytesReceived {
+                    emit(HttpBytesReceived {
                         byte_size: body.len(),
                         http_path: path.as_str(),
                         protocol,
@@ -723,7 +742,7 @@ impl SplunkSource {
                             }
                             let res = out.send_event(event).await;
                             return res
-                                .map(|_| maybe_ack_id)
+                                .map(|()| maybe_ack_id)
                                 .map_err(|_| Rejection::from(ApiError::ServerShutdown));
                         };
 
@@ -758,7 +777,7 @@ impl SplunkSource {
                             // existing partial-delivery semantics still apply.
                             let res = out.send_batch(events).await;
                             return res
-                                .map(|_| None)
+                                .map(|()| None)
                                 .map_err(|_| Rejection::from(ApiError::ServerShutdown));
                         }
 
@@ -766,7 +785,7 @@ impl SplunkSource {
                             register_ack(idx_ack, receiver, Some(channel_id)).await?;
 
                         let res = out.send_batch(events).await;
-                        res.map(|_| maybe_ack_id)
+                        res.map(|()| maybe_ack_id)
                             .map_err(|_| Rejection::from(ApiError::ServerShutdown))
                     }
                 },
@@ -775,7 +794,7 @@ impl SplunkSource {
             .boxed()
     }
 
-    fn health_service(&self) -> BoxedFilter<(Response,)> {
+    fn health_service() -> BoxedFilter<(Response,)> {
         // The Splunk docs document this endpoint as returning a 400 if given an invalid Splunk
         // token, but, in practice, it seems to ignore the token altogether
         //
@@ -785,10 +804,11 @@ impl SplunkSource {
         warp::get()
             .and(path!("health" / "1.0").or(path!("health")))
             .map(move |_| {
-                http::Response::builder()
-                    .header(http::header::CONTENT_TYPE, "application/json")
-                    .body(hyper::Body::from(r#"{"text":"HEC is healthy","code":17}"#))
-                    .expect("static response")
+                let mut response = Response::new(r#"{"text":"HEC is healthy","code":17}"#.into());
+                response
+                    .headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                response
             })
             .boxed()
     }
@@ -804,8 +824,7 @@ impl SplunkSource {
                     let ok = ctype
                         .as_ref()
                         .and_then(|v| v.to_str().ok())
-                        .map(|h| h.to_ascii_lowercase().contains("application/json"))
-                        .unwrap_or(true);
+                        .is_none_or(|h| h.to_ascii_lowercase().contains("application/json"));
 
                     if !ok {
                         return Err(warp::reject::custom(ApiError::UnsupportedContentType));
@@ -889,7 +908,7 @@ impl SplunkSource {
     }
 
     /// Is body encoded with gzip
-    fn gzip(&self) -> BoxedFilter<(bool,)> {
+    fn gzip() -> BoxedFilter<(bool,)> {
         warp::header::optional::<String>("Content-Encoding")
             .and_then(|encoding: Option<String>| async move {
                 match encoding {
@@ -903,7 +922,7 @@ impl SplunkSource {
 
     fn required_channel() -> BoxedFilter<(String,)> {
         let splunk_channel_query_param = warp::query::<HashMap<String, String>>()
-            .map(|qs: HashMap<String, String>| qs.get("channel").map(|v| v.to_owned()));
+            .map(|qs: HashMap<String, String>| qs.get("channel").map(ToOwned::to_owned));
         let splunk_channel_header = warp::header::optional::<String>(X_SPLUNK_REQUEST_CHANNEL);
 
         splunk_channel_header
@@ -938,7 +957,7 @@ struct EventIterator<'de, R: JsonRead<'de>> {
     token: Option<Arc<str>>,
     /// Lognamespace to put the events in
     log_namespace: LogNamespace,
-    /// handle to EventsReceived registry
+    /// handle to `EventsReceived` registry
     events_received: Registered<EventsReceived>,
     /// Optional second-stage decoder applied to the envelope payload after HEC
     /// envelope parsing.
@@ -981,7 +1000,7 @@ impl<'de, R: JsonRead<'de>> From<EventIteratorGenerator<'de, R>> for EventIterat
                 // 2. The x-forwarded-for header is present in the incoming request
                 // 3. Use the `remote`: SocketAddr value provided by warp
                 DefaultExtractor::new_with(
-                    "host",
+                    HOST,
                     log_schema().host_key().cloned().into(),
                     f.remote_addr
                         .or_else(|| f.remote.map(|addr| addr.to_string()))
@@ -989,12 +1008,20 @@ impl<'de, R: JsonRead<'de>> From<EventIteratorGenerator<'de, R>> for EventIterat
                     f.log_namespace,
                 )
                 .with_legacy_key_strategy(extractor_strategy),
-                DefaultExtractor::new("index", OptionalValuePath::new(INDEX), f.log_namespace)
-                    .with_legacy_key_strategy(extractor_strategy),
-                DefaultExtractor::new("source", OptionalValuePath::new(SOURCE), f.log_namespace)
-                    .with_legacy_key_strategy(extractor_strategy),
                 DefaultExtractor::new(
-                    "sourcetype",
+                    INDEX_METADATA,
+                    OptionalValuePath::new(INDEX),
+                    f.log_namespace,
+                )
+                .with_legacy_key_strategy(extractor_strategy),
+                DefaultExtractor::new(
+                    SOURCE_METADATA,
+                    OptionalValuePath::new(SOURCE),
+                    f.log_namespace,
+                )
+                .with_legacy_key_strategy(extractor_strategy),
+                DefaultExtractor::new(
+                    SOURCETYPE_METADATA,
                     OptionalValuePath::new(SOURCETYPE),
                     f.log_namespace,
                 )
@@ -1010,6 +1037,12 @@ impl<'de, R: JsonRead<'de>> From<EventIteratorGenerator<'de, R>> for EventIterat
 }
 
 impl<'de, R: JsonRead<'de>> EventIterator<'de, R> {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss,
+        reason = "Preserve the existing numeric conversion semantics of this source. https://github.com/vectordotdev/vector/issues/23659"
+    )]
     /// Process the envelope's `time` field, updating `self.time` (sticky across envelopes
     /// when not explicitly provided).
     fn process_time(&mut self, json: &mut JsonValue) -> Result<(), Rejection> {
@@ -1105,8 +1138,7 @@ impl<'de, R: JsonRead<'de>> EventIterator<'de, R> {
 
         // Add time field
         let timestamp = match self.time.clone() {
-            Time::Provided(time) => time,
-            Time::Now(time) => time,
+            Time::Provided(time) | Time::Now(time) => time,
         };
 
         self.log_namespace.insert_source_metadata(
@@ -1118,7 +1150,7 @@ impl<'de, R: JsonRead<'de>> EventIterator<'de, R> {
         );
 
         // Extract default extracted fields
-        for de in self.extractors.iter_mut() {
+        for de in &mut self.extractors {
             de.extract(&mut log, &mut json);
         }
 
@@ -1194,6 +1226,10 @@ impl<'de, R: JsonRead<'de>> EventIterator<'de, R> {
         metadata
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Splitting this source routine is deferred to keep the lint cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
+    )]
     /// Decoded path: extract the envelope's `event` field as bytes (preserving shape),
     /// run it through the second-stage decoder, and overlay envelope metadata so that
     /// decoder-produced fields win on conflict. Returns the events along with a flag
@@ -1217,12 +1253,12 @@ impl<'de, R: JsonRead<'de>> EventIterator<'de, R> {
                 Ok(bytes) => bytes,
                 Err(error) => {
                     let error: vector_lib::Error = Box::new(error);
-                    emit!(
+                    emit(
                         vector_lib::codecs::internal_events::DecoderDeserializeError {
-                            error: &error
-                        }
+                            error: &error,
+                        },
                     );
-                    emit!(ComponentEventsDropped::<UNINTENTIONAL> {
+                    emit(ComponentEventsDropped::<UNINTENTIONAL> {
                         count: 1,
                         reason: "Failed to serialize event field to bytes.",
                     });
@@ -1246,7 +1282,7 @@ impl<'de, R: JsonRead<'de>> EventIterator<'de, R> {
         // For non-VRL decoders `with_metadata_template` is a no-op.
         let decoder = decoder.with_metadata_template(self.build_vrl_metadata(&json));
 
-        let (decoded, had_decode_errors) = decode_payload(
+        let (decoded_events, had_decode_errors) = decode_payload(
             decoder,
             &payload,
             Some(fallback_time),
@@ -1271,8 +1307,8 @@ impl<'de, R: JsonRead<'de>> EventIterator<'de, R> {
             };
         let channel_path = owned_value_path!(CHANNEL);
 
-        let mut out = Vec::with_capacity(decoded.len());
-        for mut event in decoded {
+        let mut out = Vec::with_capacity(decoded_events.len());
+        for mut event in decoded_events {
             if let Event::Log(log) = &mut event {
                 // channel: envelope value beats header default. Use `InsertIfEmpty`
                 // for legacy event fields, and `try_insert` for the Vector metadata
@@ -1303,7 +1339,7 @@ impl<'de, R: JsonRead<'de>> EventIterator<'de, R> {
                 // are present — matching the non-decoder runtime precedence. Both
                 // still use InsertIfEmpty so the decoder's output wins over all
                 // envelope metadata. Order: decoder > top-level > fields.
-                for de in self.extractors.iter_mut() {
+                for de in &mut self.extractors {
                     de.extract(log, &mut json);
                 }
 
@@ -1407,7 +1443,7 @@ impl<'de, R: JsonRead<'de>> EventIterator<'de, R> {
                     match line {
                         // This don't quite fit the meaning of a event::schema().message_key
                         JsonValue::Array(_) | JsonValue::Object(_) => {
-                            log.insert(event_path!("line"), line);
+                            log.insert(event_path!(LINE), line);
                         }
                         _ => {
                             log.maybe_insert(log_schema().message_key_target_path(), line);
@@ -1459,8 +1495,8 @@ impl<'de, R: JsonRead<'de>> Iterator for EventIterator<'de, R> {
                 }
             }
             Some(Err(error)) => {
-                emit!(SplunkHecRequestBodyInvalidError {
-                    error: error.into()
+                emit(SplunkHecRequestBodyInvalidError {
+                    error: error.into(),
                 });
                 // The deserializer failed to parse the next envelope, so the failing
                 // envelope's index is the count of envelopes already processed (not
@@ -1474,6 +1510,7 @@ impl<'de, R: JsonRead<'de>> Iterator for EventIterator<'de, R> {
     }
 }
 
+#[derive(Clone, Copy)]
 struct DecodePayloadContext<'a> {
     batch: &'a Option<BatchNotifier>,
     log_namespace: LogNamespace,
@@ -1515,14 +1552,14 @@ fn decode_payload(
 
     loop {
         match decoder.decode_eof(&mut buffer) {
-            Ok(Some((decoded, _))) => {
-                for mut event in decoded {
+            Ok(Some((decoded_events, _))) => {
+                for mut event in decoded_events {
                     if let Event::Log(log) = &mut event {
                         log_namespace.insert_vector_metadata(
                             log,
                             log_schema().source_type_key(),
                             lookup::path!("source_type"),
-                            Bytes::from_static(SplunkConfig::NAME.as_bytes()),
+                            Value::from_static_str(SplunkConfig::NAME),
                         );
                         match log_namespace {
                             LogNamespace::Vector => {
@@ -1582,9 +1619,9 @@ fn decode_payload(
 /// Returns `None` if `t` is negative.
 fn parse_timestamp(t: i64) -> Option<DateTime<Utc>> {
     // Utc.ymd(2400, 1, 1).and_hms(0,0,0).timestamp();
-    const SEC_CUTOFF: i64 = 13569465600;
+    const SEC_CUTOFF: i64 = 13_569_465_600;
     // Utc.ymd(10_000, 1, 1).and_hms(0,0,0).timestamp_millis();
-    const MILLISEC_CUTOFF: i64 = 253402300800000;
+    const MILLISEC_CUTOFF: i64 = 253_402_300_800_000;
 
     // Timestamps can't be negative!
     if t < 0 {
@@ -1708,6 +1745,14 @@ enum Time {
     Provided(DateTime<Utc>),
 }
 
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "Borrowing request-handler inputs where possible is deferred to keep this cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
+)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "Splitting this source routine is deferred to keep the lint cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
+)]
 /// Creates events from a raw HEC request body.
 ///
 /// Without a decoder, returns a single event whose message is the (decompressed)
@@ -1735,7 +1780,7 @@ fn raw_event(
             Ok(data) if data.is_empty() => return Err(ApiError::NoData.into()),
             Ok(data) => Bytes::from(data),
             Err(error) => {
-                emit!(SplunkHecRequestBodyInvalidError { error });
+                emit(SplunkHecRequestBodyInvalidError { error });
                 return Err(ApiError::InvalidDataFormat { event: 0 }.into());
             }
         }
@@ -1812,7 +1857,7 @@ fn raw_event(
             Utc::now(),
         );
 
-        if let Some(batch) = batch.clone() {
+        if let Some(batch) = batch {
             log = log.with_batch_notifier(&batch);
         }
         (vec![Event::from(log)], false)
@@ -1829,7 +1874,7 @@ fn raw_event(
             if decoder_in_use && matches!(log_namespace, LogNamespace::Vector) {
                 log.try_insert(metadata_path!(SplunkConfig::NAME, CHANNEL), channel.clone());
                 if let Some(ref h) = host {
-                    log.try_insert(metadata_path!(SplunkConfig::NAME, "host"), h.clone());
+                    log.try_insert(metadata_path!(SplunkConfig::NAME, HOST), h.clone());
                 }
             } else {
                 let channel_legacy_key = if decoder_in_use {
@@ -1849,7 +1894,7 @@ fn raw_event(
                         SplunkConfig::NAME,
                         log,
                         log_schema().host_key().map(LegacyKey::InsertIfEmpty),
-                        lookup::path!("host"),
+                        lookup::path!(HOST),
                         host.clone(),
                     );
                 }
@@ -1884,7 +1929,7 @@ mod splunk_response {
     use serde::Serialize;
 
     // https://docs.splunk.com/Documentation/Splunk/8.2.3/Data/TroubleshootHTTPEventCollector#Possible_error_codes
-    pub enum HecStatusCode {
+    pub(super) enum HecStatusCode {
         Success = 0,
         TokenIsRequired = 2,
         InvalidAuthorization = 3,
@@ -1898,7 +1943,7 @@ mod splunk_response {
     }
 
     #[derive(Serialize)]
-    pub enum HecResponseMetadata {
+    pub(super) enum HecResponseMetadata {
         #[serde(rename = "ackId")]
         AckId(u64),
         #[serde(rename = "invalid-event-number")]
@@ -1906,7 +1951,7 @@ mod splunk_response {
     }
 
     #[derive(Serialize)]
-    pub struct HecResponse {
+    pub(super) struct HecResponse {
         text: &'static str,
         code: u8,
         #[serde(skip_serializing_if = "Option::is_none", flatten)]
@@ -1914,7 +1959,7 @@ mod splunk_response {
     }
 
     impl HecResponse {
-        pub const fn new(code: HecStatusCode) -> Self {
+        pub(super) const fn new(code: HecStatusCode) -> Self {
             let text = match code {
                 HecStatusCode::Success => "Success",
                 HecStatusCode::TokenIsRequired => "Token is required",
@@ -1935,20 +1980,22 @@ mod splunk_response {
             }
         }
 
-        pub const fn with_metadata(mut self, metadata: HecResponseMetadata) -> Self {
+        pub(super) const fn with_metadata(mut self, metadata: HecResponseMetadata) -> Self {
             self.metadata = Some(metadata);
             self
         }
     }
 
-    pub const INVALID_AUTHORIZATION: HecResponse =
+    pub(super) const INVALID_AUTHORIZATION: HecResponse =
         HecResponse::new(HecStatusCode::InvalidAuthorization);
-    pub const TOKEN_IS_REQUIRED: HecResponse = HecResponse::new(HecStatusCode::TokenIsRequired);
-    pub const NO_DATA: HecResponse = HecResponse::new(HecStatusCode::NoData);
-    pub const SUCCESS: HecResponse = HecResponse::new(HecStatusCode::Success);
-    pub const SERVER_IS_BUSY: HecResponse = HecResponse::new(HecStatusCode::ServerIsBusy);
-    pub const NO_CHANNEL: HecResponse = HecResponse::new(HecStatusCode::DataChannelIsMissing);
-    pub const ACK_IS_DISABLED: HecResponse = HecResponse::new(HecStatusCode::AckIsDisabled);
+    pub(super) const TOKEN_IS_REQUIRED: HecResponse =
+        HecResponse::new(HecStatusCode::TokenIsRequired);
+    pub(super) const NO_DATA: HecResponse = HecResponse::new(HecStatusCode::NoData);
+    pub(super) const SUCCESS: HecResponse = HecResponse::new(HecStatusCode::Success);
+    pub(super) const SERVER_IS_BUSY: HecResponse = HecResponse::new(HecStatusCode::ServerIsBusy);
+    pub(super) const NO_CHANNEL: HecResponse =
+        HecResponse::new(HecStatusCode::DataChannelIsMissing);
+    pub(super) const ACK_IS_DISABLED: HecResponse = HecResponse::new(HecStatusCode::AckIsDisabled);
 }
 
 async fn register_ack(
@@ -1973,7 +2020,7 @@ fn finish_ok(maybe_ack_id: Option<u64>) -> Response {
 
 fn response_plain(code: StatusCode, msg: &'static str) -> Response {
     warp::reply::with_status(
-        warp::reply::with_header(msg, http::header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+        warp::reply::with_header(msg, CONTENT_TYPE, "text/plain; charset=utf-8"),
         code,
     )
     .into_response()
@@ -1981,7 +2028,7 @@ fn response_plain(code: StatusCode, msg: &'static str) -> Response {
 
 async fn finish_err(rejection: Rejection) -> Result<(Response,), Rejection> {
     if let Some(&error) = rejection.find::<ApiError>() {
-        emit!(SplunkHecRequestError { error });
+        emit(SplunkHecRequestError { error });
         Ok((match error {
             ApiError::MissingAuthorization => {
                 response_json(StatusCode::UNAUTHORIZED, splunk_response::TOKEN_IS_REQUIRED)
@@ -2046,7 +2093,12 @@ fn response_json(code: StatusCode, body: impl Serialize) -> Response {
 #[cfg(feature = "sinks-splunk_hec")]
 #[cfg(test)]
 mod tests {
+    use crate::sinks::splunk_hec::common::EndpointTarget;
+    use crate::sinks::splunk_hec::common::acknowledgements::HecClientAcknowledgementsConfig;
+    use crate::template::ConfinementConfig;
     use std::{net::SocketAddr, num::NonZeroU64};
+    use vector_lib::codecs::decoding::JsonDeserializerConfig;
+    use vector_lib::codecs::decoding::NewlineDelimitedDecoderConfig;
 
     use chrono::{TimeZone, Utc};
     use futures_util::Stream;
@@ -2133,7 +2185,7 @@ mod tests {
         PortGuard,
     ) {
         let (sender, recv) = SourceSender::new_test_finalize(EventStatus::Delivered);
-        let (_guard, address) = next_addr();
+        let (port_guard, address) = next_addr();
         let valid_tokens =
             valid_tokens.map(|tokens| tokens.iter().map(|v| v.to_string().into()).collect());
         let cx = SourceContext::new_test(sender, None);
@@ -2146,7 +2198,7 @@ mod tests {
                 acknowledgements: acknowledgements.unwrap_or_default(),
                 store_hec_token,
                 log_namespace: None,
-                keepalive: Default::default(),
+                keepalive: KeepaliveConfig::default(),
                 event: CodecConfig::default(),
                 raw: CodecConfig::default(),
             }
@@ -2154,10 +2206,10 @@ mod tests {
             .await
             .unwrap()
             .await
-            .unwrap()
+            .unwrap();
         });
         wait_for_tcp(address).await;
-        (recv, address, _guard)
+        (recv, address, port_guard)
     }
 
     async fn sink(
@@ -2178,12 +2230,12 @@ mod tests {
             batch: BatchConfig::default(),
             request: TowerRequestConfig::default(),
             tls: None,
-            acknowledgements: Default::default(),
+            acknowledgements: HecClientAcknowledgementsConfig::default(),
             timestamp_nanos_key: None,
             timestamp_key: None,
             auto_extract_timestamp: None,
-            endpoint_target: Default::default(),
-            confinement: Default::default(),
+            endpoint_target: EndpointTarget::default(),
+            confinement: ConfinementConfig::default(),
         }
         .build(SinkContext::default())
         .await
@@ -2928,8 +2980,7 @@ mod tests {
 
         let b = reqwest::Client::new()
             .post(format!(
-                "http://{}/{}",
-                address, "services/collector/event"
+                "http://{address}/{}", "services/collector/event"
             ))
             .header("Authorization", format!("Splunk {TOKEN}"))
             .body::<&[u8]>(message);
@@ -3021,9 +3072,9 @@ mod tests {
     /// This test will fail once `warp` crate fixes support for
     /// custom connection listener, at that point this test can be
     /// modified to pass.
-    /// https://github.com/vectordotdev/vector/issues/7097
-    /// https://github.com/seanmonstar/warp/issues/830
-    /// https://github.com/seanmonstar/warp/pull/713
+    /// <https://github.com/vectordotdev/vector/issues/7097>
+    /// <https://github.com/seanmonstar/warp/issues/830>
+    /// <https://github.com/seanmonstar/warp/pull/713>
     #[tokio::test]
     async fn host_test() {
         assert_source_compliance(&HTTP_PUSH_SOURCE_TAGS, async {
@@ -3405,7 +3456,7 @@ mod tests {
         PortGuard,
     ) {
         let (sender, recv) = SourceSender::new_test_finalize(EventStatus::Delivered);
-        let (_guard, address) = next_addr();
+        let (port_guard, address) = next_addr();
         let cx = SourceContext::new_test(sender, None);
         tokio::spawn(async move {
             SplunkConfig {
@@ -3413,10 +3464,10 @@ mod tests {
                 token: Some(TOKEN.to_owned().into()),
                 valid_tokens: None,
                 tls: None,
-                acknowledgements: Default::default(),
+                acknowledgements: HecAcknowledgementsConfig::default(),
                 store_hec_token: false,
                 log_namespace: None,
-                keepalive: Default::default(),
+                keepalive: KeepaliveConfig::default(),
                 event,
                 raw,
             }
@@ -3424,10 +3475,10 @@ mod tests {
             .await
             .unwrap()
             .await
-            .unwrap()
+            .unwrap();
         });
         wait_for_tcp(address).await;
-        (recv, address, _guard)
+        (recv, address, port_guard)
     }
 
     /// Codec config that just sets `decoding` (default framing).
@@ -3585,7 +3636,9 @@ mod tests {
             let (source, address, _guard) = source_with_codec(
                 CodecConfig::default(),
                 codec_full(
-                    Some(FramingConfig::NewlineDelimited(Default::default())),
+                    Some(FramingConfig::NewlineDelimited(
+                        NewlineDelimitedDecoderConfig::default(),
+                    )),
                     Some(DeserializerConfig::Bytes),
                 ),
             )
@@ -3650,7 +3703,9 @@ mod tests {
             let (source, address, _guard) = source_with_codec(
                 codec_decoding(vector_lib::codecs::JsonDeserializerConfig::default().into()),
                 codec_full(
-                    Some(FramingConfig::NewlineDelimited(Default::default())),
+                    Some(FramingConfig::NewlineDelimited(
+                        NewlineDelimitedDecoderConfig::default(),
+                    )),
                     Some(DeserializerConfig::Bytes),
                 ),
             )
@@ -3708,14 +3763,14 @@ mod tests {
     #[tokio::test]
     async fn decoder_vrl_reads_envelope_metadata() {
         assert_source_compliance(&HTTP_PUSH_SOURCE_TAGS, async {
-            let vrl_source = r#"
+            let vrl_source = r"
                 # Read envelope metadata injected before this VRL program runs.
                 .envelope_host = string!(%splunk_hec.host)
                 .envelope_sourcetype = string!(%splunk_hec.sourcetype)
 
                 # Decode the inner JSON payload (the bytes of the `event` string).
                 . = merge!(parse_json!(string!(.message)), .)
-            "#;
+            ";
 
             let event_codec = codec_decoding(
                 DeserializerConfig::Vrl(VrlDeserializerConfig {
@@ -3802,7 +3857,7 @@ mod tests {
                 acknowledgements: ack_config,
                 store_hec_token: false,
                 log_namespace: None,
-                keepalive: Default::default(),
+                keepalive: KeepaliveConfig::default(),
                 event: CodecConfig::default(),
                 raw: codec_decoding(vector_lib::codecs::JsonDeserializerConfig::default().into()),
             }
@@ -3810,7 +3865,7 @@ mod tests {
             .await
             .unwrap()
             .await
-            .unwrap()
+            .unwrap();
         });
         wait_for_tcp(address).await;
 
@@ -3855,10 +3910,12 @@ mod tests {
                 acknowledgements: ack_config,
                 store_hec_token: false,
                 log_namespace: None,
-                keepalive: Default::default(),
+                keepalive: KeepaliveConfig::default(),
                 event: CodecConfig::default(),
                 raw: codec_full(
-                    Some(FramingConfig::NewlineDelimited(Default::default())),
+                    Some(FramingConfig::NewlineDelimited(
+                        NewlineDelimitedDecoderConfig::default(),
+                    )),
                     Some(vector_lib::codecs::JsonDeserializerConfig::default().into()),
                 ),
             }
@@ -3866,7 +3923,7 @@ mod tests {
             .await
             .unwrap()
             .await
-            .unwrap()
+            .unwrap();
         });
         wait_for_tcp(address).await;
 
@@ -3896,7 +3953,9 @@ mod tests {
         // envelope's zero-indexed position, not the cumulative event count.
         let (source, address, _guard) = source_with_codec(
             codec_full(
-                Some(FramingConfig::NewlineDelimited(Default::default())),
+                Some(FramingConfig::NewlineDelimited(
+                    NewlineDelimitedDecoderConfig::default(),
+                )),
                 Some(DeserializerConfig::Bytes),
             ),
             CodecConfig::default(),
@@ -4091,7 +4150,7 @@ mod tests {
 
             let log_namespace: LogNamespace = config.log_namespace.unwrap_or_default().into();
             let framing = BytesDecoderConfig::new().into();
-            let decoding = DeserializerConfig::Json(Default::default());
+            let decoding = DeserializerConfig::Json(JsonDeserializerConfig::default());
 
             let external_resource = ExternalResource::new(
                 ResourceDirection::Push,

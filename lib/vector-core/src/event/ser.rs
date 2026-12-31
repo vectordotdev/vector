@@ -4,7 +4,7 @@ use prost::Message;
 use snafu::Snafu;
 use vector_buffers::{
     Bufferable, EventCount,
-    encoding::{AsMetadata, Encodable},
+    encoding::{AsMetadata, Encodable, EncodeFailure},
 };
 use vector_common::internal_event::{self, ComponentEventsDropped, UNINTENTIONAL};
 use vrl::value::Value;
@@ -155,15 +155,40 @@ pub enum EncodeError {
     NestingTooDeep { cost: usize, budget: usize },
 }
 
-#[derive(Debug, Snafu)]
+/// Error decoding Vector's internal event protobuf into in-memory events.
+///
+/// This is the single error type for that conversion: proto [`TryFrom`] impls
+/// and [`Encodable::decode`] both use it. All conversion failures (missing
+/// oneofs, unrepresentable values) are represented as variants here.
+#[derive(Debug, Eq, PartialEq, Snafu)]
 pub enum DecodeError {
     #[snafu(display(
-        "the provided buffer could not be decoded as a valid Protocol Buffers payload"
+        "the provided buffer could not be decoded as EventArray ({event_array}) or as EventWrapper ({event_wrapper})"
     ))]
-    InvalidProtobufPayload,
+    InvalidProtobufPayload {
+        event_array: prost::DecodeError,
+        event_wrapper: prost::DecodeError,
+    },
     #[snafu(display("unsupported encoding metadata for this context"))]
     UnsupportedEncodingMetadata,
+    #[snafu(display(
+        "event protobuf was structurally valid but an event or metric variant was absent or unrecognized; this often indicates a version mismatch"
+    ))]
+    UnrecognizedEventVariant,
+    #[snafu(display(
+        "event protobuf contained a NaN float, which cannot be represented in Vector's event model"
+    ))]
+    NanFloat,
+    #[snafu(display("event protobuf contained an invalid timestamp"))]
+    InvalidTimestamp,
+    #[snafu(display("event protobuf contained an invalid top-level trace ID"))]
+    InvalidTraceId,
+    #[snafu(display(
+        "event protobuf contained an AgentDDSketch whose k and n bin lists have different lengths"
+    ))]
+    MismatchedSketchBins,
 }
+
 /// Flags for describing the encoding scheme used by our primary event types that flow through buffers.
 ///
 /// # Stability
@@ -266,13 +291,16 @@ impl Encodable for EventArray {
         B: Buf + Clone,
     {
         if metadata.contains(EventEncodableMetadataFlags::DiskBufferV1CompatibilityMode) {
-            proto::EventArray::decode(buffer.clone())
-                .map(Into::into)
-                .or_else(|_| {
-                    proto::EventWrapper::decode(buffer)
-                        .map(|pe| EventArray::from(Event::from(pe)))
-                        .map_err(|_| DecodeError::InvalidProtobufPayload)
-                })
+            match proto::EventArray::decode(buffer.clone()) {
+                Ok(array) => array.try_into(),
+                Err(event_array) => match proto::EventWrapper::decode(buffer) {
+                    Ok(wrapper) => Event::try_from(wrapper).map(EventArray::from),
+                    Err(event_wrapper) => Err(DecodeError::InvalidProtobufPayload {
+                        event_array,
+                        event_wrapper,
+                    }),
+                },
+            }
         } else {
             Err(DecodeError::UnsupportedEncodingMetadata)
         }
@@ -284,6 +312,51 @@ impl Bufferable for EventArray {
     /// the eventual encode can never disagree about what is persistable.
     fn is_fully_encodable(&self) -> bool {
         check_event_array_nesting_cost(self).is_ok()
+    }
+
+    /// Prost checks the buffer size before writing anything, so on failure the protobuf array is
+    /// still whole and can be converted back.
+    fn encode_recoverable<B>(
+        self,
+        buffer: &mut B,
+    ) -> Result<(), EncodeFailure<Self, Self::EncodeError>>
+    where
+        B: BufMut,
+    {
+        check_event_array_nesting_cost(&self).map_err(EncodeFailure::Other)?;
+
+        let array = proto::EventArray::from(self);
+        let required_len = match array.encode(buffer) {
+            Ok(()) => return Ok(()),
+            Err(error) => error.required_capacity(),
+        };
+        let value =
+            Self::try_from(array).map_err(|_| EncodeFailure::Other(EncodeError::BufferTooSmall))?;
+        Err(EncodeFailure::TooLarge {
+            value,
+            required_len,
+        })
+    }
+
+    fn split_off(&mut self, at: usize) -> Option<Self> {
+        fn split<E>(events: &mut Vec<E>, at: usize) -> Option<Vec<E>> {
+            (0 < at && at < events.len()).then(|| events.split_off(at))
+        }
+
+        match self {
+            EventArray::Logs(logs) => split(logs, at).map(EventArray::Logs),
+            EventArray::Metrics(metrics) => split(metrics, at).map(EventArray::Metrics),
+            EventArray::Traces(traces) => split(traces, at).map(EventArray::Traces),
+        }
+    }
+
+    fn append(&mut self, other: Self) {
+        match (self, other) {
+            (EventArray::Logs(front), EventArray::Logs(mut back)) => front.append(&mut back),
+            (EventArray::Metrics(front), EventArray::Metrics(mut back)) => front.append(&mut back),
+            (EventArray::Traces(front), EventArray::Traces(mut back)) => front.append(&mut back),
+            _ => unreachable!("pieces of one `EventArray` always share its variant"),
+        }
     }
 
     fn filter_unencodable(self) -> Option<Self> {

@@ -25,7 +25,7 @@ pub struct SocketSinkConfig {
 
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     pub acknowledgements: AcknowledgementsConfig,
@@ -111,6 +111,7 @@ impl GenerateConfig for SocketSinkConfig {
 }
 
 impl SocketSinkConfig {
+    #[must_use]
     pub const fn new(mode: Mode, acknowledgements: AcknowledgementsConfig) -> Self {
         SocketSinkConfig {
             mode,
@@ -118,6 +119,7 @@ impl SocketSinkConfig {
         }
     }
 
+    #[must_use]
     pub fn make_basic_tcp_config(
         address: String,
         acknowledgements: AcknowledgementsConfig,
@@ -137,10 +139,10 @@ impl SocketSinkConfig {
 impl SinkConfig for SocketSinkConfig {
     fn input(&self) -> Input {
         let encoder_input_type = match &self.mode {
-            Mode::Tcp(TcpMode { encoding, .. }) => encoding.config().1.input_type(),
+            Mode::Tcp(TcpMode { encoding, .. })
+            | Mode::UnixStream(UnixMode { encoding, .. })
+            | Mode::UnixDatagram(UnixMode { encoding, .. }) => encoding.config().1.input_type(),
             Mode::Udp(UdpMode { encoding, .. }) => encoding.config().input_type(),
-            Mode::UnixStream(UnixMode { encoding, .. }) => encoding.config().1.input_type(),
-            Mode::UnixDatagram(UnixMode { encoding, .. }) => encoding.config().1.input_type(),
         };
         Input::new(encoder_input_type)
     }
@@ -178,6 +180,7 @@ impl ValidatedSink for SocketSinkConfig {
         match &self.mode {
             Mode::Tcp(TcpMode { config, encoding }) => {
                 let (host, port) = config.parse_address()?;
+                encoding.validate()?;
                 let transformer = encoding.transformer();
                 Ok(ValidatedSocket::Tcp {
                     host,
@@ -189,11 +192,13 @@ impl ValidatedSink for SocketSinkConfig {
                 // Mirror the pure host/port check from `UdpSinkConfig::build`
                 // so malformed addresses are rejected here instead.
                 config.parse_address()?;
+                encoding.validate()?;
                 let transformer = encoding.transformer();
                 Ok(ValidatedSocket::Udp { transformer })
             }
             #[cfg(unix)]
             Mode::UnixStream(UnixMode { encoding, .. }) => {
+                encoding.validate()?;
                 let transformer = encoding.transformer();
                 Ok(ValidatedSocket::UnixStream { transformer })
             }
@@ -202,6 +207,7 @@ impl ValidatedSink for SocketSinkConfig {
             Mode::UnixDatagram(UnixMode { encoding, .. }) => {
                 cfg_if! {
                     if #[cfg(not(target_os = "macos"))] {
+                        encoding.validate()?;
                         let transformer = encoding.transformer();
                         Ok(ValidatedSocket::UnixDatagram { transformer })
                     }
@@ -220,7 +226,7 @@ impl ValidatedSink for SocketSinkConfig {
     async fn build(
         &self,
         validated: &ValidatedSocket,
-        _cx: SinkContext,
+        cx: SinkContext,
     ) -> crate::Result<(super::VectorSink, super::Healthcheck)> {
         match (validated, &self.mode) {
             (
@@ -233,7 +239,13 @@ impl ValidatedSink for SocketSinkConfig {
             ) => {
                 let (framer, serializer) = encoding.build(SinkType::StreamBased)?;
                 let encoder = Encoder::<Framer>::new(framer, serializer);
-                config.build_with_address(host.clone(), *port, transformer.clone(), encoder)
+                config.build_with_address(
+                    host.clone(),
+                    *port,
+                    transformer.clone(),
+                    encoder,
+                    cx.input_detach,
+                )
             }
             (ValidatedSocket::Udp { transformer }, Mode::Udp(UdpMode { config, encoding })) => {
                 let serializer = encoding.build()?;
@@ -252,6 +264,7 @@ impl ValidatedSink for SocketSinkConfig {
                     transformer.clone(),
                     encoder,
                     super::util::service::net::UnixMode::Stream,
+                    cx.input_detach,
                 )
             }
             #[allow(unused)]
@@ -268,6 +281,7 @@ impl ValidatedSink for SocketSinkConfig {
                             transformer.clone(),
                             encoder,
                             super::util::service::net::UnixMode::Datagram,
+                            cx.input_detach,
                         )
                     }
                     else {
@@ -287,6 +301,7 @@ impl ValidatedSink for SocketSinkConfig {
 #[cfg(test)]
 mod test {
     use std::{
+        collections::HashSet,
         future::ready,
         net::{SocketAddr, UdpSocket},
     };
@@ -296,6 +311,8 @@ mod test {
     use futures::stream::StreamExt;
     use futures_util::stream;
     use serde_json::Value;
+    #[cfg(unix)]
+    use tokio::net::UnixListener;
     use tokio::{
         net::TcpListener,
         time::{Duration, sleep, timeout},
@@ -320,7 +337,7 @@ mod test {
             CountReceiver,
             addr::{next_addr, next_addr_v6},
             components::{SINK_TAGS, assert_sink_compliance, run_and_assert_sink_compliance},
-            random_lines_with_stream, trace_init,
+            generate_lines_with_stream, random_lines_with_stream, trace_init,
         },
     };
 
@@ -336,7 +353,7 @@ mod test {
                 config: TcpSinkConfig::from_address("127.0.0.1:5000".to_string()),
                 encoding: (None::<FramingConfig>, JsonSerializerConfig::default()).into(),
             }),
-            acknowledgements: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
         };
 
         let validated = config.validate().expect("validation should succeed");
@@ -350,7 +367,7 @@ mod test {
                 config: TcpSinkConfig::from_address("not a valid address".to_string()),
                 encoding: (None::<FramingConfig>, JsonSerializerConfig::default()).into(),
             }),
-            acknowledgements: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
         };
 
         assert!(
@@ -366,7 +383,7 @@ mod test {
                 config: TcpSinkConfig::from_address("127.0.0.1".to_string()),
                 encoding: (None::<FramingConfig>, JsonSerializerConfig::default()).into(),
             }),
-            acknowledgements: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
         };
 
         assert!(
@@ -382,7 +399,7 @@ mod test {
                 config: UdpSinkConfig::from_address("not a valid address".to_string()),
                 encoding: JsonSerializerConfig::default().into(),
             }),
-            acknowledgements: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
         };
 
         assert!(
@@ -398,7 +415,7 @@ mod test {
                 config: UdpSinkConfig::from_address("127.0.0.1".to_string()),
                 encoding: JsonSerializerConfig::default().into(),
             }),
-            acknowledgements: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
         };
 
         assert!(
@@ -414,7 +431,7 @@ mod test {
                 config: UdpSinkConfig::from_address("127.0.0.1:5000".to_string()),
                 encoding: JsonSerializerConfig::default().into(),
             }),
-            acknowledgements: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
         };
 
         config
@@ -451,11 +468,11 @@ mod test {
                 }),
                 #[cfg(all(unix, not(target_os = "macos")))]
                 DatagramSocketAddr::Unix(path) => Mode::UnixDatagram(UnixMode {
-                    config: UnixSinkConfig::new(path.to_path_buf()),
+                    config: UnixSinkConfig::new(path.clone()),
                     encoding: (None::<FramingConfig>, JsonSerializerConfig::default()).into(),
                 }),
             },
-            acknowledgements: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
         };
 
         let context = SinkContext::default();
@@ -522,7 +539,7 @@ mod test {
                 config: TcpSinkConfig::from_address(addr.to_string()),
                 encoding: (None::<FramingConfig>, JsonSerializerConfig::default()).into(),
             }),
-            acknowledgements: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
         };
 
         let mut receiver = CountReceiver::receive_lines(addr);
@@ -545,8 +562,8 @@ mod test {
         assert_eq!(lines.len(), output.len());
         for (source, received) in lines.iter().zip(output) {
             let json = serde_json::from_str::<Value>(&received).expect("Invalid JSON");
-            let received = json.get("message").unwrap().as_str().unwrap();
-            assert_eq!(source, received);
+            let message = json.get("message").unwrap().as_str().unwrap();
+            assert_eq!(source, message);
         }
     }
 
@@ -563,7 +580,7 @@ mod test {
                 config: UnixSinkConfig::new(out_path),
                 encoding: (None::<FramingConfig>, NativeJsonSerializerConfig).into(),
             }),
-            acknowledgements: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
         };
 
         let (expected, events) = random_metrics_with_stream(10, None, None);
@@ -584,9 +601,9 @@ mod test {
         assert_eq!(expected.len(), output.len());
         for (source, received) in expected.iter().zip(output) {
             let json = serde_json::from_str::<Value>(&received).expect("Invalid JSON");
-            let received = json.get("metric").unwrap();
-            let received_name = received.get("name").unwrap().as_str().unwrap();
-            assert_eq!(source.as_metric().name(), received_name);
+            let metric = json.pointer("/event/metric").unwrap();
+            let metric_name = metric.get("name").unwrap().as_str().unwrap();
+            assert_eq!(source.as_metric().name(), metric_name);
         }
     }
 
@@ -600,6 +617,10 @@ mod test {
     // If this test hangs that means somewhere we are not collecting the correct
     // events.
     #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Shortening this reconnect test is deferred to keep the lint cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
+    )]
     async fn tcp_stream_detects_disconnect() {
         use std::{
             pin::Pin,
@@ -645,7 +666,7 @@ mod test {
                 ),
                 encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
             }),
-            acknowledgements: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
         };
         let context = SinkContext::default();
         let (sink, _healthcheck) = SinkConfig::build(&config, context).await.unwrap();
@@ -655,7 +676,7 @@ mod test {
                 .take_while(|event| ready(event.is_some()))
                 .map(|event| event.unwrap())
                 .boxed();
-            run_and_assert_sink_compliance(sink, stream, &SINK_TAGS).await
+            run_and_assert_sink_compliance(sink, stream, &SINK_TAGS).await;
         });
 
         let msg_counter = Arc::new(AtomicUsize::new(0));
@@ -698,14 +719,22 @@ mod test {
                                 close_rx = None;
                             }
 
-                            let mut buf = [0u8; 11];
+                            // Count newlines per read so coalesced TLS/TCP reads still match one
+                            // increment per text line.
+                            let mut buf = [0u8; 256];
                             let mut buf = ReadBuf::new(&mut buf);
                             return match Pin::new(&mut stream).poll_read(cx, &mut buf) {
                                 Poll::Ready(Ok(())) => {
                                     if buf.filled().is_empty() {
                                         Poll::Ready(())
                                     } else {
-                                        msg_counter1.fetch_add(1, Ordering::SeqCst);
+                                        #[allow(
+                                            clippy::naive_bytecount,
+                                            reason = "Test reads are small; not worth a dependency."
+                                        )]
+                                        let lines =
+                                            buf.filled().iter().filter(|&&b| b == b'\n').count();
+                                        msg_counter1.fetch_add(lines, Ordering::SeqCst);
                                         continue;
                                     }
                                 }
@@ -763,35 +792,33 @@ mod test {
         let (_guard, addr) = next_addr();
         let config = SocketSinkConfig {
             mode: Mode::Tcp(TcpMode {
-                config: TcpSinkConfig::from_address(addr.to_string()),
+                // A small send buffer keeps the first batch in flight until the first listener
+                // disconnects. With kernel-autotuned buffers the whole batch can be flushed into
+                // the local socket before the disconnect, and a reset then loses it with nothing
+                // left to retry (see `tcp::test::flush_does_not_wait_for_peer_to_read`).
+                config: TcpSinkConfig::new(addr.to_string(), None, None, Some(16 * 1_024)),
                 encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
             }),
-            acknowledgements: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
         };
 
         let context = SinkContext::default();
         let (sink, _healthcheck) = SinkConfig::build(&config, context).await.unwrap();
 
-        let (_, events) = random_lines_with_stream(1000, 10000, None);
+        // Exceed stream sink pending batch cap to exercise split-batch retry path.
+        let (lines, events) =
+            generate_lines_with_stream(|i| format!("{i:05} {}", "x".repeat(1_994)), 10_000, None);
         let sink_handle = tokio::spawn(run_and_assert_sink_compliance(sink, events, &SINK_TAGS));
 
         // First listener
-        let mut count = 20usize;
-        TcpListenerStream::new(TcpListener::bind(addr).await.unwrap())
+        let first_batch = TcpListenerStream::new(TcpListener::bind(addr).await.unwrap())
             .next()
             .await
             .unwrap()
             .map(|socket| FramedRead::new(socket, LinesCodec::new()))
             .unwrap()
             .map(|x| x.unwrap())
-            .take_while(|_| {
-                ready(if count > 0 {
-                    count -= 1;
-                    true
-                } else {
-                    false
-                })
-            })
+            .take(20)
             .collect::<Vec<_>>()
             .await;
 
@@ -803,16 +830,85 @@ mod test {
 
         // Second listener
         // If this doesn't succeed then the sink hanged.
-        assert!(
-            timeout(
-                Duration::from_secs(5),
-                CountReceiver::receive_lines(addr).connected()
-            )
+        let mut receiver = CountReceiver::receive_lines(addr);
+        timeout(Duration::from_secs(5), receiver.connected())
             .await
-            .is_ok()
+            .unwrap();
+
+        sink_handle.await.unwrap();
+        assert_no_missing_lines(&lines, first_batch.into_iter().chain(receiver.await));
+    }
+
+    /// Tests whether Unix stream socket recovers from a hard disconnect.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reconnect_unix_stream() {
+        trace_init();
+
+        let out_path = temp_uds_path("unix_stream_reconnect");
+        let config = SocketSinkConfig {
+            mode: Mode::UnixStream(UnixMode {
+                config: UnixSinkConfig::new(out_path.clone()),
+                encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
+            }),
+            acknowledgements: AcknowledgementsConfig::default(),
+        };
+
+        let context = SinkContext::default();
+        let (sink, _healthcheck) = SinkConfig::build(&config, context).await.unwrap();
+
+        // Exceed stream sink pending batch cap to exercise split-batch retry path.
+        let (lines, events) =
+            generate_lines_with_stream(|i| format!("{i:05} {}", "x".repeat(1_994)), 10_000, None);
+        let sink_handle = tokio::spawn(run_and_assert_sink_compliance(sink, events, &SINK_TAGS));
+
+        // First listener.
+        let listener = UnixListener::bind(&out_path).unwrap();
+        let socket = listener.accept().await.unwrap().0;
+        let first_batch = FramedRead::new(socket, LinesCodec::new())
+            .map(|x| x.unwrap())
+            .take(20)
+            .collect::<Vec<_>>()
+            .await;
+        drop(listener);
+        std::fs::remove_file(&out_path).unwrap();
+
+        // Second listener. If this doesn't succeed then the sink hanged.
+        let mut receiver = CountReceiver::receive_lines_unix(out_path.clone());
+        assert!(
+            timeout(Duration::from_secs(5), receiver.connected())
+                .await
+                .is_ok()
         );
 
         sink_handle.await.unwrap();
+        assert_no_missing_lines(&lines, first_batch.into_iter().chain(receiver.await));
+    }
+
+    fn assert_no_missing_lines(expected: &[String], received: impl IntoIterator<Item = String>) {
+        // Replayed records must not compensate for a different record missing after reconnect.
+        let received = received.into_iter().collect::<HashSet<_>>();
+        let missing = expected
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| !received.contains(*line))
+            .map(|(index, _)| index)
+            .take(10)
+            .collect::<Vec<_>>();
+        assert!(
+            missing.is_empty(),
+            "missing expected records at indices (up to 10 shown): {missing:?}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "missing expected records")]
+    fn reconnect_assertion_rejects_duplicates_masking_loss() {
+        let expected = vec!["record-1".to_owned(), "record-2".to_owned()];
+        let received = vec!["record-1".to_owned(), "record-1".to_owned()];
+        // This is accepted by the old count-only assertion despite losing record-2.
+        assert!(received.len() >= expected.len());
+        assert_no_missing_lines(&expected, received);
     }
 
     #[cfg(unix)]
