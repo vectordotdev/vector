@@ -241,6 +241,7 @@ message Metadata {
   bytes source_event_id = 7;
   optional TraceLayout trace_layout = 8;
   optional string datadog_metric_unit = 9;
+  optional int64 arrival_timestamp_millis = 10;
 }
 
 message Metric {
