@@ -5,6 +5,7 @@ use criterion::{
     BatchSize, BenchmarkGroup, BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group,
     measurement::WallTime,
 };
+use vector::event::{Event, LogEvent, ObjectMap};
 use vector::transforms::dedupe::{
     common::{CacheConfig, FieldMatchConfig, TimedCacheConfig},
     config::DedupeConfig,
@@ -44,6 +45,38 @@ fn dedupe(c: &mut Criterion) {
     let cache = CacheConfig {
         num_events: NonZeroUsize::new(4).unwrap(),
     };
+    let wide_stream = FixedLogStream::new_from_vec(
+        (0..128)
+            .map(|i| {
+                let mut fields: ObjectMap = (0..50)
+                    .map(|field| {
+                        (
+                            format!("field{field}").into(),
+                            format!("value{field}").into(),
+                        )
+                    })
+                    .collect();
+                fields.insert("message".into(), format!("event{}", i % 2).into());
+                Event::Log(LogEvent::from(fields))
+            })
+            .collect(),
+    );
+    let unique_names_stream = FixedLogStream::new_from_vec(
+        (0..128)
+            .map(|i| {
+                let mut fields: ObjectMap = (0..50)
+                    .map(|field| {
+                        (
+                            format!("field{i}_{field}").into(),
+                            format!("value{field}").into(),
+                        )
+                    })
+                    .collect();
+                fields.insert("message".into(), format!("event{}", i % 2).into());
+                Event::Log(LogEvent::from(fields))
+            })
+            .collect(),
+    );
     for param in &[
         // Measurement where field "message" is ignored. This field is
         // automatically added by the LogEvent construction mechanism.
@@ -114,7 +147,7 @@ fn dedupe(c: &mut Criterion) {
             slug: "field_match_done",
             input: fixed_stream,
             dedupe_config: DedupeConfig {
-                cache,
+                cache: cache.clone(),
                 fields: Some(FieldMatchConfig::MatchFields(vec![
                     "abcde".into(),
                     "eabcd".into(),
@@ -122,6 +155,24 @@ fn dedupe(c: &mut Criterion) {
                     "cdeab".into(),
                     "bcdea".into(),
                 ])),
+                time_settings: None,
+            },
+        },
+        Param {
+            slug: "field_ignore_message_wide",
+            input: wide_stream,
+            dedupe_config: DedupeConfig {
+                fields: Some(FieldMatchConfig::IgnoreFields(vec!["message".into()])),
+                cache: cache.clone(),
+                time_settings: None,
+            },
+        },
+        Param {
+            slug: "field_ignore_unique_names",
+            input: unique_names_stream,
+            dedupe_config: DedupeConfig {
+                fields: Some(FieldMatchConfig::IgnoreFields(vec!["message".into()])),
+                cache,
                 time_settings: None,
             },
         },
