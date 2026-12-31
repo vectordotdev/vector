@@ -2,6 +2,10 @@ use std::{
     collections::BTreeMap,
     net::SocketAddr,
     ops::Bound::{Excluded, Unbounded},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -537,6 +541,13 @@ fn answer(mib: &Mib, community: &[u8], request: &[u8]) -> Option<Vec<u8>> {
 }
 
 async fn spawn_agent(community: &'static [u8]) -> SocketAddr {
+    spawn_counting_agent(community).await.0
+}
+
+/// Spawns an agent, and returns its address and the number of bytes it has sent.
+async fn spawn_counting_agent(community: &'static [u8]) -> (SocketAddr, Arc<AtomicUsize>) {
+    let sent_bytes = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&sent_bytes);
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = socket.local_addr().unwrap();
     let mib = test_mib();
@@ -547,11 +558,12 @@ async fn spawn_agent(community: &'static [u8]) -> SocketAddr {
                 return;
             };
             if let Some(response) = answer(&mib, community, &buf[..len]) {
+                counter.fetch_add(response.len(), Ordering::Relaxed);
                 _ = socket.send_to(&response, peer).await;
             }
         }
     });
-    address
+    (address, sent_bytes)
 }
 
 fn agent_config(address: SocketAddr, version: &str) -> SnmpConfig {
@@ -904,6 +916,27 @@ async fn splits_requests_that_are_too_big() {
     let outcome = poll_once(&config).await;
     assert_eq!(metric_names(&outcome), expected);
     assert!(outcome.request_errors.is_empty());
+}
+
+#[tokio::test]
+async fn counts_the_bytes_of_every_datagram() {
+    let (address, sent_bytes) = spawn_counting_agent(b"secret").await;
+    let mut config = agent_config(address, "v2c");
+    // Enough fields for the agent to answer `tooBig`, which has no values but is still received.
+    config.fields.push(FieldConfig {
+        name: "extra".to_string(),
+        ..config.fields[0].clone()
+    });
+    assert!(config.fields.len() > MAX_OIDS_PER_RESPONSE);
+    let (mut agents, plan) = config.prepare().expect("config should be valid");
+
+    // Each poll reports only what it received itself.
+    for _ in 0..2 {
+        let outcome = agents[0].poll(&plan).await;
+        assert!(outcome.request_errors.is_empty());
+        assert_ne!(outcome.bytes, 0);
+        assert_eq!(outcome.bytes, sent_bytes.swap(0, Ordering::Relaxed));
+    }
 }
 
 #[tokio::test]

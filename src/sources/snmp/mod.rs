@@ -21,6 +21,7 @@ use crate::{
 mod config;
 mod convert;
 mod poller;
+mod transport;
 
 pub use config::SnmpConfig;
 use poller::{Agent, PollPlan};

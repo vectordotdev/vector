@@ -4,6 +4,10 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt, io, iter,
     net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -11,7 +15,7 @@ use chrono::{DateTime, Utc};
 use itertools::Itertools as _;
 use snafu::Snafu;
 use snmp2::{
-    AsyncSession, Oid,
+    Oid, TransportSession,
     snmp::{ERRSTATUS_NOERROR, ERRSTATUS_NOSUCHNAME, ERRSTATUS_TOOBIG},
 };
 use tokio::{net::lookup_host, time::timeout};
@@ -20,6 +24,7 @@ use vector_lib::sensitive_string::SensitiveString;
 use super::{
     config::{Conversion, MetricTypeOverride, SnmpVersion},
     convert::{Datum, NumericOid},
+    transport::CountingSocket,
 };
 use crate::event::metric::{Metric, MetricKind, MetricTags, MetricValue};
 
@@ -129,7 +134,7 @@ pub(super) struct ValueError {
 #[derive(Debug, Default)]
 pub(super) struct PollOutcome {
     pub metrics: Vec<Metric>,
-    /// Approximate number of payload bytes received.
+    /// Total size of the datagrams received, including those that were not valid responses.
     pub bytes: usize,
     /// Whether at least one request got a response.
     pub reachable: bool,
@@ -140,11 +145,6 @@ pub(super) struct PollOutcome {
 }
 
 impl PollOutcome {
-    const fn record_response(&mut self, response: &Response) {
-        self.reachable = true;
-        self.bytes += response.bytes;
-    }
-
     /// Records a request that failed after all of its retries.
     ///
     /// If nothing has been received from the agent yet, further requests would only wait for the
@@ -173,7 +173,6 @@ struct Response {
     error_status: u32,
     error_index: u32,
     varbinds: Vec<(NumericOid, Datum)>,
-    bytes: usize,
 }
 
 /// A polled SNMP agent and its session.
@@ -182,7 +181,9 @@ pub(super) struct Agent {
     host: String,
     port: u16,
     settings: SessionSettings,
-    session: Option<AsyncSession>,
+    session: Option<TransportSession<CountingSocket>>,
+    /// Bytes received during the current poll, over all of its sessions.
+    received_bytes: Arc<AtomicUsize>,
     next_request_id: i32,
     /// The address used by the latest session.
     address: Option<SocketAddr>,
@@ -194,7 +195,7 @@ pub(super) struct Agent {
 }
 
 impl Agent {
-    pub(super) const fn new(
+    pub(super) fn new(
         endpoint: String,
         host: String,
         port: u16,
@@ -206,6 +207,7 @@ impl Agent {
             port,
             settings,
             session: None,
+            received_bytes: Arc::default(),
             next_request_id: 1,
             address: None,
             try_next_address: false,
@@ -263,6 +265,7 @@ impl Agent {
         }
 
         outcome.metrics.push(builder.up(outcome.reachable));
+        outcome.bytes = self.received_bytes.swap(0, Ordering::Relaxed);
         outcome
     }
 
@@ -302,7 +305,7 @@ impl Agent {
     ) -> Result<Vec<(NumericOid, Datum)>, PollError> {
         while !oids.is_empty() {
             let mut response = self.request(Request::Get(&oids)).await?;
-            outcome.record_response(&response);
+            outcome.reachable = true;
             let error_index = response.error_index as usize;
             match response.error_status {
                 ERRSTATUS_NOERROR => {
@@ -415,7 +418,7 @@ impl Agent {
                 Request::GetNext(&cursor)
             };
             let response = self.request(request).await?;
-            outcome.record_response(&response);
+            outcome.reachable = true;
             if response.error_status == ERRSTATUS_NOSUCHNAME && !use_bulk {
                 // SNMPv1 end of MIB.
                 return Ok(cells);
@@ -498,27 +501,23 @@ impl Agent {
             }
             .map_err(|source| PollError::Protocol { source })?;
 
-            let mut bytes = 0;
             let mut varbinds = Vec::new();
             for (oid, value) in pdu.varbinds {
-                let datum = Datum::from_value(&value);
-                bytes += oid.as_bytes().len() + datum.wire_len();
                 if let Some(oid) = NumericOid::from_encoded(&oid) {
-                    varbinds.push((oid, datum));
+                    varbinds.push((oid, Datum::from_value(&value)));
                 }
             }
             Ok(Response {
                 error_status: pdu.error_status,
                 error_index: pdu.error_index,
                 varbinds,
-                bytes,
             })
         })
         .await
         .map_err(|_| PollError::Timeout { timeout: limit })?
     }
 
-    async fn session(&mut self) -> Result<&mut AsyncSession, PollError> {
+    async fn session(&mut self) -> Result<&mut TransportSession<CountingSocket>, PollError> {
         if self.session.is_none() {
             let destination = match self.address {
                 Some(address) if self.responded => address,
@@ -546,19 +545,25 @@ impl Agent {
             // Start each new session at a different request ID, so a stale datagram addressed to a
             // previous session can never validate.
             self.next_request_id = self.next_request_id.wrapping_add(1 << 20);
-            let session = match self.settings.version {
-                SnmpVersion::V1 => AsyncSession::new_v1(destination, community, request_id).await,
-                SnmpVersion::V2c => AsyncSession::new_v2c(destination, community, request_id).await,
+            let socket = CountingSocket::connect(destination, Arc::clone(&self.received_bytes))
+                .await
+                .map_err(|source| PollError::Connect { source })?;
+            let mut session = match self.settings.version {
+                SnmpVersion::V1 => {
+                    TransportSession::from_transport_v1(socket, community, request_id)
+                }
+                SnmpVersion::V2c => {
+                    TransportSession::from_transport_v2c(socket, community, request_id)
+                }
                 SnmpVersion::V3 => {
                     let security = self
                         .settings
                         .security
                         .clone()
                         .expect("security is validated at build time for v3");
-                    AsyncSession::new_v3(destination, request_id, security).await
+                    TransportSession::from_transport_v3(socket, request_id, security)
                 }
             };
-            let mut session = session.map_err(|source| PollError::Connect { source })?;
             session
                 .init()
                 .await

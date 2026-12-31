@@ -80,16 +80,6 @@ impl Datum {
         }
     }
 
-    /// Approximate number of payload bytes this value occupied on the wire.
-    pub(super) const fn wire_len(&self) -> usize {
-        match self {
-            Self::Integer { .. } | Self::Float(_) => 8,
-            Self::Bytes(bytes) => bytes.len(),
-            Self::Text(text) => text.len(),
-            Self::Missing | Self::EndOfMibView => 0,
-        }
-    }
-
     /// Applies a configured conversion.
     pub(super) fn convert(self, conversion: Conversion) -> Result<Self, String> {
         match conversion {
