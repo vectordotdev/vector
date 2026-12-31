@@ -239,8 +239,8 @@ pub(super) struct Agent {
     next_request_id: i32,
     /// The address of the host. It is resolved again after a poll without any response.
     address: Option<SocketAddr>,
-    /// Number of polls without any response.
-    failed_polls: usize,
+    /// The addresses of the host that did not respond since all of them were last tried.
+    failed_addresses: Vec<SocketAddr>,
 }
 
 impl Agent {
@@ -259,7 +259,7 @@ impl Agent {
             received_bytes: Arc::default(),
             next_request_id: 1,
             address: None,
-            failed_polls: 0,
+            failed_addresses: Vec::new(),
         }
     }
 
@@ -312,8 +312,7 @@ impl Agent {
         }
 
         if !outcome.reachable {
-            self.address = None;
-            self.failed_polls = self.failed_polls.wrapping_add(1);
+            self.failed_addresses.extend(self.address.take());
         }
         outcome.metrics.push(builder.up(outcome.reachable));
         outcome.bytes = self.received_bytes.swap(0, Ordering::Relaxed);
@@ -587,15 +586,18 @@ impl Agent {
         .map_err(|_| PollError::Timeout { timeout: limit })?
     }
 
-    /// Picks one of the host's addresses, starting with the first one and moving on after every poll
-    /// without any response. The agent may not listen on all of them, for example only on IPv4.
-    fn next_address(
-        &self,
-        mut addresses: impl Iterator<Item = SocketAddr> + Clone,
-    ) -> Option<SocketAddr> {
-        let count = addresses.clone().count();
-        let index = self.failed_polls.checked_rem(count)?;
-        addresses.nth(index)
+    /// Picks the first of the host's addresses that has not failed yet, or starts over if all have.
+    /// The agent may not listen on all of them, for example only on IPv4.
+    fn next_address(&mut self, addresses: &[SocketAddr]) -> Option<SocketAddr> {
+        self.failed_addresses
+            .retain(|failed| addresses.contains(failed));
+        let untried = addresses
+            .iter()
+            .find(|address| !self.failed_addresses.contains(address));
+        if untried.is_none() {
+            self.failed_addresses.clear();
+        }
+        untried.or(addresses.first()).copied()
     }
 
     async fn session(&mut self) -> Result<&mut TransportSession<CountingSocket>, PollError> {
@@ -603,12 +605,14 @@ impl Agent {
             let address = if let Some(address) = self.address {
                 address
             } else {
-                let addresses = dns::Resolver
+                let addresses: Vec<_> = dns::Resolver
                     .lookup_ip(self.host.clone())
                     .await
                     .map_err(|source| PollError::Dns { source })?
-                    .with_port(self.port);
-                self.next_address(addresses).ok_or(PollError::NoAddresses)?
+                    .with_port(self.port)
+                    .collect();
+                self.next_address(&addresses)
+                    .ok_or(PollError::NoAddresses)?
             };
             self.address = Some(address);
             let community = self.settings.community.inner().as_bytes();
@@ -803,8 +807,7 @@ mod tests {
         assert!(!error(ERRSTATUS_AUTHORIZATIONERROR, 0).is_about_values());
     }
 
-    #[tokio::test]
-    async fn resolves_the_host_again_only_after_a_poll_without_response() {
+    fn unresolvable_agent() -> Agent {
         let settings = SessionSettings {
             version: SnmpVersion::V2c,
             community: "secret".to_string().into(),
@@ -813,6 +816,11 @@ mod tests {
             retries: 0,
             max_repetitions: 10,
         };
+        Agent::new(String::new(), "agent.invalid".to_string(), 161, settings)
+    }
+
+    #[tokio::test]
+    async fn resolves_the_host_again_only_after_a_poll_without_response() {
         let plan = PollPlan {
             namespace: None,
             endpoint_tag: None,
@@ -820,7 +828,7 @@ mod tests {
             fields: vec![field("missing")],
             tables: Vec::new(),
         };
-        let mut agent = Agent::new(String::new(), "agent.invalid".to_string(), 161, settings);
+        let mut agent = unresolvable_agent();
 
         // The name does not exist, so polls only work as long as it is not resolved.
         let address = spawn_agent(b"secret").await;
@@ -830,23 +838,39 @@ mod tests {
             assert_eq!(agent.address, Some(address));
         }
 
-        let addresses = ["[::1]:161", "127.0.0.1:161"].map(|a| a.parse().expect("valid address"));
-        assert_eq!(
-            agent.next_address(addresses.into_iter()),
-            Some(addresses[0])
-        );
-
-        agent.address = Some(spawn_agent(b"other").await);
+        let silent = spawn_agent(b"other").await;
+        agent.address = Some(silent);
         assert!(!agent.poll(&plan).await.reachable);
         assert_eq!(agent.address, None);
+        assert_eq!(agent.failed_addresses, [silent]);
 
-        // The next poll uses another address, if there is one.
-        assert_eq!(
-            agent.next_address(addresses.into_iter()),
-            Some(addresses[1])
-        );
-        assert_eq!(agent.next_address(iter::once(address)), Some(address));
-        assert_eq!(agent.next_address(iter::empty()), None);
+        // No address was tried if the name cannot be resolved.
+        assert!(!agent.poll(&plan).await.reachable);
+        assert_eq!(agent.failed_addresses, [silent]);
+    }
+
+    #[test]
+    fn tries_every_address_of_the_host() {
+        let mut agent = unresolvable_agent();
+        let [a, b] = ["[::1]:161", "127.0.0.1:161"].map(|a| a.parse().expect("valid address"));
+
+        assert_eq!(agent.next_address(&[]), None);
+        assert_eq!(agent.next_address(&[a, b]), Some(a));
+
+        // The order of the addresses can be different every time.
+        agent.failed_addresses.push(a);
+        assert_eq!(agent.next_address(&[a, b]), Some(b));
+        assert_eq!(agent.next_address(&[b, a]), Some(b));
+
+        // It starts over after all of them have failed.
+        agent.failed_addresses.push(b);
+        assert_eq!(agent.next_address(&[a, b]), Some(a));
+        assert_eq!(agent.failed_addresses, Vec::<SocketAddr>::new());
+
+        // Addresses that the host no longer has are forgotten.
+        agent.failed_addresses.push(a);
+        assert_eq!(agent.next_address(&[b]), Some(b));
+        assert_eq!(agent.failed_addresses, Vec::<SocketAddr>::new());
     }
 
     #[test]

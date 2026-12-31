@@ -45,7 +45,7 @@ impl Resolver {
 impl LookupIp {
     /// Returns the addresses with `port`. Unlike plain IP addresses, these keep the scope of IPv6
     /// link-local addresses, which is needed to connect to them.
-    pub fn with_port(self, port: u16) -> impl Iterator<Item = SocketAddr> + Clone {
+    pub fn with_port(self, port: u16) -> impl Iterator<Item = SocketAddr> {
         self.0.map(move |mut address| {
             address.set_port(port);
             address
