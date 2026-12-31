@@ -92,4 +92,16 @@ generated: components: sinks: honeycomb: configuration: {
 		required: false
 		type:     _schemaDefinitions["derived::vector::sinks::util::http::RetryStrategy::64fe77681a1c274eed24cca6"]
 	}
+	samplerate_field: {
+		description: """
+			An optional field name that contains the sample rate for the event.
+
+			If set, the field is removed from the event data. When the value is a positive
+			integer, or a string containing one such as the rate added by the `sample` transform,
+			it is sent as the `samplerate` field in the Honeycomb batch API. Otherwise, the
+			`samplerate` field is omitted from the API request.
+			"""
+		required: false
+		type: string: examples: ["sample_rate"]
+	}
 }
