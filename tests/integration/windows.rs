@@ -51,8 +51,8 @@ mod service {
     use indoc::formatdoc;
     use windows_service::{
         service::{
-            Service, ServiceAccess, ServiceErrorControl, ServiceExitCode, ServiceInfo,
-            ServiceStartType, ServiceState, ServiceStatus, ServiceType,
+            Service, ServiceAccess, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
+            ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
         },
         service_manager::{ServiceManager, ServiceManagerAccess},
     };
@@ -289,6 +289,87 @@ mod service {
         service.stop();
 
         let stopped = service.wait_for_status(STATE_TIMEOUT, "Stopped after stop request", |s| {
+            s.current_state == ServiceState::Stopped
+        });
+        assert_eq!(stopped.current_state, ServiceState::Stopped);
+        assert_eq!(stopped.exit_code, ServiceExitCode::NO_ERROR);
+    }
+
+    #[test]
+    #[ignore = "requires Windows Administrator privileges (Service Control Manager)"]
+    fn stop_reports_stop_pending_with_wait_hint() {
+        const GRACEFUL_SHUTDOWN_LIMIT_SECS: u64 = 15;
+
+        let temp_dir = crate::create_directory();
+        let data_dir = temp_dir.path().join("data");
+        fs::create_dir(&data_dir).expect("Failed to create data directory");
+
+        let data_dir_json =
+            serde_json::to_string(&data_dir.to_string_lossy()).expect("Failed to serialize path");
+        let slow_shutdown_config = formatdoc! {r#"
+            data_dir: {data_dir_json}
+            sources:
+              in:
+                type: demo_logs
+                format: shuffle
+                lines: ["hello"]
+                interval: 0.01
+            sinks:
+              out:
+                type: blackhole
+                inputs: ["in"]
+                rate: 1
+                buffer:
+                  max_events: 3
+        "#};
+        let config_path = write_config(temp_dir.path(), "slow_stop.yaml", &slow_shutdown_config);
+
+        let service = TestService::install(
+            "stop_pending",
+            vec![
+                OsString::from("--graceful-shutdown-limit-secs"),
+                OsString::from(GRACEFUL_SHUTDOWN_LIMIT_SECS.to_string()),
+                OsString::from("--config"),
+                config_path.into_os_string(),
+            ],
+        );
+        service.start();
+
+        let running = service.wait_for_status(STATE_TIMEOUT, "Running", |s| {
+            assert!(
+                s.current_state != ServiceState::Stopped
+                    || s.exit_code == ServiceExitCode::Win32(ERROR_SERVICE_NEVER_STARTED),
+                "Windows service stopped unexpectedly before reaching Running: {s:?}"
+            );
+            s.current_state == ServiceState::Running
+        });
+        assert_eq!(running.current_state, ServiceState::Running);
+
+        // Give demo_logs a moment to fill the small blackhole buffer so shutdown
+        // has buffered events to drain at 1 event/sec.
+        thread::sleep(Duration::from_millis(250));
+
+        service.stop();
+
+        let stop_pending = service.wait_for_status(STATE_TIMEOUT, "StopPending", |s| {
+            assert!(
+                s.current_state != ServiceState::Stopped,
+                "Windows service transitioned directly to Stopped without reporting StopPending: {s:?}"
+            );
+            s.current_state == ServiceState::StopPending
+        });
+        assert_eq!(stop_pending.current_state, ServiceState::StopPending);
+        assert_eq!(
+            stop_pending.controls_accepted,
+            ServiceControlAccept::empty()
+        );
+        assert_eq!(stop_pending.checkpoint, 1);
+        assert_eq!(
+            stop_pending.wait_hint,
+            Duration::from_secs(GRACEFUL_SHUTDOWN_LIMIT_SECS)
+        );
+
+        let stopped = service.wait_for_status(STATE_TIMEOUT, "Stopped after StopPending", |s| {
             s.current_state == ServiceState::Stopped
         });
         assert_eq!(stopped.current_state, ServiceState::Stopped);
