@@ -1,18 +1,23 @@
 use std::{
+    collections::HashSet,
     future::Future,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 
-use http::{HeaderName, HeaderValue, Method, Request, header};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header};
+use pin_project::pin_project;
 use tower::{Layer, Service};
 use vector_lib::configurable::configurable_component;
-use warp::{Filter, reply::Response};
+
+const PREFLIGHT_VARY: HeaderValue = HeaderValue::from_static(
+    "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+);
 
 /// Cross-origin resource sharing (CORS) configuration.
 ///
-/// Omit this block to disable CORS. Preflight requests do not generate events.
-/// CORS is not authentication; use authentication and TLS to protect the endpoint.
+/// Note that preflight requests do not generate events.
 #[configurable_component]
 #[derive(Clone, Debug)]
 #[serde(deny_unknown_fields)]
@@ -39,52 +44,210 @@ pub struct CorsConfig {
     pub max_age_secs: Option<u32>,
 }
 
-impl CorsConfig {
-    pub(crate) fn build(&self, method: Method) -> crate::Result<warp::cors::Cors> {
-        let mut cors = warp::cors()
-            .allow_method(method)
-            .allow_headers(["content-type", "content-encoding"]);
+#[derive(Debug)]
+enum AllowedOrigins {
+    Any,
+    Exact(HashSet<HeaderValue>),
+}
 
-        if self.allowed_origins.iter().any(|origin| origin == "*") {
+/// Validated CORS policy evaluated directly on incoming request headers.
+#[derive(Debug)]
+pub struct CorsPolicy {
+    allowed_origins: AllowedOrigins,
+    allowed_method: Method,
+    allowed_method_header: HeaderValue,
+    allowed_headers: HashSet<HeaderName>,
+    allowed_headers_header: HeaderValue,
+    max_age_header: Option<HeaderValue>,
+}
+
+enum CorsDecision<ResBody> {
+    NotCors,
+    ShortCircuit(Response<ResBody>),
+    Allow {
+        allow_origin: HeaderValue,
+        vary_origin: bool,
+    },
+}
+
+impl CorsConfig {
+    pub(crate) fn build(&self, method: Method) -> crate::Result<Arc<CorsPolicy>> {
+        let allowed_origins = if self.allowed_origins.iter().any(|origin| origin == "*") {
             if self.allowed_origins.len() != 1 {
                 return Err("cors.allowed_origins: `*` must be the only origin".into());
             }
-            cors = cors.allow_any_origin();
+            AllowedOrigins::Any
         } else {
-            // Warp's builder panics on invalid header values. Validate all input first,
-            // and also reject URLs that are not serialized browser origins.
+            let mut origins = HashSet::with_capacity(self.allowed_origins.len());
             for origin in &self.allowed_origins {
                 let url = url::Url::parse(origin)
                     .map_err(|_| format!("cors.allowed_origins: invalid origin `{origin}`"))?;
                 if !matches!(url.scheme(), "http" | "https")
                     || url.host_str().is_some_and(|host| host.contains('*'))
                     || url.origin().ascii_serialization() != *origin
-                    || HeaderValue::from_str(origin).is_err()
                 {
                     return Err(format!(
                         "cors.allowed_origins: expected an HTTP or HTTPS origin, got `{origin}`"
                     )
                     .into());
                 }
+                let header = HeaderValue::from_str(origin).map_err(|_| {
+                    format!(
+                        "cors.allowed_origins: expected an HTTP or HTTPS origin, got `{origin}`"
+                    )
+                })?;
+                origins.insert(header);
             }
-            cors = cors.allow_origins(self.allowed_origins.iter().map(String::as_str));
-        }
+            AllowedOrigins::Exact(origins)
+        };
 
+        let mut allowed_headers = HashSet::with_capacity(self.allowed_headers.len() + 2);
+        allowed_headers.insert(header::CONTENT_TYPE);
+        allowed_headers.insert(header::CONTENT_ENCODING);
         for header in &self.allowed_headers {
             let header = HeaderName::from_bytes(header.as_bytes())
                 .map_err(|_| format!("cors.allowed_headers: invalid header name `{header}`"))?;
-            cors = cors.allow_header(header);
+            allowed_headers.insert(header);
         }
-        if let Some(max_age) = self.max_age_secs {
-            cors = cors.max_age(max_age);
-        }
-        Ok(cors.build())
+
+        let mut header_names: Vec<&str> = allowed_headers.iter().map(HeaderName::as_str).collect();
+        header_names.sort_unstable();
+        let allowed_headers_header = HeaderValue::from_str(&header_names.join(", "))
+            .map_err(|_| "cors.allowed_headers: failed to format allowed headers")?;
+        let allowed_method_header = HeaderValue::from_str(method.as_str())
+            .map_err(|_| "cors: failed to format allowed method")?;
+        let max_age_header = self.max_age_secs.map(HeaderValue::from);
+
+        Ok(Arc::new(CorsPolicy {
+            allowed_origins,
+            allowed_method: method,
+            allowed_method_header,
+            allowed_headers,
+            allowed_headers_header,
+            max_age_header,
+        }))
     }
 }
 
-/// Apply Warp's CORS policy outside admission, authentication, and body processing.
+impl CorsPolicy {
+    fn allow_origin_header(&self, origin: &HeaderValue) -> Option<(HeaderValue, bool)> {
+        match &self.allowed_origins {
+            AllowedOrigins::Any => Some((HeaderValue::from_static("*"), false)),
+            AllowedOrigins::Exact(origins) => {
+                origins.contains(origin).then(|| (origin.clone(), true))
+            }
+        }
+    }
+
+    fn is_preflight_method_allowed(&self, headers: &HeaderMap) -> Option<bool> {
+        let mut methods = headers
+            .get_all(header::ACCESS_CONTROL_REQUEST_METHOD)
+            .iter();
+        let requested = methods.next()?;
+        if methods.next().is_some() {
+            return Some(false);
+        }
+        Some(
+            Method::from_bytes(requested.as_bytes())
+                .is_ok_and(|method| method == self.allowed_method),
+        )
+    }
+
+    fn are_preflight_headers_allowed(&self, headers: &HeaderMap) -> bool {
+        for value in headers.get_all(header::ACCESS_CONTROL_REQUEST_HEADERS) {
+            let Ok(value) = value.to_str() else {
+                return false;
+            };
+            for name in value
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) else {
+                    return false;
+                };
+                if !self.allowed_headers.contains(&header_name) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn forbidden_response<ResBody: Default>(preflight: bool) -> Response<ResBody> {
+        let mut response = Response::new(ResBody::default());
+        *response.status_mut() = StatusCode::FORBIDDEN;
+        response.headers_mut().append(
+            header::VARY,
+            if preflight {
+                PREFLIGHT_VARY
+            } else {
+                HeaderValue::from_static("Origin")
+            },
+        );
+        response
+    }
+
+    fn preflight_response<ResBody: Default>(&self, allow_origin: HeaderValue) -> Response<ResBody> {
+        let mut response = Response::new(ResBody::default());
+        let headers = response.headers_mut();
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin);
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            self.allowed_method_header.clone(),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            self.allowed_headers_header.clone(),
+        );
+        if let Some(max_age) = &self.max_age_header {
+            headers.insert(header::ACCESS_CONTROL_MAX_AGE, max_age.clone());
+        }
+        headers.append(header::VARY, PREFLIGHT_VARY);
+        response
+    }
+
+    fn evaluate<ResBody: Default>(
+        &self,
+        method: &Method,
+        headers: &HeaderMap,
+    ) -> CorsDecision<ResBody> {
+        let mut origins = headers.get_all(header::ORIGIN).iter();
+        let Some(origin) = origins.next() else {
+            return CorsDecision::NotCors;
+        };
+        let preflight_method = if method == Method::OPTIONS {
+            self.is_preflight_method_allowed(headers)
+        } else {
+            None
+        };
+        let is_preflight = preflight_method.is_some();
+
+        if origins.next().is_some() {
+            return CorsDecision::ShortCircuit(Self::forbidden_response(is_preflight));
+        }
+
+        let Some((allow_origin, vary_origin)) = self.allow_origin_header(origin) else {
+            return CorsDecision::ShortCircuit(Self::forbidden_response(is_preflight));
+        };
+
+        if let Some(method_allowed) = preflight_method {
+            if !method_allowed || !self.are_preflight_headers_allowed(headers) {
+                return CorsDecision::ShortCircuit(Self::forbidden_response(true));
+            }
+            return CorsDecision::ShortCircuit(self.preflight_response(allow_origin));
+        }
+
+        CorsDecision::Allow {
+            allow_origin,
+            vary_origin,
+        }
+    }
+}
+
+/// Apply the validated CORS policy outside admission, authentication, and body processing.
 #[derive(Clone)]
-pub(crate) struct CorsLayer(pub(crate) warp::cors::Cors);
+pub(crate) struct CorsLayer(pub(crate) Arc<CorsPolicy>);
 
 impl<S> Layer<S> for CorsLayer {
     type Service = CorsService<S>;
@@ -92,7 +255,7 @@ impl<S> Layer<S> for CorsLayer {
     fn layer(&self, inner: S) -> Self::Service {
         CorsService {
             inner,
-            cors: self.0.clone(),
+            policy: Arc::clone(&self.0),
         }
     }
 }
@@ -100,67 +263,78 @@ impl<S> Layer<S> for CorsLayer {
 #[derive(Clone)]
 pub(crate) struct CorsService<S> {
     inner: S,
-    cors: warp::cors::Cors,
+    policy: Arc<CorsPolicy>,
 }
 
-impl<S, B> Service<Request<B>> for CorsService<S>
+#[pin_project(project = CorsFutureProj)]
+pub(crate) enum CorsFuture<F, ResBody> {
+    ShortCircuit(Option<Response<ResBody>>),
+    PassThrough(#[pin] F),
+    WithHeaders {
+        #[pin]
+        inner: F,
+        allow_origin: Option<HeaderValue>,
+        vary_origin: bool,
+    },
+}
+
+impl<F, ResBody, E> Future for CorsFuture<F, ResBody>
 where
-    S: Service<Request<B>, Response = Response> + Clone + Send + 'static,
-    S::Future: Send,
-    B: Send + 'static,
+    F: Future<Output = Result<Response<ResBody>, E>>,
 {
-    type Response = Response;
+    type Output = Result<Response<ResBody>, E>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.project() {
+            CorsFutureProj::ShortCircuit(response) => Poll::Ready(Ok(response
+                .take()
+                .expect("CorsFuture polled after completion"))),
+            CorsFutureProj::PassThrough(inner) => inner.poll(cx),
+            CorsFutureProj::WithHeaders {
+                inner,
+                allow_origin,
+                vary_origin,
+            } => {
+                let mut response = std::task::ready!(inner.poll(cx))?;
+                let headers = response.headers_mut();
+                if let Some(allow_origin) = allow_origin.take() {
+                    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin);
+                }
+                if *vary_origin {
+                    headers.append(header::VARY, HeaderValue::from_static("Origin"));
+                }
+                Poll::Ready(Ok(response))
+            }
+        }
+    }
+}
+
+impl<S, ReqBody, ResBody> Service<Request<ReqBody>> for CorsService<S>
+where
+    S: Service<Request<ReqBody>, Response = Response<ResBody>>,
+    ResBody: Default,
+{
+    type Response = Response<ResBody>;
     type Error = S::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Response, S::Error>> + Send>>;
+    type Future = CorsFuture<S::Future, ResBody>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, request: Request<B>) -> Self::Future {
-        let clone = self.inner.clone();
-        let mut inner = std::mem::replace(&mut self.inner, clone);
-        let cors = self.cors.clone();
-        Box::pin(async move {
-            // Evaluate the same policy Warp uses for routes, but without passing
-            // the request body to Warp or invoking the ingestion service.
-            let mut probe = Request::new(http_body_util::Empty::<bytes::Bytes>::new());
-            *probe.method_mut() = request.method().clone();
-            *probe.headers_mut() = request.headers().clone();
-            let preflight = request.method() == Method::OPTIONS
-                && request.headers().contains_key(header::ORIGIN)
-                && request
-                    .headers()
-                    .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
-            if request.method() == Method::OPTIONS && !preflight {
-                // Warp treats OPTIONS without a requested method as NotCors.
-                // Validate its origin like a normal request, without changing
-                // the actual method or body passed to ingestion.
-                *probe.method_mut() = Method::GET;
-            }
-            let mut policy = warp::service(warp::any().map(warp::reply).with(cors));
-            let mut response = match policy.call(probe).await {
-                Ok(response) => response,
-                Err(error) => match error {},
-            };
-            if preflight || !response.status().is_success() {
-                response.headers_mut().append(
-                    header::VARY,
-                    HeaderValue::from_static(
-                        "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
-                    ),
-                );
-                return Ok(response);
-            }
-            let mut result = inner.call(request).await?;
-            result.headers_mut().extend(response.headers().clone());
-            // Warp reflects allowed origins, including for "*". Prevent caches
-            // from reusing that response for a different origin.
-            result
-                .headers_mut()
-                .append(header::VARY, HeaderValue::from_static("Origin"));
-            Ok(result)
-        })
+    fn call(&mut self, request: Request<ReqBody>) -> Self::Future {
+        match self.policy.evaluate(request.method(), request.headers()) {
+            CorsDecision::NotCors => CorsFuture::PassThrough(self.inner.call(request)),
+            CorsDecision::ShortCircuit(response) => CorsFuture::ShortCircuit(Some(response)),
+            CorsDecision::Allow {
+                allow_origin,
+                vary_origin,
+            } => CorsFuture::WithHeaders {
+                inner: self.inner.call(request),
+                allow_origin: Some(allow_origin),
+                vary_origin,
+            },
+        }
     }
 }
 
@@ -168,7 +342,6 @@ where
 mod tests {
     use std::convert::Infallible;
     use tower::{ServiceExt, service_fn};
-    use warp::Reply;
 
     use super::*;
 
@@ -368,12 +541,14 @@ mod tests {
         origin: Option<&str>,
         requested_method: Option<&str>,
         requested_headers: Option<&str>,
-    ) -> Response {
+    ) -> Response<()> {
         // An ingestion error models authentication, decoding, and admission failures.
         let inner = service_fn(|_: Request<()>| async {
             Ok::<_, Infallible>(
-                warp::reply::with_status("ingestion reached", http::StatusCode::UNAUTHORIZED)
-                    .into_response(),
+                Response::builder()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .body(())
+                    .unwrap(),
             )
         });
         let service = CorsLayer(config.build(Method::POST).unwrap()).layer(inner);
@@ -409,8 +584,103 @@ mod tests {
             response.headers()[header::ACCESS_CONTROL_ALLOW_METHODS],
             "POST"
         );
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS],
+            "authorization, content-encoding, content-type"
+        );
         assert_eq!(response.headers()[header::ACCESS_CONTROL_MAX_AGE], "3600");
-        assert!(response.headers().contains_key(header::VARY));
+        assert_eq!(response.headers()[header::VARY], PREFLIGHT_VARY);
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_header_and_duplicate_edge_cases() {
+        let inner = service_fn(|_: Request<()>| async {
+            Ok::<_, Infallible>(Response::builder().status(StatusCode::OK).body(()).unwrap())
+        });
+        let service = CorsLayer(config().build(Method::POST).unwrap()).layer(inner);
+
+        // Omitted, empty, whitespace-only, trailing-comma, and mixed-case ACRH values are allowed.
+        for headers in [
+            vec![],
+            vec![""],
+            vec!["   "],
+            vec!["content-type, "],
+            vec!["Content-Type", "AUTHORIZATION"],
+        ] {
+            let mut builder = Request::builder()
+                .method(Method::OPTIONS)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST");
+            for value in headers {
+                builder = builder.header(header::ACCESS_CONTROL_REQUEST_HEADERS, value);
+            }
+            let response = service
+                .clone()
+                .oneshot(builder.body(()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::VARY], PREFLIGHT_VARY);
+        }
+
+        // Duplicate Access-Control-Request-Method headers are rejected.
+        let dup_method = Request::builder()
+            .method(Method::OPTIONS)
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .body(())
+            .unwrap();
+        let response = service.clone().oneshot(dup_method).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.headers()[header::VARY], PREFLIGHT_VARY);
+
+        // Duplicate Origin headers are rejected for exact and wildcard policies.
+        for allowed_origins in [vec![ORIGIN.into()], vec!["*".into()]] {
+            let mut cfg = config();
+            cfg.allowed_origins = allowed_origins;
+            let svc = CorsLayer(cfg.build(Method::POST).unwrap()).layer(service_fn(
+                |_: Request<()>| async {
+                    Ok::<_, Infallible>(
+                        Response::builder().status(StatusCode::OK).body(()).unwrap(),
+                    )
+                },
+            ));
+            let dup_origin = Request::builder()
+                .method(Method::POST)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::ORIGIN, ORIGIN)
+                .body(())
+                .unwrap();
+            let response = svc.oneshot(dup_origin).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(response.headers()[header::VARY], "Origin");
+            assert!(
+                !response
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cors_propagates_inner_service_errors() {
+        let inner =
+            service_fn(|_: Request<()>| async { Err::<Response<()>, &'static str>("boom") });
+        let service = CorsLayer(config().build(Method::POST).unwrap()).layer(inner);
+
+        let no_origin = Request::builder().method(Method::POST).body(()).unwrap();
+        assert_eq!(
+            service.clone().oneshot(no_origin).await.unwrap_err(),
+            "boom"
+        );
+
+        let with_origin = Request::builder()
+            .method(Method::POST)
+            .header(header::ORIGIN, ORIGIN)
+            .body(())
+            .unwrap();
+        assert_eq!(service.oneshot(with_origin).await.unwrap_err(), "boom");
     }
 
     #[tokio::test]
@@ -454,6 +724,7 @@ mod tests {
             response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
             ORIGIN
         );
+        assert_eq!(response.headers()[header::VARY], "Origin");
 
         for method in [Method::POST, Method::OPTIONS] {
             let response = request(config(), method, None, None, None).await;
@@ -463,6 +734,7 @@ mod tests {
                     .headers()
                     .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
             );
+            assert!(!response.headers().contains_key(header::VARY));
         }
     }
 
@@ -471,14 +743,26 @@ mod tests {
         let mut config = config();
         config.allowed_origins = vec!["*".into()];
         let response = request(config.clone(), Method::POST, Some(ORIGIN), None, None).await;
-        assert_eq!(
-            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
-            ORIGIN
-        );
+        assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
         assert!(
             !response
                 .headers()
                 .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+        );
+        assert!(!response.headers().contains_key(header::VARY));
+
+        let preflight = request(
+            config.clone(),
+            Method::OPTIONS,
+            Some(ORIGIN),
+            Some("POST"),
+            Some("content-type"),
+        )
+        .await;
+        assert_eq!(preflight.status(), http::StatusCode::OK);
+        assert_eq!(
+            preflight.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "*"
         );
 
         config.allowed_origins.clear();

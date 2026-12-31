@@ -40,7 +40,10 @@ pub trait HttpSource: Clone + Send + Sync + 'static {
     /// # Errors
     ///
     /// Returns an error if the CORS configuration is invalid.
-    fn cors(&self, _method: HttpMethod) -> crate::Result<Option<warp::cors::Cors>> {
+    fn cors(
+        &self,
+        _method: HttpMethod,
+    ) -> crate::Result<Option<std::sync::Arc<super::CorsPolicy>>> {
         Ok(None)
     }
 

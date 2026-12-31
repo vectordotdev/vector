@@ -22,6 +22,11 @@ mod prelude;
 mod query;
 
 #[cfg(any(
+    feature = "sources-utils-http-prelude",
+    feature = "sources-opentelemetry"
+))]
+pub use cors::CorsPolicy;
+#[cfg(any(
     feature = "sources-aws_kinesis_firehose",
     feature = "sources-datadog_agent",
     feature = "sources-opentelemetry",

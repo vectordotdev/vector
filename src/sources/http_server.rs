@@ -394,7 +394,10 @@ struct SimpleHttpSource {
 }
 
 impl HttpSource for SimpleHttpSource {
-    fn cors(&self, method: HttpMethod) -> crate::Result<Option<warp::cors::Cors>> {
+    fn cors(
+        &self,
+        method: HttpMethod,
+    ) -> crate::Result<Option<std::sync::Arc<crate::sources::util::http::CorsPolicy>>> {
         self.cors
             .as_ref()
             .map(|cors| cors.build(method.into()))

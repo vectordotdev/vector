@@ -28,8 +28,7 @@ generated: components: sources: http_server: configuration: {
 		description: """
 			Cross-origin resource sharing (CORS) configuration.
 
-			Omit this block to disable CORS. Preflight requests do not generate events.
-			CORS is not authentication; use authentication and TLS to protect the endpoint.
+			Note that preflight requests do not generate events.
 			"""
 		required: false
 		type:     _schemaDefinitions["core::option::Option<vector::sources::util::http::cors::CorsConfig>"]

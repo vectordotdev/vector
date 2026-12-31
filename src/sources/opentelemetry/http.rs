@@ -80,7 +80,7 @@ pub(crate) async fn run_http_server(
     tls_settings: MaybeTlsSettings,
     tls_reloader: Option<TlsAcceptorReloader>,
     filters: BoxedFilter<(Response,)>,
-    cors: Option<warp::cors::Cors>,
+    cors: Option<std::sync::Arc<crate::sources::util::http::cors::CorsPolicy>>,
     shutdown: ShutdownSignal,
     keepalive_settings: KeepaliveConfig,
     request_control: RequestControlLayer<

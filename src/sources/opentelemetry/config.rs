@@ -308,7 +308,9 @@ pub struct HttpConfig {
 }
 
 impl HttpConfig {
-    fn build_cors(&self) -> crate::Result<Option<warp::cors::Cors>> {
+    fn build_cors(
+        &self,
+    ) -> crate::Result<Option<std::sync::Arc<crate::sources::util::http::cors::CorsPolicy>>> {
         self.cors
             .as_ref()
             .map(|cors| cors.build(http::Method::POST))
