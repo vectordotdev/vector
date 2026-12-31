@@ -589,8 +589,6 @@ impl Agent {
     /// Picks the first of the host's addresses that has not failed yet, or starts over if all have.
     /// The agent may not listen on all of them, for example only on IPv4.
     fn next_address(&mut self, addresses: &[SocketAddr]) -> Option<SocketAddr> {
-        self.failed_addresses
-            .retain(|failed| addresses.contains(failed));
         let untried = addresses
             .iter()
             .find(|address| !self.failed_addresses.contains(address));
@@ -852,7 +850,8 @@ mod tests {
     #[test]
     fn tries_every_address_of_the_host() {
         let mut agent = unresolvable_agent();
-        let [a, b] = ["[::1]:161", "127.0.0.1:161"].map(|a| a.parse().expect("valid address"));
+        let [a, b, c] = ["[::1]:161", "127.0.0.1:161", "127.0.0.2:161"]
+            .map(|address| address.parse().expect("valid address"));
 
         assert_eq!(agent.next_address(&[]), None);
         assert_eq!(agent.next_address(&[a, b]), Some(a));
@@ -867,10 +866,11 @@ mod tests {
         assert_eq!(agent.next_address(&[a, b]), Some(a));
         assert_eq!(agent.failed_addresses, Vec::<SocketAddr>::new());
 
-        // Addresses that the host no longer has are forgotten.
+        // Not every DNS reply has all of the addresses.
         agent.failed_addresses.push(a);
-        assert_eq!(agent.next_address(&[b]), Some(b));
-        assert_eq!(agent.failed_addresses, Vec::<SocketAddr>::new());
+        assert_eq!(agent.next_address(&[b, c]), Some(b));
+        agent.failed_addresses.push(b);
+        assert_eq!(agent.next_address(&[a, c]), Some(c));
     }
 
     #[test]
