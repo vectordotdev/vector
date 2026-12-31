@@ -1024,13 +1024,31 @@ mod tests {
             AttrValue::String("otlp-1.42.0".into()),
         );
 
-        let (groups, issues) = group(vec![otlp, datadog]);
+        let mut otlp_bytes = event(2, Some("a"), vec![span(3, "a")]);
+        otlp_bytes.resource_mut().attributes.insert(
+            "telemetry.sdk.version",
+            AttrValue::Bytes(bytes::Bytes::from_static(b"otlp-2.0.0")),
+        );
+
+        let mut datadog_bytes = event(2, Some("b"), vec![span(4, "b")]);
+        datadog_bytes
+            .datadog_mut()
+            .set_agent(Some(DatadogAgentEnvelope::default()));
+        datadog_bytes.resource_mut().attributes.insert(
+            "telemetry.sdk.version",
+            AttrValue::Bytes(bytes::Bytes::from_static(b"otlp-2.0.0")),
+        );
+
+        let (groups, issues) = group(vec![otlp, datadog, otlp_bytes, datadog_bytes]);
         assert_eq!(groups.len(), 1);
         let payload = groups[0].encode();
-        assert_eq!(payload.tracer_payloads.len(), 1);
+        assert_eq!(payload.tracer_payloads.len(), 2);
         assert_eq!(payload.tracer_payloads[0].tracer_version, "otlp-1.42.0");
         assert_eq!(payload.tracer_payloads[0].chunks.len(), 1);
         assert_eq!(payload.tracer_payloads[0].chunks[0].spans.len(), 2);
+        assert_eq!(payload.tracer_payloads[1].tracer_version, "otlp-2.0.0");
+        assert_eq!(payload.tracer_payloads[1].chunks.len(), 1);
+        assert_eq!(payload.tracer_payloads[1].chunks[0].spans.len(), 2);
         assert_eq!(issues.unexpected.len(), 0);
     }
 
