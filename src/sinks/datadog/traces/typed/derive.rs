@@ -15,8 +15,9 @@ const MAX_RESOURCE_LEN: usize = 5000;
 /// Datadog Agent `normalize.maxTagLength`.
 const MAX_TAG_LEN: usize = 200;
 
-/// Datadog Agent `semantics.ConceptDBSystem` key precedence (`pkg/trace/semantics/mappings.json`).
-const DB_SYSTEM_KEYS: &[&str] = &["db.system.name", "db.system"];
+/// Datadog Agent `semantics.ConceptDBSystem` key precedence (`pkg/trace/semantics/mappings.json`,
+/// verified at `DataDog/datadog-agent@c2093e95bf`).
+const DB_SYSTEM_KEYS: &[&str] = &["db.system", "db.system.name"];
 
 /// Derives wire `Span.type` when [`crate::event::typed_trace::DatadogSpanContext::span_type`]
 /// is absent, following Datadog Agent `GetOTelSpanType`.
@@ -391,12 +392,13 @@ mod tests {
             kind_type(SpanKind::Client, "db.system.name", Some("postgresql")),
             "sql"
         );
-        // Non-fallback order: a raw non-empty `db.system.name` that normalizes to `""`
-        // does not fall back to `db.system` (matching Agent `lookupString`).
+        // Non-fallback order: a raw non-empty `db.system` that normalizes to `""`
+        // does not fall back to `db.system.name` (matching Agent `lookupString`).
         let mut span = span("query");
         span.kind = SpanKind::Client;
-        span.attributes.insert("db.system.name", "   ".into());
-        span.attributes.insert("db.system", "postgresql".into());
+        span.attributes.insert("db.system", "   ".into());
+        span.attributes
+            .insert("db.system.name", "postgresql".into());
         assert_eq!(derive_span_type(&span, &Resource::default()), "http");
     }
 
@@ -475,31 +477,30 @@ mod tests {
         span.attributes.insert("db.system", AttrValue::Integer(1));
         assert_eq!(derive_span_type(&span, &resource), "redis");
 
-        // Earlier concept key (`db.system.name`) on span wins over later key (`db.system`) on resource.
+        // Earlier concept key (`db.system`) on resource wins over later key (`db.system.name`) on span.
         span.attributes
             .insert("db.system.name", AttrValue::String("postgresql".into()));
-        assert_eq!(derive_span_type(&span, &resource), "sql");
+        assert_eq!(derive_span_type(&span, &resource), "redis");
 
-        // Earlier concept key (`db.system.name`) on resource wins over later key (`db.system`) on span.
-        span.attributes.remove("db.system.name");
+        // Earlier concept key (`db.system`) on span wins over later key (`db.system.name`) on resource.
         span.attributes
             .insert("db.system", AttrValue::String("postgresql".into()));
+        resource.attributes.remove("db.system");
         resource
             .attributes
             .insert("db.system.name", AttrValue::String("redis".into()));
-        assert_eq!(derive_span_type(&span, &resource), "redis");
+        assert_eq!(derive_span_type(&span, &resource), "sql");
 
-        // When `db.system.name` is absent/non-string on both, `db.system` is used.
-        resource
-            .attributes
-            .insert("db.system.name", AttrValue::Integer(1));
+        // When `db.system` is absent/non-string on both, `db.system.name` is used.
+        span.attributes.insert("db.system", AttrValue::Integer(1));
         assert_eq!(derive_span_type(&span, &resource), "sql");
 
         // Non-string on both keys falls through to "http".
-        span.attributes.insert("db.system", AttrValue::Integer(1));
+        span.attributes
+            .insert("db.system.name", AttrValue::Integer(1));
         resource
             .attributes
-            .insert("db.system", AttrValue::Integer(1));
+            .insert("db.system.name", AttrValue::Integer(1));
         assert_eq!(derive_span_type(&span, &resource), "http");
 
         // Tag value normalization (case, trailing illegal chars, collapsed internal illegal chars, all-illegal -> "").
