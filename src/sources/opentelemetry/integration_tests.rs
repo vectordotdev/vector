@@ -56,6 +56,7 @@ async fn receive_logs_legacy_namespace() {
                 address: source_grpc_address().parse().unwrap(),
                 tls: Option::default(),
                 keepalive: GrpcKeepaliveConfig::default(),
+                headers: vec![],
             },
             http: HttpConfig {
                 cors: None,
@@ -160,6 +161,7 @@ async fn receive_trace() {
                 address: source_grpc_address().parse().unwrap(),
                 tls: Option::default(),
                 keepalive: GrpcKeepaliveConfig::default(),
+                headers: vec![],
             },
             http: HttpConfig {
                 cors: None,
@@ -274,6 +276,7 @@ async fn receive_metric() {
                 address: source_grpc_address().parse().unwrap(),
                 tls: Option::default(),
                 keepalive: GrpcKeepaliveConfig::default(),
+                headers: vec![],
             },
             http: HttpConfig {
                 cors: None,

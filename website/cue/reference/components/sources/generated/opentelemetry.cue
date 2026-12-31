@@ -43,6 +43,7 @@ generated: components: sources: opentelemetry: configuration: {
 		type: object: {
 			examples: [{
 				address: "0.0.0.0:4317"
+				headers: []
 				keepalive: {
 					max_connection_age_grace_secs: null
 					max_connection_age_secs:       null
@@ -57,6 +58,25 @@ generated: components: sources: opentelemetry: configuration: {
 						"""
 					required: true
 					type: string: examples: ["0.0.0.0:4317", "localhost:4317"]
+				}
+				headers: {
+					description: """
+						A list of gRPC metadata headers to include in the event.
+
+						Accepts the wildcard (`*`) character for metadata keys matching a specified pattern.
+						Since gRPC metadata keys are normalized to lowercase on the wire, wildcard patterns
+						such as `x-*` should use lowercase characters; exact names match case-insensitively.
+
+						Specifying `"*"` includes all gRPC metadata headers in the event.
+
+						For log events in legacy namespace mode, headers are not included if a field with a conflicting name exists.
+						For metrics and traces, headers are always added to event metadata.
+						"""
+					required: false
+					type: array: {
+						default: []
+						items: type: string: examples: ["user-agent", "x-my-custom-header", "x-*", "*"]
+					}
 				}
 				keepalive: {
 					description: "Configuration of gRPC server keepalive parameters."
