@@ -145,6 +145,15 @@ pub struct PrometheusScrapeConfig {
     /// For `prometheus_remote_write`, set `batch.aggregate: false` to retain every sample
     /// and `request.concurrency: 1` to preserve request order. Transforms must preserve
     /// the exact NaN bits and series labels.
+    ///
+    /// Empty and absent labels match during scraping. Markers retain the last sample's
+    /// original labels. Keep label representation consistent within a remote-write
+    /// batch because the sink groups samples by their exact labels.
+    ///
+    /// A histogram or summary suppresses markers for matching component series.
+    /// Route these metrics to the same tenant as their earlier scalar samples.
+    /// Remote write evaluates tenant templates before expanding aggregates, so a
+    /// name-based template can leave the old tenant without a marker.
     #[serde(default = "crate::serde::default_false")]
     send_stale_markers: bool,
 
@@ -535,8 +544,14 @@ enum ScalarType {
 
 #[derive(Default)]
 struct ScrapeHistory {
-    previous: HashMap<MetricSeries, ScalarType>,
+    previous: HashMap<MetricSeries, TrackedScalar>,
     last: Option<DateTime<Utc>>,
+}
+
+struct TrackedScalar {
+    scalar: ScalarType,
+    // Only store a second series when normalization changed the labels.
+    original: Option<Box<MetricSeries>>,
 }
 
 // Prometheus treats empty label values as absent. Keep the live event intact.
@@ -619,11 +634,15 @@ impl ScrapeHistory {
             };
             metric.data_mut().time.timestamp = Some(time);
             let key = history_key(metric.series());
+            let original = match &key {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(_) => Some(Box::new(metric.series().clone())),
+            };
             let series = self
                 .previous
                 .remove_entry(key.as_ref())
                 .map_or_else(|| key.into_owned(), |(series, _)| series);
-            current.insert(series, scalar);
+            current.insert(series, TrackedScalar { scalar, original });
         }
 
         for event in &events {
@@ -633,7 +652,8 @@ impl ScrapeHistory {
             self.suppress_aggregate_markers(event.as_metric());
         }
 
-        for (series, scalar) in std::mem::replace(&mut self.previous, current) {
+        for (key, tracked) in std::mem::replace(&mut self.previous, current) {
+            let series = tracked.original.map_or(key, |original| *original);
             let value = f64::from_bits(0x7ff0_0000_0000_0002);
             let data = MetricData {
                 time: MetricTime {
@@ -641,7 +661,7 @@ impl ScrapeHistory {
                     interval_ms: None,
                 },
                 kind: MetricKind::Absolute,
-                value: match scalar {
+                value: match tracked.scalar {
                     ScalarType::Gauge => MetricValue::Gauge { value },
                     ScalarType::Counter => MetricValue::Counter { value },
                 },
@@ -905,6 +925,27 @@ mod validation_tests {
     }
 
     #[test]
+    fn stale_marker_uses_latest_raw_labels() {
+        let absent = "load 1\n";
+        let empty = "load{zone=\"\"} 2\n";
+        let other = "load{region=\"\"} 3\n";
+        for (first, last) in [(absent, empty), (empty, absent), (empty, other)] {
+            let mut history = ScrapeHistory::default();
+            let now = Utc::now();
+            let scrape = |body| parser::parse_text(body).unwrap();
+            assert_eq!(history.update(scrape(first), now).len(), 1);
+            let live = history.update(scrape(last), now);
+            assert_eq!(live.len(), 1);
+            let markers = history.update(Vec::new(), now);
+            assert_eq!(markers.len(), 1);
+            let recovered = history.update(scrape(last), now);
+            let series = markers[0].as_metric().series();
+            assert_eq!(series, live[0].as_metric().series());
+            assert_eq!(series, recovered[0].as_metric().series());
+        }
+    }
+
+    #[test]
     fn typed_aggregates_suppress_only_live_scalar_markers() {
         let mut history = ScrapeHistory::default();
         let before = parser::parse_text(
@@ -946,6 +987,35 @@ mod validation_tests {
                 .any(|e| e.as_metric().tag_matches("job", "other"))
         );
         assert!(history.update(Vec::new(), Utc::now()).is_empty());
+    }
+
+    #[test]
+    fn histogram_suppresses_only_the_matching_sum() {
+        let mut history = ScrapeHistory::default();
+        let now = Utc::now();
+        let before = parser::parse_text(
+            r#"
+            duration_sum{job="a"} 1
+            duration_sum{job="b",zone=""} 2
+            "#,
+        )
+        .unwrap();
+        assert_eq!(history.update(before, now).len(), 2);
+        let after = parser::parse_text(
+            r#"
+            # TYPE duration histogram
+            duration_bucket{job="a",zone="",le="+Inf"} 1
+            duration_count{job="a",zone=""} 1
+            duration_sum{job="a",zone=""} 1
+            "#,
+        )
+        .unwrap();
+        let output = history.update(after, now);
+        assert_eq!(output.len(), 2);
+        let marker = output[1].as_metric();
+        assert_eq!(marker.name(), "duration_sum");
+        assert!(marker.tag_matches("job", "b"));
+        assert!(marker.tag_matches("zone", ""));
     }
 
     #[test]

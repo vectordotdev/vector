@@ -149,6 +149,15 @@ generated: components: sources: prometheus_scrape: configuration: {
 			For `prometheus_remote_write`, set `batch.aggregate: false` to retain every sample
 			and `request.concurrency: 1` to preserve request order. Transforms must preserve
 			the exact NaN bits and series labels.
+
+			Empty and absent labels match during scraping. Markers retain the last sample's
+			original labels. Keep label representation consistent within a remote-write
+			batch because the sink groups samples by their exact labels.
+
+			A histogram or summary suppresses markers for matching component series.
+			Route these metrics to the same tenant as their earlier scalar samples.
+			Remote write evaluates tenant templates before expanding aggregates, so a
+			name-based template can leave the old tenant without a marker.
 			"""
 		required: false
 		type: bool: default: false
