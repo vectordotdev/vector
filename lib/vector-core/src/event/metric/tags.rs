@@ -486,8 +486,8 @@ impl Serialize for TagValueSet {
 pub struct MetricTags {
     map: BTreeMap<String, TagValueSet>,
 
-    /// Cached `allocated_bytes` of `map`. Every method that changes `map` updates or
-    /// invalidates it.
+    /// Cached `allocated_bytes` of `map`. Once known, every method that changes `map` keeps it
+    /// up to date.
     #[serde(skip)]
     size: TagsSize,
 }
@@ -495,6 +495,17 @@ pub struct MetricTags {
 // `Configurable` does not support `#[serde(transparent)]` with skipped fields, so it is
 // implemented by hand to describe the map alone.
 impl Configurable for MetricTags {
+    // Same name as the derived implementation, so that schemas embedding the tags keep
+    // referencing them by name.
+    fn referenceable_name() -> Option<&'static str> {
+        let self_type_name = std::any::type_name::<Self>();
+        if self_type_name.starts_with(std::module_path!()) {
+            Some(self_type_name)
+        } else {
+            Some(std::concat!(std::module_path!(), "::MetricTags"))
+        }
+    }
+
     fn metadata() -> Metadata {
         let mut metadata = BTreeMap::<String, TagValueSet>::metadata();
         metadata.set_description("Tags for a metric series.");
@@ -1250,6 +1261,15 @@ mod tests {
         assert_eq!(measured, unmeasured);
         assert_eq!(measured.cmp(&unmeasured), Ordering::Equal);
         assert_eq!(hash(&measured), hash(&unmeasured));
+    }
+
+    #[test]
+    fn tags_keep_the_derived_schema_reference_name() {
+        // Schemas embedding the tags reference them by this name.
+        assert_eq!(
+            MetricTags::referenceable_name(),
+            Some("vector_core::event::metric::tags::MetricTags")
+        );
     }
 
     #[test]

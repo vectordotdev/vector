@@ -1359,10 +1359,20 @@ mod test {
         assert_eq!(gauge, expected);
     }
 
-    /// The estimate computed from scratch, bypassing the cache.
+    /// The estimate computed from scratch, bypassing the metric and tags caches.
     fn uncached_json_size(metric: &Metric) -> JsonSize {
+        let tags = metric.series.tags.as_ref().map_or(0, |tags| {
+            tags.iter_sets()
+                .map(|(name, values)| {
+                    size_of::<String>() + name.len() + TagValueSet::size_of(values)
+                })
+                .sum()
+        });
         JsonSize::new(
-            size_of::<Metric>() + metric.series.allocated_bytes() + metric.data.allocated_bytes(),
+            size_of::<Metric>()
+                + metric.series.name.allocated_bytes()
+                + tags
+                + metric.data.allocated_bytes(),
         )
     }
 
