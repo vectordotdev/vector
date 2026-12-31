@@ -173,6 +173,16 @@ generated: components: sources: socket: configuration: {
 		required:      false
 		type: uint: unit: "bytes"
 	}
+	receive_concurrency: {
+		description: """
+			Number of concurrent socket readers.
+
+			With more than one reader, events from different datagrams can arrive out of order.
+			"""
+		relevant_when: #"mode = "udp""#
+		required:      false
+		type: uint: default: 1
+	}
 	shutdown_timeout_secs: {
 		description:   "The timeout before a connection is forcefully closed during shutdown."
 		relevant_when: #"mode = "tcp""#
