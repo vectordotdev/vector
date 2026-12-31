@@ -4,7 +4,7 @@ use criterion::{BatchSize, Criterion, criterion_group};
 use serde_json::json;
 use vector_core::{
     EstimatedJsonEncodedSizeOf,
-    event::{EventMetadata, LogEvent},
+    event::{EventMetadata, LogEvent, Metric, MetricKind, MetricTags, MetricValue},
 };
 use vrl::{path, value::Value};
 
@@ -154,6 +154,59 @@ fn json_size(c: &mut Criterion) {
     }
 }
 
+/// A counter with 30 tags, as received from an OpenTelemetry source, whose size was already
+/// estimated once.
+fn measured_metric() -> Metric {
+    let tags = (0..30)
+        .map(|i| {
+            (
+                format!("attribute_{i}"),
+                format!("some attribute value {i}"),
+            )
+        })
+        .collect::<MetricTags>();
+    let metric = Metric::new(
+        "http.server.request.duration",
+        MetricKind::Incremental,
+        MetricValue::Counter { value: 1.0 },
+    )
+    .with_namespace(Some("otel"))
+    .with_tags(Some(tags));
+    let _ = metric.estimated_json_encoded_size_of();
+    metric
+}
+
+fn metric_json_size(c: &mut Criterion) {
+    let mut group = c.benchmark_group("vector_core::event::json_size/metric");
+    let metric = measured_metric();
+
+    // A processor that does not change the metric: measured on input and on output.
+    group.bench_function("boundary_unchanged", |b| {
+        b.iter(|| {
+            metric.estimated_json_encoded_size_of().get()
+                + metric.estimated_json_encoded_size_of().get()
+        });
+    });
+
+    // A processor that changes one tag: measured on input, then on output.
+    group.bench_function("boundary_replace_tag", |b| {
+        b.iter_batched(
+            || metric.clone(),
+            |mut metric| {
+                let received = metric.estimated_json_encoded_size_of().get();
+                metric.replace_tag("pipeline_stage".into(), "aggregated".into());
+                (
+                    received + metric.estimated_json_encoded_size_of().get(),
+                    metric,
+                )
+            },
+            BatchSize::SmallInput,
+        );
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     name = benches;
     config = Criterion::default()
@@ -161,5 +214,5 @@ criterion_group!(
         .measurement_time(Duration::from_secs(5))
         .noise_threshold(0.02)
         .sample_size(100);
-    targets = json_size
+    targets = json_size, metric_json_size
 );

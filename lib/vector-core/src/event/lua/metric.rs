@@ -138,13 +138,14 @@ impl IntoLua for LuaMetric {
         if let Some(namespace) = self.metric.namespace() {
             tbl.raw_set("namespace", namespace)?;
         }
-        if let Some(ts) = self.metric.data.time.timestamp {
+        let (series, data, _) = self.metric.into_parts();
+        if let Some(ts) = data.time.timestamp {
             tbl.raw_set("timestamp", timestamp_to_table(lua, ts)?)?;
         }
-        if let Some(i) = self.metric.data.time.interval_ms {
+        if let Some(i) = data.time.interval_ms {
             tbl.raw_set("interval_ms", i.get())?;
         }
-        if let Some(tags) = self.metric.series.tags {
+        if let Some(tags) = series.tags {
             tbl.raw_set(
                 "tags",
                 LuaMetricTags {
@@ -153,9 +154,9 @@ impl IntoLua for LuaMetric {
                 },
             )?;
         }
-        tbl.raw_set("kind", self.metric.data.kind)?;
+        tbl.raw_set("kind", data.kind)?;
 
-        match self.metric.data.value {
+        match data.value {
             MetricValue::Counter { value } => {
                 let counter = lua.create_table()?;
                 counter.raw_set("value", value)?;

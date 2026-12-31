@@ -480,12 +480,12 @@ impl Target for VrlTarget {
                             }
                             ["name"] => {
                                 let value = value.clone().try_bytes().map_err(|e| e.to_string())?;
-                                metric.series.name.name =
+                                metric.series_mut().name.name =
                                     String::from_utf8_lossy(&value).into_owned();
                             }
                             ["namespace"] => {
                                 let value = value.clone().try_bytes().map_err(|e| e.to_string())?;
-                                metric.series.name.namespace =
+                                metric.series_mut().name.namespace =
                                     Some(String::from_utf8_lossy(&value).into_owned());
                             }
                             ["interval_ms"] => {
@@ -495,15 +495,15 @@ impl Target for VrlTarget {
                                     .try_into()
                                     .map_err(|e: TryFromIntError| e.to_string())?;
                                 let value = NonZero::try_from(value).map_err(|e| e.to_string())?;
-                                metric.data.time.interval_ms = Some(value);
+                                metric.data_mut().time.interval_ms = Some(value);
                             }
                             ["timestamp"] => {
                                 let value =
                                     value.clone().try_timestamp().map_err(|e| e.to_string())?;
-                                metric.data.time.timestamp = Some(value);
+                                metric.data_mut().time.timestamp = Some(value);
                             }
                             ["kind"] => {
-                                metric.data.kind = MetricKind::try_from(value.clone())?;
+                                metric.data_mut().kind = MetricKind::try_from(value.clone())?;
                             }
                             ["type"] => {
                                 let previous_field = metric_value_field(metric.value());
@@ -596,17 +596,19 @@ impl Target for VrlTarget {
                         .to_alternative_components(MAX_METRIC_PATH_DEPTH)
                     {
                         let removed_value = match paths.as_slice() {
-                            ["namespace"] => metric.series.name.namespace.take().map(Into::into),
-                            ["timestamp"] => metric.data.time.timestamp.take().map(Into::into),
+                            ["namespace"] => metric.take_namespace().map(Into::into),
+                            ["timestamp"] => {
+                                metric.data_mut().time.timestamp.take().map(Into::into)
+                            }
                             ["interval_ms"] => metric
-                                .data
+                                .data_mut()
                                 .time
                                 .interval_ms
                                 .take()
                                 .map(u32::from)
                                 .map(Into::into),
                             ["tags"] => metric
-                                .series
+                                .series_mut()
                                 .tags
                                 .take()
                                 .map(|tags| metric_tags_to_vrl_value(tags, *tag_mode)),

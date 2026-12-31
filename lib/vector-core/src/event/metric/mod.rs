@@ -6,11 +6,12 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
+use crossbeam_utils::atomic::AtomicCell;
 use vector_common::{
     EventDataEq,
     byte_size_of::ByteSizeOf,
     internal_event::{OptionalTag, TaggedEventsSent},
-    json_size::JsonSize,
+    json_size::{JsonSize, NonZeroJsonSize},
     request_metadata::GetEventCountTags,
 };
 use vector_config::configurable_component;
@@ -51,17 +52,52 @@ macro_rules! metric_tags {
 
 /// A metric.
 #[configurable_component]
-#[derive(Clone, Debug, PartialEq)]
 pub struct Metric {
     #[serde(flatten)]
-    pub(super) series: MetricSeries,
+    series: MetricSeries,
 
     #[serde(flatten)]
-    pub(super) data: MetricData,
+    data: MetricData,
 
     /// Internal event metadata.
     #[serde(skip, default = "EventMetadata::default")]
     metadata: EventMetadata,
+
+    /// Cached result of `estimated_json_encoded_size_of`.
+    ///
+    /// The fields are private to this module so that every change to `series` or `data` goes
+    /// through a method that invalidates this cache. Metadata is not part of the estimate, so
+    /// changing it keeps the cache.
+    #[serde(skip)]
+    json_encoded_size_cache: AtomicCell<Option<NonZeroJsonSize>>,
+}
+
+impl Clone for Metric {
+    fn clone(&self) -> Self {
+        Self {
+            series: self.series.clone(),
+            data: self.data.clone(),
+            metadata: self.metadata.clone(),
+            // A clone has the same series and data, so its size is the same.
+            json_encoded_size_cache: AtomicCell::new(self.json_encoded_size_cache.load()),
+        }
+    }
+}
+
+impl fmt::Debug for Metric {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Metric")
+            .field("series", &self.series)
+            .field("data", &self.data)
+            .field("metadata", &self.metadata)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for Metric {
+    fn eq(&self, other: &Self) -> bool {
+        self.series == other.series && self.data == other.data && self.metadata == other.metadata
+    }
 }
 
 impl Metric {
@@ -94,6 +130,7 @@ impl Metric {
                 value,
             },
             metadata,
+            json_encoded_size_cache: AtomicCell::new(None),
         }
     }
 
@@ -101,7 +138,7 @@ impl Metric {
     #[inline]
     #[must_use]
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
-        self.series.name.name = name.into();
+        self.series_mut().name.name = name.into();
         self
     }
 
@@ -109,7 +146,7 @@ impl Metric {
     #[inline]
     #[must_use]
     pub fn with_namespace<T: Into<String>>(mut self, namespace: Option<T>) -> Self {
-        self.series.name.namespace = namespace.map(Into::into);
+        self.series_mut().name.namespace = namespace.map(Into::into);
         self
     }
 
@@ -117,7 +154,7 @@ impl Metric {
     #[inline]
     #[must_use]
     pub fn with_timestamp(mut self, timestamp: Option<DateTime<Utc>>) -> Self {
-        self.data.time.timestamp = timestamp;
+        self.data_mut().time.timestamp = timestamp;
         self
     }
 
@@ -125,7 +162,7 @@ impl Metric {
     #[inline]
     #[must_use]
     pub fn with_interval_ms(mut self, interval_ms: Option<NonZeroU32>) -> Self {
-        self.data.time.interval_ms = interval_ms;
+        self.data_mut().time.interval_ms = interval_ms;
         self
     }
 
@@ -151,7 +188,7 @@ impl Metric {
     #[inline]
     #[must_use]
     pub fn with_tags(mut self, tags: Option<MetricTags>) -> Self {
-        self.series.tags = tags;
+        self.series_mut().tags = tags;
         self
     }
 
@@ -159,7 +196,7 @@ impl Metric {
     #[inline]
     #[must_use]
     pub fn with_value(mut self, value: MetricValue) -> Self {
-        self.data.value = value;
+        self.data_mut().value = value;
         self
     }
 
@@ -179,7 +216,21 @@ impl Metric {
 
     /// Gets a mutable reference to the data of this metric.
     pub fn data_mut(&mut self) -> &mut MetricData {
+        self.invalidate();
         &mut self.data
+    }
+
+    /// Gets a mutable reference to the series of this metric.
+    pub(in crate::event) fn series_mut(&mut self) -> &mut MetricSeries {
+        self.invalidate();
+        &mut self.series
+    }
+
+    /// Clears the cached estimated JSON size. Must be called before any change to `series` or
+    /// `data`.
+    #[inline]
+    fn invalidate(&self) {
+        self.json_encoded_size_cache.store(None);
     }
 
     /// Gets a reference to the metadata of this metric.
@@ -209,7 +260,7 @@ impl Metric {
     /// Takes the namespace out of this metric, if it exists, leaving it empty.
     #[inline]
     pub fn take_namespace(&mut self) -> Option<String> {
-        self.series.name.namespace.take()
+        self.series_mut().name.namespace.take()
     }
 
     /// Gets a reference to the tags of this metric, if they exist.
@@ -221,7 +272,7 @@ impl Metric {
     /// Gets a mutable reference to the tags of this metric, if they exist.
     #[inline]
     pub fn tags_mut(&mut self) -> Option<&mut MetricTags> {
-        self.series.tags.as_mut()
+        self.series_mut().tags.as_mut()
     }
 
     /// Gets a reference to the timestamp of this metric, if it exists.
@@ -245,7 +296,7 @@ impl Metric {
     /// Gets a mutable reference to the value of this metric.
     #[inline]
     pub fn value_mut(&mut self) -> &mut MetricValue {
-        &mut self.data.value
+        &mut self.data_mut().value
     }
 
     /// Gets the kind of this metric.
@@ -273,6 +324,7 @@ impl Metric {
             series,
             data,
             metadata,
+            json_encoded_size_cache: AtomicCell::new(None),
         }
     }
 
@@ -281,11 +333,7 @@ impl Metric {
     /// If the metric was already absolute, nothing is changed.
     #[must_use]
     pub fn into_absolute(self) -> Self {
-        Self {
-            series: self.series,
-            data: self.data.into_absolute(),
-            metadata: self.metadata,
-        }
+        Self::from_parts(self.series, self.data.into_absolute(), self.metadata)
     }
 
     /// Consumes this metric, returning it as an incremental metric.
@@ -293,11 +341,7 @@ impl Metric {
     /// If the metric was already incremental, nothing is changed.
     #[must_use]
     pub fn into_incremental(self) -> Self {
-        Self {
-            series: self.series,
-            data: self.data.into_incremental(),
-            metadata: self.metadata,
-        }
+        Self::from_parts(self.series, self.data.into_incremental(), self.metadata)
     }
 
     /// Creates a new metric from components specific to a metric emitted by `metrics`.
@@ -320,17 +364,18 @@ impl Metric {
 
     /// Removes a tag from this metric, returning the value of the tag if the tag was previously in the metric.
     pub fn remove_tag(&mut self, key: &str) -> Option<String> {
-        self.series.remove_tag(key)
+        self.series_mut().remove_tag(key)
     }
 
     /// Removes a tag from this metric, returning its full value set.
     pub fn remove_tag_set(&mut self, key: &str) -> Option<TagValueSet> {
-        match &mut self.series.tags {
+        let series = self.series_mut();
+        match &mut series.tags {
             None => None,
             Some(tags) => {
                 let result = tags.remove_set(key);
                 if tags.is_empty() {
-                    self.series.tags = None;
+                    series.tags = None;
                 }
                 result
             }
@@ -339,7 +384,7 @@ impl Metric {
 
     /// Removes all the tags.
     pub fn remove_tags(&mut self) {
-        self.series.remove_tags();
+        self.series_mut().remove_tags();
     }
 
     /// Returns `true` if `name` tag is present, and matches the provided `value`
@@ -361,7 +406,7 @@ impl Metric {
     ///
     /// *Note:* This will create the tags map if it is not present.
     pub fn replace_tag(&mut self, name: String, value: String) -> Option<String> {
-        self.series.replace_tag(name, value)
+        self.series_mut().replace_tag(name, value)
     }
 
     pub fn set_multi_value_tag(
@@ -369,12 +414,12 @@ impl Metric {
         name: String,
         values: impl IntoIterator<Item = TagValue>,
     ) {
-        self.series.set_multi_value_tag(name, values);
+        self.series_mut().set_multi_value_tag(name, values);
     }
 
     /// Zeroes out the data in this metric.
     pub fn zero(&mut self) {
-        self.data.zero();
+        self.data_mut().zero();
     }
 
     /// Adds the data from the `other` metric to this one.
@@ -382,13 +427,13 @@ impl Metric {
     /// The other metric must be incremental and contain the same value type as this one.
     #[must_use]
     pub fn add(&mut self, other: impl AsRef<MetricData>) -> bool {
-        self.data.add(other.as_ref())
+        self.data_mut().add(other.as_ref())
     }
 
     /// Updates this metric by adding the data from `other`.
     #[must_use]
     pub fn update(&mut self, other: impl AsRef<MetricData>) -> bool {
-        self.data.update(other.as_ref())
+        self.data_mut().update(other.as_ref())
     }
 
     /// Subtracts the data from the `other` metric from this one.
@@ -396,16 +441,17 @@ impl Metric {
     /// The other metric must contain the same value type as this one.
     #[must_use]
     pub fn subtract(&mut self, other: impl AsRef<MetricData>) -> bool {
-        self.data.subtract(other.as_ref())
+        self.data_mut().subtract(other.as_ref())
     }
 
     /// Reduces all the tag values to their single value, discarding any for which that value would
     /// be null. If the result is empty, the tag set is dropped.
     pub fn reduce_tags_to_single(&mut self) {
-        if let Some(tags) = &mut self.series.tags {
+        let series = self.series_mut();
+        if let Some(tags) = &mut series.tags {
             tags.reduce_to_single();
             if tags.is_empty() {
-                self.series.tags = None;
+                series.tags = None;
             }
         }
     }
@@ -477,9 +523,20 @@ impl ByteSizeOf for Metric {
 
 impl EstimatedJsonEncodedSizeOf for Metric {
     fn estimated_json_encoded_size_of(&self) -> JsonSize {
-        // TODO: For now we're using the in-memory representation of the metric, but we'll convert
-        // this to actually calculate the JSON encoded size in the near future.
-        self.size_of().into()
+        self.json_encoded_size_cache
+            .load()
+            .unwrap_or_else(|| {
+                // TODO: For now we're using the in-memory representation of the metric, but we'll
+                // convert this to actually calculate the JSON encoded size in the near future.
+                // Metadata is not encoded, so it is left out.
+                let size = JsonSize::new(
+                    size_of::<Self>() + self.series.allocated_bytes() + self.data.allocated_bytes(),
+                );
+                let size = NonZeroJsonSize::new(size).expect("Size cannot be zero");
+                self.json_encoded_size_cache.store(Some(size));
+                size
+            })
+            .into()
     }
 }
 
@@ -1300,5 +1357,138 @@ mod test {
 
         assert!(gauge.data.add(&delta.data));
         assert_eq!(gauge, expected);
+    }
+
+    /// The estimate computed from scratch, bypassing the cache.
+    fn uncached_json_size(metric: &Metric) -> JsonSize {
+        JsonSize::new(
+            size_of::<Metric>() + metric.series.allocated_bytes() + metric.data.allocated_bytes(),
+        )
+    }
+
+    fn distribution_with_tags() -> Metric {
+        Metric::new(
+            "distribution",
+            MetricKind::Incremental,
+            MetricValue::Distribution {
+                samples: crate::samples![1.0 => 1, 2.0 => 2],
+                statistic: StatisticKind::Histogram,
+            },
+        )
+        .with_tags(Some(tags()))
+    }
+
+    #[test]
+    fn estimated_json_size_excludes_metadata() {
+        let metric = distribution_with_tags();
+        assert_eq!(
+            metric.estimated_json_encoded_size_of(),
+            uncached_json_size(&metric)
+        );
+    }
+
+    #[test]
+    fn estimated_json_size_is_invalidated_by_mutations() {
+        #[allow(clippy::type_complexity)]
+        let mutations: Vec<(&str, Box<dyn Fn(&mut Metric)>)> = vec![
+            (
+                "data_mut",
+                Box::new(|m| m.data_mut().value = MetricValue::Counter { value: 1.0 }),
+            ),
+            (
+                "value_mut",
+                Box::new(|m| *m.value_mut() = MetricValue::Counter { value: 1.0 }),
+            ),
+            (
+                "tags_mut",
+                Box::new(|m| m.tags_mut().unwrap().insert("new".into(), "tag")),
+            ),
+            (
+                "series_mut",
+                Box::new(|m| m.series_mut().name.name = "a_longer_name".into()),
+            ),
+            ("take_namespace", Box::new(|m| _ = m.take_namespace())),
+            ("remove_tag", Box::new(|m| _ = m.remove_tag("normal_tag"))),
+            (
+                "remove_tag_set",
+                Box::new(|m| _ = m.remove_tag_set("normal_tag")),
+            ),
+            ("remove_tags", Box::new(Metric::remove_tags)),
+            (
+                "replace_tag",
+                Box::new(|m| _ = m.replace_tag("new".into(), "tag".into())),
+            ),
+            (
+                "set_multi_value_tag",
+                Box::new(|m| m.set_multi_value_tag("new".into(), [TagValue::from("a")])),
+            ),
+            ("zero", Box::new(Metric::zero)),
+            (
+                "add",
+                Box::new(|m| assert!(m.add(distribution_with_tags().data()))),
+            ),
+            (
+                "update",
+                Box::new(|m| assert!(m.update(distribution_with_tags().data()))),
+            ),
+            (
+                "subtract",
+                Box::new(|m| assert!(m.subtract(distribution_with_tags().data()))),
+            ),
+            (
+                "reduce_tags_to_single",
+                Box::new(Metric::reduce_tags_to_single),
+            ),
+        ];
+
+        for (name, mutate) in mutations {
+            let mut metric = distribution_with_tags().with_namespace(Some("namespace"));
+            // Fill the cache, then mutate.
+            _ = metric.estimated_json_encoded_size_of();
+            mutate(&mut metric);
+            assert_eq!(
+                metric.estimated_json_encoded_size_of(),
+                uncached_json_size(&metric),
+                "stale estimate after `{name}`"
+            );
+        }
+    }
+
+    #[test]
+    fn estimated_json_size_is_invalidated_by_builders() {
+        let metric = distribution_with_tags();
+        _ = metric.estimated_json_encoded_size_of();
+
+        let metric = metric
+            .with_name("a_longer_name")
+            .with_namespace(Some("namespace"))
+            .with_tags(None)
+            .with_value(MetricValue::Counter { value: 1.0 });
+        assert_eq!(
+            metric.estimated_json_encoded_size_of(),
+            uncached_json_size(&metric)
+        );
+    }
+
+    #[test]
+    fn estimated_json_size_is_kept_by_metadata_changes_and_clones() {
+        let mut metric = distribution_with_tags();
+        let size = metric.estimated_json_encoded_size_of();
+
+        metric.metadata_mut().set_source_id(std::sync::Arc::new(
+            vector_common::config::ComponentKey::from("source"),
+        ));
+        assert!(metric.json_encoded_size_cache.load().is_some());
+
+        let clone = metric.clone();
+        assert!(clone.json_encoded_size_cache.load().is_some());
+        assert_eq!(clone.estimated_json_encoded_size_of(), size);
+    }
+
+    #[test]
+    fn equality_ignores_the_estimated_json_size_cache() {
+        let measured = distribution_with_tags();
+        _ = measured.estimated_json_encoded_size_of();
+        assert_eq!(measured, distribution_with_tags());
     }
 }
