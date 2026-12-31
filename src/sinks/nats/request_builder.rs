@@ -1,12 +1,12 @@
 use std::io;
 
+use async_nats::HeaderMap;
 use bytes::{Bytes, BytesMut};
 use tokio_util::codec::Encoder as _;
 use vector_lib::config::telemetry;
 
+use super::{config::NatsHeaderConfig, sink::NatsEvent};
 use crate::sinks::prelude::*;
-
-use super::sink::NatsEvent;
 
 pub(super) struct NatsEncoder {
     pub(super) transformer: Transformer,
@@ -28,7 +28,7 @@ impl encoding::Encoder<Event> for NatsEncoder {
         let mut encoder = self.encoder.clone();
         encoder
             .encode(input, &mut body)
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "unable to encode"))?;
+            .map_err(|_| io::Error::other("unable to encode"))?;
 
         let body = body.freeze();
         write_all(writer, 1, body.as_ref())?;
@@ -39,17 +39,19 @@ impl encoding::Encoder<Event> for NatsEncoder {
 
 pub(super) struct NatsMetadata {
     subject: String,
-    finalizers: EventFinalizers,
+    headers: HeaderMap,
 }
 
 pub(super) struct NatsRequestBuilder {
     pub(super) encoder: NatsEncoder,
+    pub(super) headers: Option<NatsHeaderConfig>,
 }
 
 #[derive(Clone)]
 pub(super) struct NatsRequest {
     pub(super) bytes: Bytes,
     pub(super) subject: String,
+    pub(super) headers: HeaderMap,
     finalizers: EventFinalizers,
     pub(super) metadata: RequestMetadata,
 }
@@ -86,23 +88,32 @@ impl RequestBuilder<NatsEvent> for NatsRequestBuilder {
         &self.encoder
     }
 
-    fn split_input(
-        &self,
-        mut input: NatsEvent,
-    ) -> (Self::Metadata, RequestMetadataBuilder, Self::Events) {
+    fn split_input(&self, mut input: NatsEvent) -> RequestParts<Self::Metadata, Self::Events> {
         let builder = RequestMetadataBuilder::from_event(&input.event);
+        let headers = self
+            .headers
+            .as_ref()
+            .map(|config| config.build_headers(&input.event))
+            .unwrap_or_default();
 
+        let finalizers = input.event.take_finalizers();
         let metadata = NatsMetadata {
             subject: input.subject,
-            finalizers: input.event.take_finalizers(),
+            headers,
         };
 
-        (metadata, builder, input.event)
+        RequestParts {
+            metadata,
+            request_metadata_builder: builder,
+            events: input.event,
+            finalizers,
+        }
     }
 
     fn build_request(
         &self,
         nats_metadata: Self::Metadata,
+        finalizers: EventFinalizers,
         metadata: RequestMetadata,
         payload: EncodeResult<Self::Payload>,
     ) -> Self::Request {
@@ -110,7 +121,8 @@ impl RequestBuilder<NatsEvent> for NatsRequestBuilder {
         NatsRequest {
             bytes: body,
             subject: nats_metadata.subject,
-            finalizers: nats_metadata.finalizers,
+            headers: nats_metadata.headers,
+            finalizers,
             metadata,
         }
     }

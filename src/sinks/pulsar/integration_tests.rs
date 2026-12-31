@@ -1,23 +1,30 @@
-use crate::sinks::pulsar::{config::PulsarSinkConfig, config::PulsarTlsOptions, sink::PulsarSink};
+use bytes::Bytes;
 use futures::StreamExt;
 use pulsar::SubType;
 
-use crate::event::{ObjectMap, Value};
-use crate::sinks::VectorSink;
-use crate::template::Template;
-use crate::test_util::{
-    components::{assert_sink_compliance, SINK_TAGS},
-    random_lines_with_stream, random_string, trace_init,
+use crate::{
+    event::{ObjectMap, Value},
+    sinks::{
+        VectorSink,
+        pulsar::{
+            config::{PulsarSinkConfig, PulsarTlsOptions},
+            sink::PulsarSink,
+        },
+    },
+    template::{ConfinementConfig, Template},
+    test_util::{
+        components::{SINK_TAGS, assert_sink_compliance},
+        random_lines_with_stream, random_string, trace_init,
+    },
+    tls::TEST_PEM_INTERMEDIATE_CA_PATH,
 };
-use crate::tls::TEST_PEM_INTERMEDIATE_CA_PATH;
-use bytes::Bytes;
 
 fn pulsar_host() -> String {
     std::env::var("PULSAR_HOST").unwrap_or_else(|_| "127.0.0.1".into())
 }
 
 fn pulsar_address(scheme: &str, port: u16) -> String {
-    format!("{}://{}:{}", scheme, pulsar_host(), port)
+    format!("{scheme}://{}:{port}", pulsar_host())
 }
 
 async fn pulsar_happy_reuse(mut cnf: PulsarSinkConfig) {
@@ -31,15 +38,15 @@ async fn pulsar_happy_reuse(mut cnf: PulsarSinkConfig) {
     let prop_key_opt = cnf.properties_key.clone();
     let input_events = events.map(move |mut events| {
         // if a property_key is defined, add some properties!
-        if let Some(properties_key) = &prop_key_opt {
-            if let Some(properties_key) = &properties_key.path {
-                let mut property_values = ObjectMap::new();
-                property_values.insert(prop_1_key.into(), Value::Bytes(Bytes::from(prop_1_value)));
-                events.iter_logs_mut().for_each(move |log| {
-                    log.insert(properties_key, property_values.clone());
-                });
-                return events;
-            }
+        if let Some(properties_key) = &prop_key_opt
+            && let Some(properties_key) = &properties_key.path
+        {
+            let mut property_values = ObjectMap::new();
+            property_values.insert(prop_1_key.into(), Value::Bytes(Bytes::from(prop_1_value)));
+            events.iter_logs_mut().for_each(move |log| {
+                log.insert(properties_key, property_values.clone());
+            });
+            return events;
         }
         events
     });
@@ -65,7 +72,19 @@ async fn pulsar_happy_reuse(mut cnf: PulsarSinkConfig) {
         .unwrap();
 
     assert_sink_compliance(&SINK_TAGS, async move {
-        let sink = PulsarSink::new(pulsar, cnf).unwrap();
+        let sink = PulsarSink::new(
+            &pulsar,
+            cnf.clone(),
+            topic
+                .clone()
+                .confine(
+                    &ConfinementConfig::default(),
+                    PulsarSinkConfig::NAME,
+                    "topic",
+                )
+                .unwrap(),
+        )
+        .unwrap();
         let sink = VectorSink::from_event_streamsink(sink);
         sink.run(input_events).await
     })
@@ -75,7 +94,7 @@ async fn pulsar_happy_reuse(mut cnf: PulsarSinkConfig) {
     for line in input {
         let msg = match consumer.next().await.unwrap() {
             Ok(msg) => msg,
-            Err(error) => panic!("{:?}", error),
+            Err(error) => panic!("{error:?}"),
         };
         consumer.ack(&msg).await.unwrap();
         assert_eq!(String::from_utf8_lossy(&msg.payload.data), line);
@@ -86,11 +105,11 @@ async fn pulsar_happy_reuse(mut cnf: PulsarSinkConfig) {
 async fn pulsar_happy() {
     let cnf = PulsarSinkConfig {
         endpoint: pulsar_address("pulsar", 6650),
-        // overriden by test
+        // overridden by test
         ..Default::default()
     };
 
-    pulsar_happy_reuse(cnf).await
+    pulsar_happy_reuse(cnf).await;
 }
 
 #[tokio::test]
@@ -102,9 +121,9 @@ async fn pulsar_happy_tls() {
             verify_certificate: None,
             verify_hostname: None,
         }),
-        // overriden by test
+        // overridden by test
         ..Default::default()
     };
 
-    pulsar_happy_reuse(cnf).await
+    pulsar_happy_reuse(cnf).await;
 }

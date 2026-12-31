@@ -4,37 +4,38 @@ components: sinks: loki: {
 	title: "Loki"
 
 	classes: {
-		commonly_used: true
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "batch"
 		service_providers: ["Grafana"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
 		auto_generated:   true
 		acknowledgements: true
-		healthcheck: enabled: true
+		healthcheck: {
+			enabled:  true
+			uses_uri: true
+		}
 		send: {
 			batch: {
 				enabled:      true
-				common:       false
 				max_bytes:    1_000_000
 				max_events:   100_000
 				timeout_secs: 1.0
 			}
 			compression: {
-				enabled: true
-				default: "snappy"
+				enabled:    true
+				default:    "snappy"
 				algorithms: ["none", "gzip", "snappy"]
-				levels: ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+				levels:     ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 			}
 			encoding: {
 				enabled: true
 				codec: {
 					enabled: true
-					enum: ["json", "logfmt", "text"]
+					enum:    ["json", "logfmt", "text"]
 				}
 			}
 			proxy: enabled: true
@@ -56,7 +57,7 @@ components: sinks: loki: {
 					socket: {
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "optional"
+						ssl:       "optional"
 					}
 				}
 			}
@@ -65,8 +66,7 @@ components: sinks: loki: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.loki.configuration
@@ -158,7 +158,5 @@ components: sinks: loki: {
 		}
 	}
 
-	telemetry: metrics: {
-		streams_total: components.sources.internal_metrics.output.metrics.streams_total
-	}
+	telemetry: metrics: {}
 }

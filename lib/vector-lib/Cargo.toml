@@ -1,14 +1,18 @@
 [package]
 name = "vector-lib"
-version = "0.1.0"
+version.workspace = true
 authors = ["Vector Contributors <vector@datadoghq.com>"]
-edition = "2021"
+edition = "2024"
 publish = false
+
+[lints]
+workspace = true
 
 [dependencies]
 codecs = { path = "../codecs", default-features = false }
-enrichment = { path = "../enrichment" }
+enrichment = { path = "../vector-vrl/enrichment" }
 file-source = { path = "../file-source", optional = true }
+file-source-common = { path = "../file-source-common", optional = true }
 opentelemetry-proto = { path = "../opentelemetry-proto", optional = true }
 prometheus-parser = { path = "../prometheus-parser", optional = true }
 vector-api-client = { path = "../vector-api-client", optional = true }
@@ -19,16 +23,22 @@ vector-core = { path = "../vector-core", default-features = false }
 vector-lookup = { path = "../vector-lookup", features = ["test"] }
 vector-stream = { path = "../vector-stream" }
 vector-tap = { path = "../vector-tap" }
-vrl = { workspace = true, optional = true }
+vector-top = { path = "../vector-top", optional = true }
+vrl.workspace = true
 
 [features]
-api = ["vector-tap/api"]
+antithesis-disk-asserts = ["vector-buffers/antithesis-disk-asserts"]
 api-client = ["dep:vector-api-client"]
+arrow = ["codecs/arrow"]
+parquet = ["codecs/parquet"]
+api = ["vector-tap/api"]
+file-source = ["dep:file-source", "dep:file-source-common"]
 lua = ["vector-core/lua"]
-file-source = ["dep:file-source"]
-opentelemetry = ["dep:opentelemetry-proto"]
+typed-trace = ["vector-core/typed-trace", "opentelemetry-proto?/typed-trace", "codecs/typed-trace"]
+opentelemetry = ["dep:opentelemetry-proto", "codecs/opentelemetry"]
 prometheus = ["dep:prometheus-parser"]
 proptest = ["vector-lookup/proptest", "vrl/proptest"]
 syslog = ["codecs/syslog"]
-test = ["vector-core/test"]
-vrl = ["vector-core/vrl", "dep:vrl"]
+test = ["codecs/test", "vector-core/test"]
+tls-aws-lc = ["vector-core/tls-aws-lc"]
+tls-ring = ["vector-core/tls-ring"]

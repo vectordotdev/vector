@@ -2,8 +2,8 @@ use std::{
     collections::HashMap,
     num::NonZeroU64,
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc, Mutex, RwLock,
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -12,8 +12,10 @@ use futures::StreamExt;
 use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
 use tokio::time::interval;
-use vector_lib::configurable::configurable_component;
-use vector_lib::{finalization::BatchStatusReceiver, finalizer::UnorderedFinalizer};
+use vector_lib::{
+    configurable::configurable_component, finalization::BatchStatusReceiver,
+    finalizer::UnorderedFinalizer,
+};
 use warp::Rejection;
 
 use super::ApiError;
@@ -23,7 +25,7 @@ use crate::{event::BatchStatus, shutdown::ShutdownSignal};
 #[configurable_component]
 #[derive(Clone, Debug)]
 #[serde(default)]
-pub struct HecAcknowledgementsConfig {
+pub(super) struct HecAcknowledgementsConfig {
     /// Enables end-to-end acknowledgements.
     pub enabled: Option<bool>,
 
@@ -78,16 +80,7 @@ impl Default for HecAcknowledgementsConfig {
     }
 }
 
-impl From<bool> for HecAcknowledgementsConfig {
-    fn from(enabled: bool) -> Self {
-        Self {
-            enabled: Some(enabled),
-            ..Default::default()
-        }
-    }
-}
-
-pub struct IndexerAcknowledgement {
+pub(super) struct IndexerAcknowledgement {
     max_pending_acks: u64,
     max_pending_acks_per_channel: u64,
     max_number_of_ack_channels: u64,
@@ -97,14 +90,18 @@ pub struct IndexerAcknowledgement {
 }
 
 impl IndexerAcknowledgement {
-    pub fn new(config: HecAcknowledgementsConfig, shutdown: ShutdownSignal) -> Self {
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "Changing this source helper signature is deferred to keep the lint cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
+    )]
+    pub(super) fn new(config: HecAcknowledgementsConfig, shutdown: ShutdownSignal) -> Self {
         let channels: Arc<tokio::sync::Mutex<HashMap<String, Arc<Channel>>>> =
             Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let max_idle_time = u64::from(config.max_idle_time);
         let idle_task_channels = Arc::clone(&channels);
 
         if config.ack_idle_cleanup {
-            tokio::spawn(async move {
+            crate::spawn_in_current_span(async move {
                 let mut interval = interval(Duration::from_secs(max_idle_time));
                 loop {
                     interval.tick().await;
@@ -128,6 +125,10 @@ impl IndexerAcknowledgement {
         }
     }
 
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Preserve the existing numeric conversion semantics of this source. https://github.com/vectordotdev/vector/issues/23659"
+    )]
     /// Creates a channel with the specified id if it does not exist.
     async fn create_or_get_channel(&self, id: String) -> Result<Arc<Channel>, Rejection> {
         let mut channels = self.channels.lock().await;
@@ -149,7 +150,7 @@ impl IndexerAcknowledgement {
     }
 
     /// Gets the next available ack id from a specified channel, creating the channel if it does not exist
-    pub async fn get_ack_id_from_channel(
+    pub(super) async fn get_ack_id_from_channel(
         &self,
         channel_id: String,
         batch_rx: BatchStatusReceiver,
@@ -168,7 +169,7 @@ impl IndexerAcknowledgement {
     }
 
     /// Gets the requested ack id statuses from a specified channel, creating the channel if it does not exist
-    pub async fn get_acks_status_from_channel(
+    pub(super) async fn get_acks_status_from_channel(
         &self,
         channel_id: String,
         ack_ids: &[u64],
@@ -192,7 +193,7 @@ impl IndexerAcknowledgement {
     }
 }
 
-pub struct Channel {
+pub(super) struct Channel {
     last_used_timestamp: RwLock<Instant>,
     currently_available_ack_id: AtomicU64,
     ack_ids_status: Arc<Mutex<RoaringTreemap>>,
@@ -204,7 +205,7 @@ impl Channel {
         let ack_ids_status = Arc::new(Mutex::new(RoaringTreemap::new()));
         let finalizer_ack_ids_status = Arc::clone(&ack_ids_status);
         let (ack_event_finalizer, mut ack_stream) = UnorderedFinalizer::new(Some(shutdown));
-        tokio::spawn(async move {
+        crate::spawn_in_current_span(async move {
             while let Some((status, ack_id)) = ack_stream.next().await {
                 if status == BatchStatus::Delivered {
                     let mut ack_ids_status = finalizer_ack_ids_status.lock().unwrap();
@@ -269,12 +270,12 @@ impl Channel {
 }
 
 #[derive(Deserialize, Serialize, Debug)]
-pub struct HecAckStatusRequest {
+pub(super) struct HecAckStatusRequest {
     pub acks: Vec<u64>,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
-pub struct HecAckStatusResponse {
+pub(super) struct HecAckStatusResponse {
     pub acks: HashMap<u64, bool>,
 }
 
@@ -311,10 +312,12 @@ mod tests {
         }
         // Let the ack finalizer task run
         sleep(time::Duration::from_secs(1)).await;
-        assert!(channel
-            .get_acks_status(&expected_ack_ids)
-            .values()
-            .all(|&status| status == result));
+        assert!(
+            channel
+                .get_acks_status(&expected_ack_ids)
+                .values()
+                .all(|&status| status == result)
+        );
     }
 
     #[tokio::test]
@@ -330,15 +333,19 @@ mod tests {
         }
         // Let the ack finalizer task run
         sleep(time::Duration::from_secs(1)).await;
-        assert!(channel
-            .get_acks_status(&expected_ack_ids)
-            .values()
-            .all(|status| *status));
+        assert!(
+            channel
+                .get_acks_status(&expected_ack_ids)
+                .values()
+                .all(|status| *status)
+        );
         // Subsequent queries for the same ackId's should result in false
-        assert!(channel
-            .get_acks_status(&expected_ack_ids)
-            .values()
-            .all(|status| !*status));
+        assert!(
+            channel
+                .get_acks_status(&expected_ack_ids)
+                .values()
+                .all(|status| !*status)
+        );
     }
 
     #[tokio::test]
@@ -359,15 +366,19 @@ mod tests {
         // Let the ack finalizer task run
         sleep(time::Duration::from_secs(1)).await;
         // The first 10 pending ack ids are dropped
-        assert!(channel
-            .get_acks_status(&dropped_pending_ack_ids)
-            .values()
-            .all(|status| !*status));
+        assert!(
+            channel
+                .get_acks_status(&dropped_pending_ack_ids)
+                .values()
+                .all(|status| !*status)
+        );
         // The second 10 pending ack ids can be queried
-        assert!(channel
-            .get_acks_status(&expected_ack_ids)
-            .values()
-            .all(|status| *status));
+        assert!(
+            channel
+                .get_acks_status(&expected_ack_ids)
+                .values()
+                .all(|status| *status)
+        );
     }
 
     #[tokio::test]
@@ -399,18 +410,22 @@ mod tests {
             sleep(time::Duration::from_millis(100)).await;
         }
         sleep(time::Duration::from_secs(1)).await;
-        assert!(idx_ack
-            .get_acks_status_from_channel(channel.clone(), &dropped_pending_ack_ids)
-            .await
-            .unwrap()
-            .values()
-            .all(|status| !*status));
-        assert!(idx_ack
-            .get_acks_status_from_channel(channel, &expected_ack_ids)
-            .await
-            .unwrap()
-            .values()
-            .all(|status| *status));
+        assert!(
+            idx_ack
+                .get_acks_status_from_channel(channel.clone(), &dropped_pending_ack_ids)
+                .await
+                .unwrap()
+                .values()
+                .all(|status| !*status)
+        );
+        assert!(
+            idx_ack
+                .get_acks_status_from_channel(channel, &expected_ack_ids)
+                .await
+                .unwrap()
+                .values()
+                .all(|status| *status)
+        );
     }
 
     #[tokio::test]
@@ -431,10 +446,12 @@ mod tests {
             .unwrap();
 
         let (_tx, batch_rx) = BatchNotifier::new_with_receiver();
-        assert!(idx_ack
-            .get_ack_id_from_channel(channel.clone(), batch_rx)
-            .await
-            .is_err());
+        assert!(
+            idx_ack
+                .get_ack_id_from_channel(channel.clone(), batch_rx)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -455,12 +472,12 @@ mod tests {
             .await
             .unwrap();
 
-        let (_tx, batch_rx) = BatchNotifier::new_with_receiver();
+        let (batch_notifier, batch_rx) = BatchNotifier::new_with_receiver();
         let channel_one_ack_id = channel_one.get_ack_id(batch_rx);
-        drop(_tx);
-        let (_tx, batch_rx) = BatchNotifier::new_with_receiver();
+        drop(batch_notifier);
+        let (batch_notifier, batch_rx) = BatchNotifier::new_with_receiver();
         let channel_two_ack_id = channel_two.get_ack_id(batch_rx);
-        drop(_tx);
+        drop(batch_notifier);
 
         assert_eq!(0, channel_one_ack_id);
         assert_eq!(0, channel_two_ack_id);
@@ -481,10 +498,12 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(idx_ack
-            .create_or_get_channel(String::from("channel-id-2"))
-            .await
-            .is_err());
+        assert!(
+            idx_ack
+                .create_or_get_channel(String::from("channel-id-2"))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -504,10 +523,12 @@ mod tests {
             .unwrap();
         // Allow channel to expire and free up the max channel limit of 1
         sleep(time::Duration::from_secs(3)).await;
-        assert!(idx_ack
-            .create_or_get_channel(String::from("channel-id-2"))
-            .await
-            .is_ok());
+        assert!(
+            idx_ack
+                .create_or_get_channel(String::from("channel-id-2"))
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -534,11 +555,13 @@ mod tests {
             );
         }
         sleep(time::Duration::from_secs(2)).await;
-        assert!(idx_ack
-            .get_acks_status_from_channel(channel.clone(), &expected_ack_ids)
-            .await
-            .unwrap()
-            .values()
-            .all(|status| *status));
+        assert!(
+            idx_ack
+                .get_acks_status_from_channel(channel.clone(), &expected_ack_ids)
+                .await
+                .unwrap()
+                .values()
+                .all(|status| *status)
+        );
     }
 }

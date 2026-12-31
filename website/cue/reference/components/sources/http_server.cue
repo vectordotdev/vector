@@ -4,15 +4,13 @@ components: sources: http_server: {
 	_port: 80
 
 	title: "HTTP Server"
-	alias: "http"
 
 	classes: {
-		commonly_used: false
-		delivery:      "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["aggregator", "sidecar"]
-		development:   "stable"
-		egress_method: "batch"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "batch"
+		stateful:         false
 	}
 
 	features: {
@@ -32,7 +30,7 @@ components: sources: http_server: {
 						direction: "incoming"
 						port:      _port
 						protocols: ["http"]
-						ssl: "optional"
+						ssl:       "optional"
 					}
 				}
 			}
@@ -48,8 +46,7 @@ components: sources: http_server: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	installation: {
@@ -65,7 +62,7 @@ components: sources: http_server: {
 				fields: {
 					message: {
 						description:   "The raw line from the incoming payload."
-						relevant_when: "encoding == \"text\""
+						relevant_when: "decoding.codec == \"bytes\""
 						required:      true
 						type: string: {
 							examples: ["Hello world"]
@@ -92,9 +89,8 @@ components: sources: http_server: {
 				description: "An individual line from an `application/json` request"
 				fields: {
 					"*": {
-						common:        false
 						description:   "Any field contained in your JSON payload"
-						relevant_when: "encoding != \"text\""
+						relevant_when: "decoding.codec != \"bytes\""
 						required:      false
 						type: "*": {}
 					}
@@ -110,10 +106,10 @@ components: sources: http_server: {
 			}
 		}
 		metrics: "": {
-			description: "The input `metric` event."
+			description: "Metric events that may be emitted by this source."
 		}
 		traces: "": {
-			description: "The input `trace` event."
+			description: "Trace events that may be emitted by this source."
 		}
 	}
 
@@ -125,18 +121,23 @@ components: sources: http_server: {
 			title:       "text/plain"
 
 			configuration: {
-				address:  "0.0.0.0:\(_port)"
-				encoding: "text"
+				address: "0.0.0.0:\(_port)"
+				decoding: {
+					codec: "bytes"
+				}
+				framing: {
+					method: "newline_delimited"
+				}
 				headers: ["User-Agent"]
 			}
 			input: """
 				```http
-				POST \( _path ) HTTP/1.1
+				POST \(_path) HTTP/1.1
 				Content-Type: text/plain
-				User-Agent: \( _user_agent )
-				X-Forwarded-For: \( _values.local_host )
+				User-Agent: \(_user_agent)
+				X-Forwarded-For: \(_values.local_host)
 
-				\( _line )
+				\(_line)
 				```
 				"""
 			output: [{
@@ -158,19 +159,24 @@ components: sources: http_server: {
 			title:       "application/json"
 
 			configuration: {
-				address:  "0.0.0.0:\(_port)"
-				encoding: "json"
-				headers: ["User-Agent"]
+				address: "0.0.0.0:\(_port)"
+				decoding: {
+					codec: "json"
+				}
+				framing: {
+					method: "bytes"
+				}
+				headers:  ["User-Agent"]
 				_path:    _path
 				path_key: _path_key
 			}
 			input: """
 				```http
-				POST \( _path ) HTTP/1.1
+				POST \(_path) HTTP/1.1
 				Content-Type: application/json
-				User-Agent: \( _user_agent )
-				X-Forwarded-For: \( _values.local_host )
-				\( _line )
+				User-Agent: \(_user_agent)
+				X-Forwarded-For: \(_values.local_host)
+				\(_line)
 				```
 				"""
 			output: [{
@@ -193,6 +199,37 @@ components: sources: http_server: {
 	}
 
 	how_it_works: {
+		cors: {
+			title: "Cross-origin requests"
+			body: """
+				To receive events directly from a browser on another origin, configure `cors`:
+
+				```yaml
+				sources:
+				  browser:
+				    type: http_server
+				    address: 0.0.0.0:8080
+				    cors:
+				      allowed_origins: ["https://app.example.com"]
+				      allowed_headers: ["Authorization"]
+				      max_age_secs: 3600
+				```
+
+				CORS is disabled when this block is omitted. Origins are matched exactly, including
+				the scheme and port, without a trailing slash. Use `["*"]` to permit any origin;
+				subdomain wildcards are not supported. An empty list rejects every cross-origin request.
+				`Content-Type` and `Content-Encoding` are always allowed. The permitted request method
+				is the configured `method`.
+
+				Preflight `OPTIONS` requests are answered before authentication or body decoding and
+				do not generate events. Disallowed origins receive HTTP 403. Allowed origins receive
+				CORS headers on both successful and error responses. Requests without an `Origin`
+				header retain normal ingestion behavior.
+
+				CORS does not authenticate senders. Use authentication and TLS as appropriate.
+				Credentialed browser requests (such as requests with cookies) are not supported.
+				"""
+		}
 		decompression: {
 			title: "Decompression"
 			body: """

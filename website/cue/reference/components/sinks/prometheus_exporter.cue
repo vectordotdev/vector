@@ -4,15 +4,13 @@ components: sinks: prometheus_exporter: {
 	_port: 9598
 
 	title: "Prometheus Exporter"
-	alias: "prometheus"
 
 	classes: {
-		commonly_used: true
-		delivery:      "best_effort"
-		development:   "stable"
-		egress_method: "expose"
+		delivery:          "best_effort"
+		development:       "stable"
+		egress_method:     "expose"
 		service_providers: []
-		stateful: true
+		stateful:          true
 	}
 
 	features: {
@@ -38,7 +36,7 @@ components: sinks: prometheus_exporter: {
 						direction: "incoming"
 						port:      _port
 						protocols: ["http"]
-						ssl: "disabled"
+						ssl:       "disabled"
 					}
 				}
 			}
@@ -55,7 +53,6 @@ components: sinks: prometheus_exporter: {
 				to protect against this.
 				""",
 		]
-		notices: []
 	}
 
 	configuration: generated.components.sinks.prometheus_exporter.configuration
@@ -100,11 +97,11 @@ components: sinks: prometheus_exporter: {
 				"""
 		},
 		{
-			_host:      _values.local_host
-			_name:      "memory_rss"
-			_namespace: "app"
-			_value:     1.5
-			title:      "Gauge"
+			_host:         _values.local_host
+			_name:         "memory_rss"
+			_namespace:    "app"
+			_value:        1.5
+			title:         "Gauge"
 			configuration: {}
 			input: metric: {
 				kind:      "absolute"
@@ -124,9 +121,9 @@ components: sinks: prometheus_exporter: {
 				"""
 		},
 		{
-			_host: _values.local_host
-			_name: "response_time_s"
-			title: "Histogram"
+			_host:         _values.local_host
+			_name:         "response_time_s"
+			title:         "Histogram"
 			configuration: {}
 			input: metric: {
 				kind: "absolute"
@@ -236,9 +233,9 @@ components: sinks: prometheus_exporter: {
 				"""
 		},
 		{
-			_host: _values.local_host
-			_name: "requests"
-			title: "Summary"
+			_host:         _values.local_host
+			_name:         "requests"
+			title:         "Summary"
 			configuration: {}
 			input: metric: {
 				name: _name
@@ -271,7 +268,7 @@ components: sinks: prometheus_exporter: {
 	how_it_works: {
 		histogram_buckets: {
 			title: "Histogram Buckets"
-			body:  """
+			body: """
 				Choosing the appropriate buckets for Prometheus histograms is a complicated point of
 				discussion. The [Histograms and Summaries Prometheus guide](\(urls.prometheus_histograms_guide))
 				provides a good overview of histograms, buckets, summaries, and how you should think

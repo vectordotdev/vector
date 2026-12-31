@@ -1,40 +1,53 @@
-use std::{convert::TryInto, io::ErrorKind};
+use std::{convert::TryInto, sync::Arc};
 
 use async_compression::tokio::bufread;
+use aws_sdk_s3::types::RequestPayer;
 use aws_smithy_types::byte_stream::ByteStream;
-use futures::{stream, stream::StreamExt, TryStreamExt};
+use futures::{TryStreamExt, stream, stream::StreamExt};
 use snafu::Snafu;
 use tokio_util::io::StreamReader;
-use vector_lib::codecs::decoding::{
-    DeserializerConfig, FramingConfig, NewlineDelimitedDecoderOptions,
+use vector_common::compression::gzip_multiple_decoder;
+use vector_lib::{
+    codecs::{
+        NewlineDelimitedDecoderConfig,
+        decoding::{
+            DeserializerConfig, FramingConfig, NewlineDelimitedDecoderOptions, OversizedAction,
+        },
+    },
+    config::{LegacyKey, LogNamespace},
+    configurable::configurable_component,
+    lookup::owned_value_path,
 };
-use vector_lib::codecs::NewlineDelimitedDecoderConfig;
-use vector_lib::config::{LegacyKey, LogNamespace};
-use vector_lib::configurable::configurable_component;
-use vector_lib::lookup::owned_value_path;
-use vrl::value::{kind::Collection, Kind};
+use vrl::value::{Kind, kind::Collection};
 
 use super::util::MultilineConfig;
-use crate::codecs::DecodingConfig;
 use crate::{
-    aws::{auth::AwsAuthentication, create_client, create_client_and_region, RegionOrEndpoint},
+    aws::{RegionOrEndpoint, auth::AwsAuthentication, create_client, create_client_and_region},
+    codecs::DecodingConfig,
     common::{s3::S3ClientBuilder, sqs::SqsClientBuilder},
-    config::{
-        ProxyConfig, SourceAcknowledgementsConfig, SourceConfig, SourceContext, SourceOutput,
-    },
+    config::{ProxyConfig, SourceConfig, SourceContext, SourceOutput},
     line_agg,
-    serde::{bool_or_struct, default_decoding},
+    serde::default_decoding,
     tls::TlsConfig,
 };
 
+mod notification;
 pub mod sqs;
+
+pub use notification::{
+    NotificationBatch, NotificationBatches, NotificationParser, S3ObjectReference,
+};
+
+pub(super) const BUCKET: &str = "bucket";
+pub(super) const OBJECT: &str = "object";
+pub(super) const REGION: &str = "region";
+pub(super) const TIMESTAMP: &str = "timestamp";
+pub(super) const METADATA: &str = "metadata";
 
 /// Compression scheme for objects retrieved from S3.
 #[configurable_component]
-#[configurable(metadata(docs::advanced))]
-#[derive(Clone, Copy, Debug, Derivative, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-#[derivative(Default)]
 pub enum Compression {
     /// Automatically attempt to determine the compression scheme.
     ///
@@ -42,7 +55,7 @@ pub enum Compression {
     /// `Content-Type` metadata, as well as the key suffix (for example, `.gz`).
     ///
     /// It is set to `none` if the compression scheme cannot be determined.
-    #[derivative(Default)]
+    #[default]
     Auto,
 
     /// Uncompressed.
@@ -55,16 +68,32 @@ pub enum Compression {
     Zstd,
 }
 
+/// Payer for requests to Amazon S3.
+#[configurable_component]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum S3RequestPayer {
+    /// The requester accepts the S3 request and data transfer charges.
+    Requester,
+}
+
+impl From<S3RequestPayer> for RequestPayer {
+    fn from(request_payer: S3RequestPayer) -> Self {
+        match request_payer {
+            S3RequestPayer::Requester => Self::Requester,
+        }
+    }
+}
+
 /// Strategies for consuming objects from AWS S3.
 #[configurable_component]
-#[derive(Clone, Copy, Debug, Derivative)]
+#[derive(Clone, Copy, Debug, Default)]
 #[serde(rename_all = "lowercase")]
-#[derivative(Default)]
 enum Strategy {
     /// Consumes objects by processing bucket notification events sent to an [AWS SQS queue][aws_sqs].
     ///
     /// [aws_sqs]: https://aws.amazon.com/sqs/
-    #[derivative(Default)]
+    #[default]
     Sqs,
 }
 
@@ -99,21 +128,14 @@ pub struct AwsS3Config {
     #[configurable(metadata(docs::hidden))]
     assume_role: Option<String>,
 
-    #[configurable(derived)]
     #[serde(default)]
     auth: AwsAuthentication,
 
     /// Multiline aggregation configuration.
     ///
     /// If not specified, multiline aggregation is disabled.
-    #[configurable(derived)]
     multiline: Option<MultilineConfig>,
 
-    #[configurable(derived)]
-    #[serde(default, deserialize_with = "bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
-
-    #[configurable(derived)]
     tls_options: Option<TlsConfig>,
 
     /// The namespace to use for logs. This overrides the global setting.
@@ -121,15 +143,24 @@ pub struct AwsS3Config {
     #[serde(default)]
     log_namespace: Option<bool>,
 
-    #[configurable(derived)]
     #[serde(default = "default_framing")]
     #[derivative(Default(value = "default_framing()"))]
     pub framing: FramingConfig,
 
-    #[configurable(derived)]
     #[serde(default = "default_decoding")]
     #[derivative(Default(value = "default_decoding()"))]
     pub decoding: DeserializerConfig,
+
+    /// Enables retrieving objects from [S3 Requester Pays buckets][requester_pays].
+    ///
+    /// Set this to `requester` to acknowledge that the AWS account associated with Vector's
+    /// configured credentials accepts the request and data transfer charges.
+    ///
+    /// When unset, Vector does not specify a request payer.
+    ///
+    /// [requester_pays]: https://docs.aws.amazon.com/AmazonS3/latest/userguide/RequesterPaysBuckets.html
+    #[configurable(metadata(docs::advanced))]
+    request_payer: Option<S3RequestPayer>,
 
     /// Specifies which addressing style to use.
     ///
@@ -142,7 +173,10 @@ pub struct AwsS3Config {
 const fn default_framing() -> FramingConfig {
     // This is used for backwards compatibility. It used to be the only (hardcoded) option.
     FramingConfig::NewlineDelimited(NewlineDelimitedDecoderConfig {
-        newline_delimited: NewlineDelimitedDecoderOptions { max_length: None },
+        newline_delimited: NewlineDelimitedDecoderOptions {
+            max_length: None,
+            oversized_action: OversizedAction::Drop,
+        },
     })
 }
 
@@ -156,21 +190,7 @@ impl_generate_config_from_default!(AwsS3Config);
 #[typetag::serde(name = "aws_s3")]
 impl SourceConfig for AwsS3Config {
     async fn build(&self, cx: SourceContext) -> crate::Result<super::Source> {
-        let log_namespace = cx.log_namespace(self.log_namespace);
-
-        let multiline_config: Option<line_agg::Config> = self
-            .multiline
-            .as_ref()
-            .map(|config| config.try_into())
-            .transpose()?;
-
-        match self.strategy {
-            Strategy::Sqs => Ok(Box::pin(
-                self.create_sqs_ingestor(multiline_config, &cx.proxy, log_namespace)
-                    .await?
-                    .run(cx, self.acknowledgements, log_namespace),
-            )),
-        }
+        Box::pin(self.build_source(cx, None)).await
     }
 
     fn outputs(&self, global_log_namespace: LogNamespace) -> Vec<SourceOutput> {
@@ -180,38 +200,38 @@ impl SourceConfig for AwsS3Config {
             .schema_definition(log_namespace)
             .with_source_metadata(
                 Self::NAME,
-                Some(LegacyKey::Overwrite(owned_value_path!("bucket"))),
-                &owned_value_path!("bucket"),
+                Some(LegacyKey::Overwrite(owned_value_path!(BUCKET))),
+                &owned_value_path!(BUCKET),
                 Kind::bytes(),
                 None,
             )
             .with_source_metadata(
                 Self::NAME,
-                Some(LegacyKey::Overwrite(owned_value_path!("object"))),
-                &owned_value_path!("object"),
+                Some(LegacyKey::Overwrite(owned_value_path!(OBJECT))),
+                &owned_value_path!(OBJECT),
                 Kind::bytes(),
                 None,
             )
             .with_source_metadata(
                 Self::NAME,
-                Some(LegacyKey::Overwrite(owned_value_path!("region"))),
-                &owned_value_path!("region"),
+                Some(LegacyKey::Overwrite(owned_value_path!(REGION))),
+                &owned_value_path!(REGION),
                 Kind::bytes(),
                 None,
             )
             .with_source_metadata(
                 Self::NAME,
                 None,
-                &owned_value_path!("timestamp"),
+                &owned_value_path!(TIMESTAMP),
                 Kind::timestamp(),
-                Some("timestamp"),
+                Some(TIMESTAMP),
             )
             .with_standard_vector_source_metadata()
             // for metadata that is added to the events dynamically from the metadata
             .with_source_metadata(
                 Self::NAME,
                 None,
-                &owned_value_path!("metadata"),
+                &owned_value_path!(METADATA),
                 Kind::object(Collection::empty().with_unknown(Kind::bytes())).or_undefined(),
                 None,
             );
@@ -233,6 +253,47 @@ impl SourceConfig for AwsS3Config {
 }
 
 impl AwsS3Config {
+    /// Build the S3 source with a custom notification parser.
+    ///
+    /// Only notification parsing and the `source_type` stamped on events change.
+    /// Downloads, SQS handling, output schemas, and other `aws_s3` metadata stay the same.
+    ///
+    /// # Errors
+    /// Returns an error if configuration is invalid or AWS client setup fails.
+    pub async fn build_with_notification_parser(
+        &self,
+        cx: SourceContext,
+        parser: Arc<dyn NotificationParser>,
+        source_type: &'static str,
+    ) -> crate::Result<super::Source> {
+        Box::pin(self.build_source(cx, Some((parser, source_type)))).await
+    }
+
+    async fn build_source(
+        &self,
+        cx: SourceContext,
+        parser: Option<(Arc<dyn NotificationParser>, &'static str)>,
+    ) -> crate::Result<super::Source> {
+        let log_namespace = cx.log_namespace(self.log_namespace);
+        let multiline_config = self.multiline.as_ref().map(TryInto::try_into).transpose()?;
+        match self.strategy {
+            Strategy::Sqs => {
+                let ingestor = self
+                    .create_sqs_ingestor(multiline_config, &cx.proxy, log_namespace)
+                    .await?;
+                let ingestor = match parser {
+                    Some((parser, source_type)) => {
+                        ingestor.with_notification_parser(parser, source_type)
+                    }
+                    None => ingestor,
+                };
+                Ok(crate::sources::opaque_source(
+                    ingestor.run(cx, log_namespace),
+                ))
+            }
+        }
+    }
+
     async fn create_sqs_ingestor(
         &self,
         multiline: Option<line_agg::Config>,
@@ -261,11 +322,14 @@ impl AwsS3Config {
 
         match self.sqs {
             Some(ref sqs) => {
+                // Use SQS-specific auth if provided, otherwise fall back to main auth
+                let sqs_auth = sqs.auth.as_ref().unwrap_or(&self.auth);
+
                 let (sqs_client, region) = create_client_and_region::<SqsClientBuilder>(
                     &SqsClientBuilder {},
-                    &self.auth,
+                    sqs_auth,
                     region.clone(),
-                    endpoint,
+                    sqs.endpoint_or(endpoint),
                     proxy,
                     sqs.tls_options.as_ref(),
                     sqs.timeout.as_ref(),
@@ -277,11 +341,13 @@ impl AwsS3Config {
                     sqs_client,
                     s3_client,
                     sqs.clone(),
-                    self.compression,
+                    sqs::S3Options {
+                        compression: self.compression,
+                        request_payer: self.request_payer,
+                    },
                     multiline,
                     decoder,
-                )
-                .await?;
+                )?;
 
                 Ok(ingestor)
             }
@@ -304,9 +370,9 @@ async fn s3_object_decoder(
     content_type: Option<&str>,
     mut body: ByteStream,
 ) -> Box<dyn tokio::io::AsyncRead + Send + Unpin> {
-    let first = if let Some(first) = body.next().await {
-        first
-    } else {
+    use Compression::{Auto, Gzip, None, Zstd};
+
+    let Some(first) = body.next().await else {
         return Box::new(tokio::io::empty());
     };
 
@@ -317,7 +383,7 @@ async fn s3_object_decoder(
                     yield next;
                 }
             }))
-            .map_err(|e| std::io::Error::new(ErrorKind::Other, e)),
+            .map_err(std::io::Error::other),
     ));
 
     let compression = match compression {
@@ -325,15 +391,10 @@ async fn s3_object_decoder(
         _ => compression,
     };
 
-    use Compression::*;
     match compression {
         Auto => unreachable!(), // is mapped above
         None => Box::new(r),
-        Gzip => Box::new({
-            let mut decoder = bufread::GzipDecoder::new(r);
-            decoder.multiple_members(true);
-            decoder
-        }),
+        Gzip => Box::new(gzip_multiple_decoder(r)),
         Zstd => Box::new({
             let mut decoder = bufread::ZstdDecoder::new(r);
             decoder.multiple_members(true);
@@ -376,11 +437,12 @@ fn content_type_to_compression(content_type: &str) -> Option<Compression> {
 }
 
 fn object_key_to_compression(key: &str) -> Option<Compression> {
+    use Compression::{Gzip, Zstd};
+
     let extension = std::path::Path::new(key)
         .extension()
         .and_then(std::ffi::OsStr::to_str);
 
-    use Compression::*;
     extension.and_then(|extension| match extension {
         "gz" => Some(Gzip),
         "zst" => Some(Zstd),
@@ -393,6 +455,25 @@ mod test {
     use tokio::io::AsyncReadExt;
 
     use super::*;
+
+    #[test]
+    fn request_payer_config() {
+        let config: AwsS3Config = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(config.request_payer, None);
+
+        let config: AwsS3Config = serde_yaml::from_str("request_payer: requester").unwrap();
+        assert_eq!(config.request_payer, Some(S3RequestPayer::Requester));
+
+        assert!(serde_yaml::from_str::<AwsS3Config>("request_payer: bucket_owner").is_err());
+    }
+
+    #[test]
+    fn request_payer_converts_to_aws_sdk_type() {
+        assert_eq!(
+            RequestPayer::from(S3RequestPayer::Requester),
+            RequestPayer::Requester
+        );
+    }
 
     #[test]
     fn determine_compression() {
@@ -414,10 +495,7 @@ mod test {
             assert_eq!(
                 super::determine_compression(content_encoding, content_type, key),
                 expected,
-                "key={:?} content_encoding={:?} content_type={:?}",
-                key,
-                content_encoding,
-                content_type,
+                "key={key:?} content_encoding={content_encoding:?} content_type={content_type:?}",
             );
         }
     }
@@ -439,7 +517,7 @@ mod test {
         .await
         .unwrap();
 
-        assert!(data.is_empty());
+        assert_eq!(data, [] as [u8; 0]);
     }
 }
 
@@ -456,29 +534,31 @@ mod integration_tests {
     };
 
     use aws_sdk_s3::Client as S3Client;
-    use aws_sdk_sqs::{types::QueueAttributeName, Client as SqsClient};
+    use aws_sdk_sqs::{Client as SqsClient, types::QueueAttributeName};
     use similar_asserts::assert_eq;
-    use vector_lib::codecs::{decoding::DeserializerConfig, JsonDeserializerConfig};
-    use vector_lib::lookup::path;
+    use vector_lib::{
+        codecs::{JsonDeserializerConfig, decoding::DeserializerConfig},
+        lookup::path,
+    };
     use vrl::value::Value;
 
     use super::*;
     use crate::{
-        aws::{create_client, AwsAuthentication, RegionOrEndpoint},
+        SourceSender,
+        aws::{AwsAuthentication, RegionOrEndpoint, create_client},
         common::sqs::SqsClientBuilder,
         config::{ProxyConfig, SourceConfig, SourceContext},
         event::EventStatus::{self, *},
         line_agg,
         sources::{
-            aws_s3::{sqs::S3Event, S3ClientBuilder},
+            aws_s3::{S3ClientBuilder, sqs::S3Event},
             util::MultilineConfig,
         },
         test_util::{
             collect_n,
-            components::{assert_source_compliance, SOURCE_TAGS},
+            components::{SOURCE_TAGS, assert_source_compliance},
             lines_from_gzip_file, random_lines, trace_init,
         },
-        SourceSender,
     };
 
     fn lines_from_plaintext<P: AsRef<Path>>(path: P) -> Vec<String> {
@@ -492,7 +572,7 @@ mod integration_tests {
 
         let logs: Vec<String> = random_lines(100).take(10).collect();
 
-        test_event(
+        Box::pin(test_event(
             None,
             None,
             None,
@@ -503,7 +583,7 @@ mod integration_tests {
             false,
             DeserializerConfig::Bytes,
             None,
-        )
+        ))
         .await;
     }
 
@@ -517,11 +597,11 @@ mod integration_tests {
             .iter()
             .map(|msg| {
                 // convert to JSON object
-                format!(r#"{{"message": "{}"}}"#, msg)
+                format!(r#"{{"message": "{msg}"}}"#)
             })
             .collect();
 
-        test_event(
+        Box::pin(test_event(
             None,
             None,
             None,
@@ -532,7 +612,7 @@ mod integration_tests {
             false,
             DeserializerConfig::Json(JsonDeserializerConfig::default()),
             None,
-        )
+        ))
         .await;
     }
 
@@ -542,7 +622,7 @@ mod integration_tests {
 
         let logs: Vec<String> = random_lines(100).take(10).collect();
 
-        test_event(
+        Box::pin(test_event(
             None,
             None,
             None,
@@ -553,7 +633,7 @@ mod integration_tests {
             true,
             DeserializerConfig::Bytes,
             None,
-        )
+        ))
         .await;
     }
 
@@ -564,7 +644,7 @@ mod integration_tests {
         let key = "key with spaces".to_string();
         let logs: Vec<String> = random_lines(100).take(10).collect();
 
-        test_event(
+        Box::pin(test_event(
             Some(key),
             None,
             None,
@@ -575,7 +655,7 @@ mod integration_tests {
             false,
             DeserializerConfig::Bytes,
             None,
-        )
+        ))
         .await;
     }
 
@@ -586,7 +666,7 @@ mod integration_tests {
         let key = format!("special:{}", uuid::Uuid::new_v4());
         let logs: Vec<String> = random_lines(100).take(10).collect();
 
-        test_event(
+        Box::pin(test_event(
             Some(key),
             None,
             None,
@@ -597,7 +677,7 @@ mod integration_tests {
             false,
             DeserializerConfig::Bytes,
             None,
-        )
+        ))
         .await;
     }
 
@@ -616,7 +696,7 @@ mod integration_tests {
         let mut buffer = Vec::new();
         gz.read_to_end(&mut buffer).unwrap();
 
-        test_event(
+        Box::pin(test_event(
             None,
             Some("gzip"),
             None,
@@ -627,7 +707,7 @@ mod integration_tests {
             false,
             DeserializerConfig::Bytes,
             None,
-        )
+        ))
         .await;
     }
 
@@ -647,7 +727,7 @@ mod integration_tests {
             data
         };
 
-        test_event(
+        Box::pin(test_event(
             None,
             Some("gzip"),
             None,
@@ -658,7 +738,7 @@ mod integration_tests {
             false,
             DeserializerConfig::Bytes,
             None,
-        )
+        ))
         .await;
     }
 
@@ -678,7 +758,7 @@ mod integration_tests {
             data
         };
 
-        test_event(
+        Box::pin(test_event(
             None,
             Some("zstd"),
             None,
@@ -689,7 +769,7 @@ mod integration_tests {
             false,
             DeserializerConfig::Bytes,
             None,
-        )
+        ))
         .await;
     }
 
@@ -702,7 +782,7 @@ mod integration_tests {
             .map(ToOwned::to_owned)
             .collect();
 
-        test_event(
+        Box::pin(test_event(
             None,
             None,
             None,
@@ -710,7 +790,7 @@ mod integration_tests {
                 start_pattern: "abc".to_owned(),
                 mode: line_agg::Mode::HaltWith,
                 condition_pattern: "geh".to_owned(),
-                timeout_ms: Duration::from_millis(1000),
+                timeout_ms: Duration::from_secs(1),
             }),
             logs.join("\n").into_bytes(),
             vec!["abc\ndef\ngeh".to_owned()],
@@ -718,20 +798,20 @@ mod integration_tests {
             false,
             DeserializerConfig::Bytes,
             None,
-        )
+        ))
         .await;
     }
 
     // TODO: re-enable this after figuring out why it is so flakey in CI
     //       https://github.com/vectordotdev/vector/issues/17456
-    #[ignore]
+    #[ignore = "Flaky in CI; see https://github.com/vectordotdev/vector/issues/17456"]
     #[tokio::test]
     async fn handles_errored_status() {
         trace_init();
 
         let logs: Vec<String> = random_lines(100).take(10).collect();
 
-        test_event(
+        Box::pin(test_event(
             None,
             None,
             None,
@@ -742,7 +822,7 @@ mod integration_tests {
             false,
             DeserializerConfig::Bytes,
             None,
-        )
+        ))
         .await;
     }
 
@@ -752,7 +832,7 @@ mod integration_tests {
 
         let logs: Vec<String> = random_lines(100).take(10).collect();
 
-        test_event(
+        Box::pin(test_event(
             None,
             None,
             None,
@@ -763,7 +843,7 @@ mod integration_tests {
             false,
             DeserializerConfig::Bytes,
             None,
-        )
+        ))
         .await;
     }
 
@@ -776,7 +856,7 @@ mod integration_tests {
         let mut custom_options: HashMap<String, Box<dyn Any>> = HashMap::new();
         custom_options.insert("delete_failed_message".to_string(), Box::new(false));
 
-        test_event(
+        Box::pin(test_event(
             None,
             None,
             None,
@@ -787,6 +867,97 @@ mod integration_tests {
             false,
             DeserializerConfig::Bytes,
             Some(custom_options),
+        ))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn s3_process_message_different_sqs_auth() {
+        trace_init();
+
+        let logs: Vec<String> = random_lines(100).take(10).collect();
+
+        let s3 = s3_client().await;
+        let sqs = sqs_client().await;
+        let queue = create_queue(&sqs).await;
+        let bucket = create_bucket(&s3).await;
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let mut config = config(&queue, None, false, DeserializerConfig::Bytes);
+
+        // Use distinct least-privilege profiles provisioned by the AWS Emulator entrypoint:
+        // `s3-only` can read from S3 but is denied SQS, and `sqs-only` can poll/delete from SQS
+        // but is denied S3. Both must be honored for the source to deliver events.
+        let credentials_file = std::env::var("AWS_SHARED_CREDENTIALS_FILE")
+            .expect("AWS_SHARED_CREDENTIALS_FILE must be set");
+        config.auth = AwsAuthentication::File {
+            credentials_file: credentials_file.clone(),
+            profile: "s3-only".to_string(),
+            region: None,
+        };
+        config.sqs.as_mut().unwrap().auth = Some(AwsAuthentication::File {
+            credentials_file,
+            profile: "sqs-only".to_string(),
+            region: None,
+        });
+
+        let key = uuid::Uuid::new_v4().to_string();
+        let payload = logs.join("\n").into_bytes();
+
+        s3.put_object()
+            .bucket(bucket.clone())
+            .key(key.clone())
+            .body(ByteStream::from(payload))
+            .send()
+            .await
+            .expect("Could not put payload");
+
+        let mut s3_event: S3Event = serde_json::from_str(
+            r#"{"Records":[{"eventVersion":"2.1","eventSource":"aws:s3","awsRegion":"us-east-1","eventTime":"2022-03-24T19:43:00.548Z","eventName":"ObjectCreated:Put","userIdentity":{"principalId":"AWS:ARNOTAREALIDD4:user.name"},"requestParameters":{"sourceIPAddress":"136.56.73.213"},"responseElements":{"x-amz-request-id":"ZX6X98Q6NM9NQTP3","x-amz-id-2":"ESLLtyT4N5cAPW+C9EXwtaeEWz6nq7eCA6txjZKlG2Q7xp2nHXQI69Od2B0PiYIbhUiX26NrpIQPV0lLI6js3nVNmYo2SWBs"},"s3":{"s3SchemaVersion":"1.0","configurationId":"asdfasdf","bucket":{"name":"bucket-name","ownerIdentity":{"principalId":"A3PEG170DF9VNQ"},"arn":"arn:aws:s3:::nfox-testing-vector"},"object":{"key":"test-log.txt","size":33,"eTag":"c981ce6672c4251048b0b834e334007f","sequencer":"00623CC9C47AB5634C"}}}]}"#,
+        )
+        .unwrap();
+
+        s3_event.records[0].s3.bucket.name.clone_from(&bucket);
+        s3_event.records[0].s3.object.key.clone_from(&key);
+
+        sqs.send_message()
+            .queue_url(queue.clone())
+            .message_body(serde_json::to_string(&s3_event).unwrap())
+            .send()
+            .await
+            .unwrap();
+
+        let (tx, rx) = SourceSender::new_test_finalize(Delivered);
+        let cx = SourceContext::new_test(tx, None);
+        let source = config.build(cx).await.unwrap();
+        tokio::spawn(async move { source.await.unwrap() });
+
+        let events = collect_n(rx, logs.len()).await;
+        assert_eq!(logs.len(), events.len());
+
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(count_messages(&sqs, &queue, 0).await, 0);
+    }
+
+    #[tokio::test]
+    async fn s3_process_message_without_sqs_auth_uses_default() {
+        trace_init();
+
+        let logs: Vec<String> = random_lines(100).take(10).collect();
+
+        // Test backwards compatibility - config without sqs.auth should work
+        test_event(
+            None,
+            None,
+            None,
+            None,
+            logs.join("\n").into_bytes(),
+            logs,
+            Delivered,
+            false,
+            DeserializerConfig::Bytes,
+            None,
         )
         .await;
     }
@@ -814,7 +985,6 @@ mod integration_tests {
                 client_concurrency: None,
                 ..Default::default()
             }),
-            acknowledgements: true.into(),
             log_namespace: Some(log_namespace),
             decoding,
             ..Default::default()
@@ -822,6 +992,10 @@ mod integration_tests {
     }
 
     // puts an object and asserts that the logs it gets back match
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Splitting this fixture is deferred to keep the lint cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
+    )]
     #[allow(clippy::too_many_arguments)]
     async fn test_event(
         key: Option<String>,
@@ -835,7 +1009,7 @@ mod integration_tests {
         decoding: DeserializerConfig,
         custom_options: Option<HashMap<String, Box<dyn Any>>>,
     ) {
-        assert_source_compliance(&SOURCE_TAGS, async move {
+        Box::pin(assert_source_compliance(&SOURCE_TAGS, async move {
             let key = key.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
             let s3 = s3_client().await;
@@ -861,8 +1035,8 @@ mod integration_tests {
                 .bucket(bucket.clone())
                 .key(key.clone())
                 .body(ByteStream::from(payload))
-                .set_content_type(content_type.map(|t| t.to_owned()))
-                .set_content_encoding(content_encoding.map(|t| t.to_owned()))
+                .set_content_type(content_type.map(ToOwned::to_owned))
+                .set_content_encoding(content_encoding.map(ToOwned::to_owned))
                 .send()
                 .await
                 .expect("Could not put object");
@@ -917,7 +1091,7 @@ mod integration_tests {
             s3_event.records[0].s3.object.key.clone_from(&key);
 
             // send SQS message (this is usually sent by S3 itself when an object is uploaded)
-            // This does not automatically work with localstack and the AWS SDK, so this is done manually
+            // The test doesn't configure bucket notifications, so this is done manually
             let _send_message_output = sqs_client
                 .send_message()
                 .queue_url(queue.clone())
@@ -927,7 +1101,8 @@ mod integration_tests {
                 .unwrap();
 
             let (tx, rx) = SourceSender::new_test_finalize(status);
-            let cx = SourceContext::new_test(tx, None);
+            let mut cx = SourceContext::new_test(tx, None);
+            cx.acknowledgements = true;
             let namespace = cx.log_namespace(Some(log_namespace));
             let source = config.build(cx).await.unwrap();
             tokio::spawn(async move { source.await.unwrap() });
@@ -949,9 +1124,9 @@ mod integration_tests {
                 } else {
                     assert_eq!(log["message"], message.into());
                 }
-                assert_eq!(namespace.get_source_metadata(AwsS3Config::NAME, log, path!("bucket"), path!("bucket")).unwrap(), &bucket.clone().into());
-                assert_eq!(namespace.get_source_metadata(AwsS3Config::NAME, log, path!("object"), path!("object")).unwrap(), &key.clone().into());
-                assert_eq!(namespace.get_source_metadata(AwsS3Config::NAME, log, path!("region"), path!("region")).unwrap(), &"us-east-1".into());
+                assert_eq!(namespace.get_source_metadata(AwsS3Config::NAME, log, path!(BUCKET), path!(BUCKET)).unwrap(), &bucket.clone().into());
+                assert_eq!(namespace.get_source_metadata(AwsS3Config::NAME, log, path!(OBJECT), path!(OBJECT)).unwrap(), &key.clone().into());
+                assert_eq!(namespace.get_source_metadata(AwsS3Config::NAME, log, path!(REGION), path!(REGION)).unwrap(), &"us-east-1".into());
             }
 
             // Unfortunately we need a fairly large sleep here to ensure that the source has actually managed to delete the SQS message.
@@ -970,8 +1145,8 @@ mod integration_tests {
                 _ => {
                     assert_eq!(count_messages(&sqs, &queue, 0).await, 0);
                 }
-            };
-        }).await;
+            }
+        })).await;
     }
 
     /// creates a new SQS queue
@@ -1002,10 +1177,7 @@ mod integration_tests {
             .await
             .unwrap();
 
-        sqs_result
-            .messages
-            .map(|messages| messages.len())
-            .unwrap_or(0)
+        sqs_result.messages.map_or(0, |messages| messages.len())
     }
 
     /// creates a new S3 bucket

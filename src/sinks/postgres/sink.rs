@@ -1,13 +1,13 @@
 use super::service::{PostgresRequest, PostgresRetryLogic, PostgresService};
 use crate::sinks::prelude::*;
 
-pub struct PostgresSink {
+pub(super) struct PostgresSink {
     service: Svc<PostgresService, PostgresRetryLogic>,
     batch_settings: BatcherSettings,
 }
 
 impl PostgresSink {
-    pub const fn new(
+    pub(super) const fn new(
         service: Svc<PostgresService, PostgresRetryLogic>,
         batch_settings: BatcherSettings,
     ) -> Self {
@@ -26,8 +26,7 @@ impl PostgresSink {
                     Err(e) => {
                         warn!(
                             message = "Error creating postgres sink's request.",
-                            error = %e,
-                            internal_log_rate_limit=true
+                            error = %e
                         );
                         None
                     }

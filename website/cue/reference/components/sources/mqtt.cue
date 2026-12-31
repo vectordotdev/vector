@@ -19,7 +19,7 @@ components: sources: mqtt: {
 						direction: "incoming"
 						port:      1883
 						protocols: ["tcp"]
-						ssl: "optional"
+						ssl:       "optional"
 					}
 				}
 			}
@@ -28,12 +28,11 @@ components: sources: mqtt: {
 	}
 
 	classes: {
-		commonly_used: false
 		deployment_roles: ["aggregator"]
-		delivery:      "best_effort"
-		development:   "beta"
-		egress_method: "stream"
-		stateful:      false
+		delivery:         "best_effort"
+		development:      "beta"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	support: {
@@ -42,14 +41,12 @@ components: sources: mqtt: {
 			"aarch64-unknown-linux-musl":     true
 			"armv7-unknown-linux-gnueabihf":  true
 			"armv7-unknown-linux-musleabihf": true
-			"x86_64-apple-darwin":            true
 			"x86_64-pc-windows-msv":          true
 			"x86_64-unknown-linux-gnu":       true
 			"x86_64-unknown-linux-musl":      true
 		}
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sources.mqtt.configuration
@@ -67,7 +64,7 @@ components: sources: mqtt: {
 					required:    true
 					type: string: {
 						examples: ["53.126.150.246 - - [01/Oct/2020:11:25:58 -0400] \"GET /disintermediate HTTP/2.0\" 401 20308"]
-						syntax: "literal"
+						syntax:   "literal"
 					}
 				}
 				timestamp: fields._current_timestamp & {
@@ -78,16 +75,16 @@ components: sources: mqtt: {
 					required:    true
 					type: string: {
 						examples: ["topic/logs"]
-						syntax: "literal"
+						syntax:   "literal"
 					}
 				}
 			}
 		}
 		metrics: "": {
-			description: "The input `metric` event."
+			description: "Metric events that may be emitted by this source."
 		}
 		traces: "": {
-			description: "The input `trace` event."
+			description: "Trace events that may be emitted by this source."
 		}
 	}
 

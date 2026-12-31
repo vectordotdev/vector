@@ -1,10 +1,10 @@
-use darling::{ast::NestedMeta, Error, FromMeta};
+use darling::{Error, FromMeta, ast::NestedMeta};
 use proc_macro::TokenStream;
 use proc_macro2::{Ident, Span};
 use quote::{quote, quote_spanned};
 use syn::{
-    parse_macro_input, parse_quote, parse_quote_spanned, punctuated::Punctuated, spanned::Spanned,
-    token::Comma, DeriveInput, Lit, LitStr, Meta, MetaList, Path,
+    DeriveInput, Lit, LitStr, Meta, MetaList, Path, parse_macro_input, parse_quote,
+    parse_quote_spanned, punctuated::Punctuated, spanned::Spanned, token::Comma,
 };
 use vector_config_common::{
     constants::ComponentType, human_friendly::generate_human_friendly_string,
@@ -67,7 +67,7 @@ impl TypedComponent {
 
     /// Gets the component name, if one was specified.
     fn get_component_name(&self) -> Option<String> {
-        self.component_name.as_ref().map(|s| s.value())
+        self.component_name.as_ref().map(syn::LitStr::value)
     }
 
     /// Creates the component description registration code based on the original derive input.
@@ -113,11 +113,10 @@ impl TypedComponent {
             let logical_name = logical_name.strip_suffix("Config").unwrap_or(&logical_name);
 
             // TODO: Make this an `expect` once all component types have been converted.
-            let description = self
-                .description
-                .as_ref()
-                .map(LitStr::value)
-                .unwrap_or_else(|| "This component is missing a description.".into());
+            let description = self.description.as_ref().map_or_else(
+                || "This component is missing a description.".into(),
+                LitStr::value,
+            );
 
             quote! {
                 ::inventory::submit! {
@@ -238,6 +237,9 @@ impl FromMeta for Options {
                 }
 
                 NestedMeta::Lit(lit) => errors.push(Error::unexpected_lit_type(lit)),
+                NestedMeta::NameValueInvalidExpr(invalid) => {
+                    errors.push(invalid.error.clone().with_span(nm));
+                }
             }
         }
 
@@ -329,7 +331,11 @@ pub fn configurable_component_impl(args: TokenStream, item: TokenStream) -> Toke
     }
 
     // Final assembly.
-    let derived = quote! {
+    let expanded = quote! {
+        #[allow(
+            clippy::duplicated_attributes,
+            reason = "Configurable metadata such as docs::examples is repeatable."
+        )]
         #[derive(#derives)]
         #component_type
         #maybe_component_name
@@ -337,7 +343,7 @@ pub fn configurable_component_impl(args: TokenStream, item: TokenStream) -> Toke
         #maybe_component_desc
     };
 
-    derived.into()
+    expanded.into()
 }
 
 /// Gets the ident of the component type-specific helper attribute for the `NamedComponent` derive.

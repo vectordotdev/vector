@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 
-use vector_lib::codecs::{JsonSerializerConfig, TextSerializerConfig};
-use vector_lib::event::{LogEvent, Metric, MetricKind, MetricValue};
-use vector_lib::request_metadata::GroupedCountByteSize;
+use vector_lib::{
+    codecs::{JsonSerializerConfig, TextSerializerConfig},
+    event::{LogEvent, Metric, MetricKind, MetricValue},
+    request_metadata::GroupedCountByteSize,
+};
 
 use super::{config::RedisSinkConfig, request_builder::encode_event};
 use crate::{
@@ -20,11 +22,12 @@ fn redis_log_event_json() {
     let msg = "hello_world".to_owned();
     let mut byte_size = GroupedCountByteSize::new_untagged();
     let mut evt = LogEvent::from(msg.clone());
-    evt.insert("key", "value");
+    evt.insert(vrl::event_path!("key"), "value");
     let result = encode_event(
         evt.into(),
         "key".to_string(),
-        &Default::default(),
+        None,
+        &Transformer::default(),
         &mut Encoder::<()>::new(JsonSerializerConfig::default().build().into()),
         &mut byte_size,
     )
@@ -42,7 +45,8 @@ fn redis_log_event_text() {
     let event = encode_event(
         evt.into(),
         "key".to_string(),
-        &Default::default(),
+        None,
+        &Transformer::default(),
         &mut Encoder::<()>::new(TextSerializerConfig::default().build().into()),
         &mut byte_size,
     )
@@ -56,11 +60,12 @@ fn redis_log_encode_event() {
     let msg = "hello_world";
     let mut evt = LogEvent::from(msg);
     let mut byte_size = GroupedCountByteSize::new_untagged();
-    evt.insert("key", "value");
+    evt.insert(vrl::event_path!("key"), "value");
 
     let result = encode_event(
         evt.into(),
         "key".to_string(),
+        None,
         &Transformer::new(None, Some(vec!["key".into()]), None).unwrap(),
         &mut Encoder::<()>::new(JsonSerializerConfig::default().build().into()),
         &mut byte_size,
@@ -84,7 +89,8 @@ fn redis_metric_encode_event() {
     let result = encode_event(
         metric.into(),
         "metrics.counter".to_string(),
-        &Default::default(),
+        None,
+        &Transformer::default(),
         &mut Encoder::<()>::new(JsonSerializerConfig::default().build().into()),
         &mut byte_size,
     )
@@ -96,4 +102,25 @@ fn redis_metric_encode_event() {
     assert_eq!(json["name"], "test_counter");
     assert_eq!(json["kind"], "absolute");
     assert_eq!(json["counter"]["value"], 42.0);
+}
+
+#[test]
+fn redis_log_scoring() {
+    let msg = "hello_world";
+    let mut evt = LogEvent::from(msg);
+    let mut byte_size = GroupedCountByteSize::new_untagged();
+    evt.insert(vrl::event_path!("key"), "value");
+
+    let result = encode_event(
+        evt.into(),
+        "key".to_string(),
+        Some(64),
+        &Transformer::default(),
+        &mut Encoder::<()>::new(JsonSerializerConfig::default().build().into()),
+        &mut byte_size,
+    )
+    .unwrap()
+    .score;
+
+    assert_eq!(result, Some(64));
 }

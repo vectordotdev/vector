@@ -8,15 +8,19 @@ use std::{
 };
 
 use futures::FutureExt;
-use tokio::time::{sleep, Sleep};
+use tokio::time::{Sleep, sleep};
 use tower::{retry::Policy, timeout::error::Elapsed};
 use vector_lib::configurable::configurable_component;
 
 use crate::Error;
 
-pub enum RetryAction {
+const ERROR_LOG_RETRY_ATTEMPT_INTERVAL: usize = 10;
+
+pub enum RetryAction<Request = ()> {
     /// Indicate that this request should be retried with a reason
     Retry(Cow<'static, str>),
+    /// Indicate that a portion of this request should be retried with a generic function
+    RetryPartial(Box<dyn Fn(Request) -> Request + Send + Sync>),
     /// Indicate that this request should not be retried with a reason
     DontRetry(Cow<'static, str>),
     /// Indicate that this request should not be retried but the request was successful
@@ -25,11 +29,23 @@ pub enum RetryAction {
 
 pub trait RetryLogic: Clone + Send + Sync + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
+    type Request;
     type Response;
 
     /// When the Service call returns an `Err` response, this function allows
     /// implementors to specify what kinds of errors can be retried.
     fn is_retriable_error(&self, error: &Self::Error) -> bool;
+
+    /// Minimum wait requested by the downstream service for a retryable error.
+    fn retry_delay(&self, _error: &Self::Error) -> Option<Duration> {
+        None
+    }
+
+    /// When the Service call times out, this function allows implementors to
+    /// specify if the timeout should be retried.
+    fn is_retriable_timeout(&self) -> bool {
+        true
+    }
 
     /// When the Service call returns an `Ok` response, this function allows
     /// implementors to specify additional logic to determine if the success response
@@ -37,10 +53,13 @@ pub trait RetryLogic: Clone + Send + Sync + 'static {
     /// of a sink returns a transport protocol layer success but error data in the
     /// response body. For example, an HTTP 200 status, but the body of the response
     /// contains a list of errors encountered while processing.
-    fn should_retry_response(&self, _response: &Self::Response) -> RetryAction {
+    fn should_retry_response(&self, _response: &Self::Response) -> RetryAction<Self::Request> {
         // Treat the default as the request is successful
         RetryAction::Successful
     }
+
+    /// Optional hook run when an error is determined to be retriable.
+    fn on_retriable_error(&self, _error: &Self::Error) {}
 }
 
 /// The jitter mode to use for retry backoff behavior.
@@ -56,7 +75,7 @@ pub enum JitterMode {
     /// strategy.
     ///
     /// Incorporating full jitter into your backoff strategy can greatly reduce the likelihood
-    /// of creating accidental denial of service (DoS) conditions against your own systems when
+    /// of creating accidental denial of service (`DoS`) conditions against your own systems when
     /// many clients are recovering from a failure state.
     #[default]
     Full,
@@ -65,6 +84,7 @@ pub enum JitterMode {
 #[derive(Debug, Clone)]
 pub struct FibonacciRetryPolicy<L> {
     remaining_attempts: usize,
+    retry_attempt: usize,
     previous_duration: Duration,
     current_duration: Duration,
     jitter_mode: JitterMode,
@@ -87,6 +107,7 @@ impl<L: RetryLogic> FibonacciRetryPolicy<L> {
     ) -> Self {
         FibonacciRetryPolicy {
             remaining_attempts,
+            retry_attempt: 0,
             previous_duration: Duration::from_secs(0),
             current_duration: initial_backoff,
             jitter_mode,
@@ -97,7 +118,13 @@ impl<L: RetryLogic> FibonacciRetryPolicy<L> {
     }
 
     fn add_full_jitter(d: Duration) -> Duration {
-        let jitter = (rand::random::<u64>() % (d.as_millis() as u64)) + 1;
+        // https://github.com/vectordotdev/vector/issues/23659
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "Preserve jitter conversion."
+        )]
+        let millis = d.as_millis() as u64;
+        let jitter = (rand::random::<u64>() % millis) + 1;
         Duration::from_millis(jitter)
     }
 
@@ -115,30 +142,47 @@ impl<L: RetryLogic> FibonacciRetryPolicy<L> {
             .unwrap_or(Duration::MAX);
         let next_duration = cmp::min(sum, self.max_duration);
         self.remaining_attempts = self.remaining_attempts.saturating_sub(1);
+        self.retry_attempt = self.retry_attempt.saturating_add(1);
         self.previous_duration = self.current_duration;
         self.current_duration = next_duration;
         self.current_jitter_duration = Self::add_full_jitter(next_duration);
     }
 
-    fn build_retry(&mut self) -> RetryPolicyFuture {
+    fn build_retry(&mut self, minimum: Option<Duration>) -> RetryPolicyFuture {
         self.advance();
-        let delay = Box::pin(sleep(self.backoff()));
+        let delay = self.backoff().max(minimum.unwrap_or_default());
 
-        debug!(message = "Retrying request.", delay_ms = %self.backoff().as_millis());
-        RetryPolicyFuture { delay }
+        if self
+            .retry_attempt
+            .is_multiple_of(ERROR_LOG_RETRY_ATTEMPT_INTERVAL)
+        {
+            error!(
+                message = "Sustained request failures.",
+                retry_attempt = self.retry_attempt,
+            );
+        }
+
+        debug!(
+            message = "Retrying request.",
+            retry_attempt = self.retry_attempt,
+            delay_ms = %delay.as_millis(),
+        );
+        RetryPolicyFuture {
+            delay: Box::pin(sleep(delay)),
+        }
     }
 }
 
 impl<Req, Res, L> Policy<Req, Res, Error> for FibonacciRetryPolicy<L>
 where
-    Req: Clone + 'static,
-    L: RetryLogic<Response = Res>,
+    Req: Clone + Send + 'static,
+    L: RetryLogic<Request = Req, Response = Res>,
 {
     type Future = RetryPolicyFuture;
 
     // NOTE: in the error cases- `Error` and `EventsDropped` internal events are emitted by the
     // driver, so only need to log here.
-    fn retry(&mut self, _: &mut Req, result: &mut Result<Res, Error>) -> Option<Self::Future> {
+    fn retry(&mut self, req: &mut Req, result: &mut Result<Res, Error>) -> Option<Self::Future> {
         match result {
             Ok(response) => match self.logic.should_retry_response(response) {
                 RetryAction::Retry(reason) => {
@@ -146,16 +190,36 @@ where
                         error!(
                             message = "OK/retry response but retries exhausted; dropping the request.",
                             reason = ?reason,
+                            retry_attempt = self.retry_attempt,
                         );
                         return None;
                     }
 
-                    warn!(message = "Retrying after response.", reason = %reason, internal_log_rate_limit = true);
-                    Some(self.build_retry())
+                    warn!(
+                        message = "Retrying after response.",
+                        reason = %reason,
+                        retry_attempt = self.retry_attempt.saturating_add(1),
+                    );
+                    Some(self.build_retry(None))
                 }
-
+                RetryAction::RetryPartial(modify_request) => {
+                    if self.remaining_attempts == 0 {
+                        error!(
+                            message =
+                                "OK/retry response but retries exhausted; dropping the request.",
+                            retry_attempt = self.retry_attempt,
+                        );
+                        return None;
+                    }
+                    *req = modify_request(req.clone());
+                    warn!(
+                        message = "OK/retrying partial after response.",
+                        retry_attempt = self.retry_attempt.saturating_add(1),
+                    );
+                    Some(self.build_retry(None))
+                }
                 RetryAction::DontRetry(reason) => {
-                    error!(message = "Not retriable; dropping the request.", reason = ?reason, internal_log_rate_limit = true);
+                    error!(message = "Not retriable; dropping the request.", ?reason);
                     None
                 }
 
@@ -163,32 +227,48 @@ where
             },
             Err(error) => {
                 if self.remaining_attempts == 0 {
-                    error!(message = "Retries exhausted; dropping the request.", %error, internal_log_rate_limit = true);
+                    error!(
+                        message = "Retries exhausted; dropping the request.",
+                        %error,
+                        retry_attempt = self.retry_attempt,
+                    );
                     return None;
                 }
 
                 if let Some(expected) = error.downcast_ref::<L::Error>() {
                     if self.logic.is_retriable_error(expected) {
-                        warn!(message = "Retrying after error.", error = %expected, internal_log_rate_limit = true);
-                        Some(self.build_retry())
+                        self.logic.on_retriable_error(expected);
+                        warn!(
+                            message = "Retrying after error.",
+                            error = %expected,
+                            retry_attempt = self.retry_attempt.saturating_add(1),
+                        );
+                        Some(self.build_retry(self.logic.retry_delay(expected)))
                     } else {
                         error!(
                             message = "Non-retriable error; dropping the request.",
                             %error,
-
                         );
                         None
                     }
                 } else if error.downcast_ref::<Elapsed>().is_some() {
-                    warn!(
-                        message = "Request timed out. If this happens often while the events are actually reaching their destination, try decreasing `batch.max_bytes` and/or using `compression` if applicable. Alternatively `request.timeout_secs` can be increased.",
-                        internal_log_rate_limit = true
-                    );
-                    Some(self.build_retry())
+                    if self.logic.is_retriable_timeout() {
+                        warn!(
+                            message = "Request timed out. If this happens often while the events are actually reaching their destination, try decreasing `batch.max_bytes` and/or using `compression` if applicable. Alternatively `request.timeout_secs` can be increased.",
+                            retry_attempt = self.retry_attempt.saturating_add(1),
+                        );
+                        Some(self.build_retry(None))
+                    } else {
+                        error!(
+                            message =
+                                "Request timed out and is not retriable; dropping the request."
+                        );
+                        None
+                    }
                 } else {
                     error!(
                         message = "Unexpected error type; dropping the request.",
-                        %error,
+                        %error
                     );
                     None
                 }
@@ -214,103 +294,30 @@ impl Future for RetryPolicyFuture {
     }
 }
 
-impl RetryAction {
+impl<Request> RetryAction<Request> {
+    #[must_use]
     pub const fn is_retryable(&self) -> bool {
-        matches!(self, RetryAction::Retry(_))
+        matches!(self, RetryAction::Retry(_) | RetryAction::RetryPartial(_))
     }
 
+    #[must_use]
     pub const fn is_not_retryable(&self) -> bool {
         matches!(self, RetryAction::DontRetry(_))
     }
 
+    #[must_use]
     pub const fn is_successful(&self) -> bool {
         matches!(self, RetryAction::Successful)
     }
 }
 
-// `tokio-retry` crate
-// MIT License
-// Copyright (c) 2017 Sam Rijs
-//
-/// A retry strategy driven by exponential back-off.
-///
-/// The power corresponds to the number of past attempts.
-#[derive(Debug, Clone)]
-pub struct ExponentialBackoff {
-    current: u64,
-    base: u64,
-    factor: u64,
-    max_delay: Option<Duration>,
-}
-
-impl ExponentialBackoff {
-    /// Constructs a new exponential back-off strategy,
-    /// given a base duration in milliseconds.
-    ///
-    /// The resulting duration is calculated by taking the base to the `n`-th power,
-    /// where `n` denotes the number of past attempts.
-    pub const fn from_millis(base: u64) -> ExponentialBackoff {
-        ExponentialBackoff {
-            current: base,
-            base,
-            factor: 1u64,
-            max_delay: None,
-        }
-    }
-
-    /// A multiplicative factor that will be applied to the retry delay.
-    ///
-    /// For example, using a factor of `1000` will make each delay in units of seconds.
-    ///
-    /// Default factor is `1`.
-    pub const fn factor(mut self, factor: u64) -> ExponentialBackoff {
-        self.factor = factor;
-        self
-    }
-
-    /// Apply a maximum delay. No retry delay will be longer than this `Duration`.
-    pub const fn max_delay(mut self, duration: Duration) -> ExponentialBackoff {
-        self.max_delay = Some(duration);
-        self
-    }
-
-    /// Resents the exponential back-off strategy to its initial state.
-    pub const fn reset(&mut self) {
-        self.current = self.base;
-    }
-}
-
-impl Iterator for ExponentialBackoff {
-    type Item = Duration;
-
-    fn next(&mut self) -> Option<Duration> {
-        // set delay duration by applying factor
-        let duration = if let Some(duration) = self.current.checked_mul(self.factor) {
-            Duration::from_millis(duration)
-        } else {
-            Duration::from_millis(u64::MAX)
-        };
-
-        // check if we reached max delay
-        if let Some(ref max_delay) = self.max_delay {
-            if duration > *max_delay {
-                return Some(*max_delay);
-            }
-        }
-
-        if let Some(next) = self.current.checked_mul(self.base) {
-            self.current = next;
-        } else {
-            self.current = u64::MAX;
-        }
-
-        Some(duration)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{fmt, time::Duration};
+    use std::{
+        fmt,
+        io::{Read, Seek, SeekFrom},
+        time::Duration,
+    };
 
     use tokio::time;
     use tokio_test::{assert_pending, assert_ready_err, assert_ready_ok, task};
@@ -330,7 +337,7 @@ mod tests {
             5,
             Duration::from_secs(1),
             Duration::from_secs(10),
-            SvcRetryLogic,
+            SvcRetryLogic::default(),
             JitterMode::None,
         );
 
@@ -360,7 +367,7 @@ mod tests {
             5,
             Duration::from_secs(1),
             Duration::from_secs(10),
-            SvcRetryLogic,
+            SvcRetryLogic::default(),
             JitterMode::None,
         );
 
@@ -383,7 +390,7 @@ mod tests {
             5,
             Duration::from_secs(1),
             Duration::from_secs(10),
-            SvcRetryLogic,
+            SvcRetryLogic::default(),
             JitterMode::None,
         );
 
@@ -402,13 +409,158 @@ mod tests {
         assert_eq!(fut.await.unwrap(), "world");
     }
 
+    #[tokio::test]
+    async fn timeout_error_no_retry() {
+        trace_init();
+
+        let policy = FibonacciRetryPolicy::new(
+            5,
+            Duration::from_secs(1),
+            Duration::from_secs(10),
+            NoTimeoutRetryLogic,
+            JitterMode::None,
+        );
+
+        let (mut svc, mut handle) = mock::spawn_layer(RetryLayer::new(policy));
+
+        assert_ready_ok!(svc.poll_ready());
+
+        let mut fut = task::spawn(svc.call("hello"));
+        assert_request_eq!(handle, "hello").send_error(Elapsed::new());
+        assert_ready_err!(fut.poll());
+    }
+
+    #[tokio::test]
+    async fn sustained_failure_errors_exclude_retry_details() {
+        let cases = [
+            (response_retry_log_events(10), "response retries"),
+            (error_retry_log_events(10), "transport error retries"),
+        ];
+
+        for (events, case) in cases {
+            let sustained_failure_events =
+                events_with_message(&events, "Sustained request failures.");
+            assert_eq!(sustained_failure_events.len(), 1, "{case}");
+
+            let event = sustained_failure_events[0];
+            assert_eq!(event["fields"]["retry_attempt"], 10, "{case}");
+            assert!(event["fields"]["failure_type"].is_null(), "{case}");
+            assert!(event["fields"]["reason"].is_null(), "{case}");
+            assert!(event["fields"]["error"].is_null(), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn retriable_error_warnings_preserve_error_field() {
+        let events = error_retry_log_events(1);
+        let retry_events = events_with_message(&events, "Retrying after error.");
+
+        assert_eq!(retry_events.len(), 1);
+        assert_eq!(retry_events[0]["fields"]["error"], "error");
+        assert!(retry_events[0]["fields"]["expected"].is_null());
+    }
+
+    #[tokio::test]
+    async fn exhaustion_errors_include_retry_count() {
+        let cases = [
+            (
+                response_retry_log_events(3),
+                "OK/retry response but retries exhausted; dropping the request.",
+                "response retries",
+            ),
+            (
+                partial_response_retry_log_events(3),
+                "OK/retry response but retries exhausted; dropping the request.",
+                "partial response retries",
+            ),
+            (
+                error_retry_log_events(3),
+                "Retries exhausted; dropping the request.",
+                "transport error retries",
+            ),
+        ];
+
+        for (events, message, case) in cases {
+            let exhaustion_events = events_with_message(&events, message);
+            assert_eq!(exhaustion_events.len(), 1, "{case}");
+            assert_eq!(exhaustion_events[0]["fields"]["retry_attempt"], 3, "{case}");
+        }
+    }
+
+    fn response_retry_log_events(retries: usize) -> Vec<serde_json::Value> {
+        retry_log_events(retries, SvcRetryLogic::retry_response(), || Ok("world"))
+    }
+
+    fn partial_response_retry_log_events(retries: usize) -> Vec<serde_json::Value> {
+        retry_log_events(retries, SvcRetryLogic::retry_partial_response(), || {
+            Ok("world")
+        })
+    }
+
+    fn error_retry_log_events(retries: usize) -> Vec<serde_json::Value> {
+        retry_log_events(
+            retries,
+            SvcRetryLogic::default(),
+            || Err(Error(true).into()),
+        )
+    }
+
+    fn retry_log_events<L, F>(retries: usize, logic: L, mut result: F) -> Vec<serde_json::Value>
+    where
+        L: RetryLogic<Request = &'static str, Response = &'static str>,
+        F: FnMut() -> Result<&'static str, crate::Error>,
+    {
+        let mut logs = tempfile::tempfile().unwrap();
+        let subscriber = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .json()
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(logs.try_clone().unwrap())
+                .finish(),
+        );
+        let mut policy = FibonacciRetryPolicy::new(
+            retries,
+            Duration::from_secs(1),
+            Duration::from_secs(10),
+            logic,
+            JitterMode::None,
+        );
+
+        tracing::dispatcher::with_default(&subscriber, || {
+            for attempt in 0..=retries {
+                let mut request = "hello";
+                let mut response = result();
+                let retry = policy.retry(&mut request, &mut response);
+                assert_eq!(retry.is_some(), attempt < retries);
+            }
+        });
+
+        logs.seek(SeekFrom::Start(0)).unwrap();
+        let mut output = String::new();
+        logs.read_to_string(&mut output).unwrap();
+        output
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn events_with_message<'a>(
+        events: &'a [serde_json::Value],
+        message: &str,
+    ) -> Vec<&'a serde_json::Value> {
+        events
+            .iter()
+            .filter(|event| event["fields"]["message"] == message)
+            .collect()
+    }
+
     #[test]
     fn backoff_grows_to_max() {
         let mut policy = FibonacciRetryPolicy::new(
             10,
             Duration::from_secs(1),
             Duration::from_secs(10),
-            SvcRetryLogic,
+            SvcRetryLogic::default(),
             JitterMode::None,
         );
         assert_eq!(Duration::from_secs(1), policy.backoff());
@@ -442,7 +594,7 @@ mod tests {
             10,
             Duration::from_secs(1),
             max_duration,
-            SvcRetryLogic,
+            SvcRetryLogic::default(),
             JitterMode::Full,
         );
 
@@ -455,10 +607,8 @@ mod tests {
             // Check if the backoff is within the expected range, considering the jitter
             assert!(
                 !backoff.is_zero() && backoff <= upper_bound,
-                "Attempt {}: Expected backoff to be within 0 and {:?}, got {:?}",
-                i + 1,
-                upper_bound,
-                backoff
+                "Attempt {}: Expected backoff to be within 0 and {upper_bound:?}, got {backoff:?}",
+                i + 1
             );
 
             policy.advance();
@@ -469,24 +619,74 @@ mod tests {
             let backoff = policy.backoff();
             assert!(
                 !backoff.is_zero() && backoff <= max_duration,
-                "Expected backoff to not exceed {:?}, got {:?}",
-                max_duration,
-                backoff
+                "Expected backoff to not exceed {max_duration:?}, got {backoff:?}"
             );
 
             policy.advance();
         }
     }
 
-    #[derive(Debug, Clone)]
-    struct SvcRetryLogic;
+    #[derive(Debug, Clone, Copy, Default)]
+    enum ResponseRetryAction {
+        #[default]
+        Successful,
+        Retry,
+        RetryPartial,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    struct SvcRetryLogic {
+        response_action: ResponseRetryAction,
+    }
+
+    impl SvcRetryLogic {
+        const fn retry_response() -> Self {
+            Self {
+                response_action: ResponseRetryAction::Retry,
+            }
+        }
+
+        const fn retry_partial_response() -> Self {
+            Self {
+                response_action: ResponseRetryAction::RetryPartial,
+            }
+        }
+    }
 
     impl RetryLogic for SvcRetryLogic {
         type Error = Error;
+        type Request = &'static str;
         type Response = &'static str;
 
         fn is_retriable_error(&self, error: &Self::Error) -> bool {
             error.0
+        }
+
+        fn should_retry_response(&self, _response: &Self::Response) -> RetryAction<Self::Request> {
+            match self.response_action {
+                ResponseRetryAction::Successful => RetryAction::Successful,
+                ResponseRetryAction::Retry => RetryAction::Retry("test response".into()),
+                ResponseRetryAction::RetryPartial => {
+                    RetryAction::RetryPartial(Box::new(|request| request))
+                }
+            }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct NoTimeoutRetryLogic;
+
+    impl RetryLogic for NoTimeoutRetryLogic {
+        type Error = Error;
+        type Request = &'static str;
+        type Response = &'static str;
+
+        fn is_retriable_error(&self, error: &Self::Error) -> bool {
+            error.0
+        }
+
+        fn is_retriable_timeout(&self) -> bool {
+            false
         }
     }
 

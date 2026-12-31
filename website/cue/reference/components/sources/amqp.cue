@@ -19,7 +19,7 @@ components: sources: amqp: {
 						direction: "incoming"
 						port:      5672
 						protocols: ["tcp"]
-						ssl: "optional"
+						ssl:       "optional"
 					}
 				}
 			}
@@ -28,12 +28,11 @@ components: sources: amqp: {
 	}
 
 	classes: {
-		commonly_used: true
 		deployment_roles: ["aggregator"]
-		delivery:      "at_least_once"
-		development:   "beta"
-		egress_method: "stream"
-		stateful:      false
+		delivery:         "at_least_once"
+		development:      "beta"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	support: components._amqp.support
@@ -53,7 +52,7 @@ components: sources: amqp: {
 					required:    true
 					type: string: {
 						examples: ["53.126.150.246 - - [01/Oct/2020:11:25:58 -0400] \"GET /disintermediate HTTP/2.0\" 401 20308"]
-						syntax: "literal"
+						syntax:   "literal"
 					}
 				}
 				offset: {
@@ -61,7 +60,7 @@ components: sources: amqp: {
 					required:    true
 					type: uint: {
 						examples: [100]
-						unit: null
+						unit:     null
 					}
 				}
 				timestamp: fields._current_timestamp & {
@@ -72,16 +71,16 @@ components: sources: amqp: {
 					required:    true
 					type: string: {
 						examples: ["topic"]
-						syntax: "literal"
+						syntax:   "literal"
 					}
 				}
 			}
 		}
 		metrics: "": {
-			description: "The input `metric` event."
+			description: "Metric events that may be emitted by this source."
 		}
 		traces: "": {
-			description: "The input `trace` event."
+			description: "Trace events that may be emitted by this source."
 		}
 	}
 

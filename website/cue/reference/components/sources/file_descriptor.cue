@@ -4,12 +4,11 @@ components: sources: file_descriptor: {
 	title: "File Descriptor"
 
 	classes: {
-		commonly_used: false
-		delivery:      "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["sidecar"]
-		development:   "stable"
-		egress_method: "stream"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	features: {
@@ -32,8 +31,7 @@ components: sources: file_descriptor: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	installation: {
@@ -52,10 +50,10 @@ components: sources: file_descriptor: {
 			}
 		}
 		metrics: "": {
-			description: "The input `metric` event."
+			description: "Metric events that may be emitted by this source."
 		}
 		traces: "": {
-			description: "The input `trace` event."
+			description: "Trace events that may be emitted by this source."
 		}
 	}
 

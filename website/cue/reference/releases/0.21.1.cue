@@ -1,8 +1,7 @@
 package metadata
 
 releases: "0.21.1": {
-	date:     "2022-04-21"
-	codename: ""
+	date: "2022-04-21"
 
 	whats_next: []
 
@@ -15,7 +14,7 @@ releases: "0.21.1": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["config", "reload"]
 			description: """
 				Vector no longer panics when reloading configuration that results in added components.
@@ -23,7 +22,7 @@ releases: "0.21.1": {
 			pr_numbers: [12290]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["observability"]
 			description: """
 				Vector no longer emits spurious `TRACE` level logs to `internal_logs` whenever `vector top` is run.
@@ -31,7 +30,7 @@ releases: "0.21.1": {
 			pr_numbers: [12300]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["kubernetes_logs source"]
 			description: """
 				The `kubernetes_logs` no longer panics whenever an error is received from the Kubernetes API watch
@@ -40,7 +39,7 @@ releases: "0.21.1": {
 			pr_numbers: [12248]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["elasticsearch sink", "aws provider"]
 			description: """
 				The `elasticsearch` sink now correctly works again when using AWS authentication to send data to AWS
@@ -49,7 +48,7 @@ releases: "0.21.1": {
 			pr_numbers: [12258]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["nats source", "nats sink"]
 			description: """
 				The `nats` source and sink authentication options are now configurable. Previously Vector was not
@@ -58,7 +57,7 @@ releases: "0.21.1": {
 			pr_numbers: [12263, 12283]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["aws provider"]
 			description: """
 				AWS components now correctly pass the configured region to AWS STS when `assume_role` is used. This was
@@ -67,7 +66,7 @@ releases: "0.21.1": {
 			pr_numbers: [12315]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["aws_cloudwatch_logs sink"]
 			description: """
 				The `aws_cloudwatch_logs` sink now correctly retries throttled requests again. This was a regression
@@ -76,7 +75,7 @@ releases: "0.21.1": {
 			pr_numbers: [12315]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["config"]
 			description: """
 				Vector no longer panics when used with configuration options that take event paths such as `encoding.only_fields`.
@@ -108,6 +107,6 @@ releases: "0.21.1": {
 		{sha: "b142d3d1a721f5714cdf583edca006899a310931", date: "2022-04-22 09:19:20 UTC", description: "Use user-provided array values in vector config --include-defaults", pr_number: 12337, scopes: ["cli"], type: "fix", breaking_change: false, author: "Will", files_count: 1, insertions_count: 4, deletions_count: 13},
 		{sha: "cbf7d6c7f872a06586fafd783ebbc269baea7b46", date: "2022-04-22 09:37:58 UTC", description: "Implement `Serialize`/`Display` for `OwnedPath`", pr_number: 12306, scopes: ["config"], type: "fix", breaking_change: false, author: "Pablo Sichert", files_count: 2, insertions_count: 92, deletions_count: 3},
 		{sha: "c672d1bb238ab68f9e335bf153449dcd50fc1496", date: "2022-04-22 03:03:53 UTC", description: "Fix merge conflict for AWS auth changes", pr_number: 12344, scopes: ["ci"], type: "fix", breaking_change: false, author: "Jesse Szwedko", files_count: 5, insertions_count: 24, deletions_count: 20},
-		{sha: "6110d517b9f22962bd4f9cfd6a5da979de341b37", date: "2022-04-16 06:46:58 UTC", description: "typoes", pr_number: 12238, scopes: [], type: "docs", breaking_change: false, author: "Tshepang Lekhonkhobe", files_count: 1, insertions_count: 2, deletions_count: 2},
+		{sha: "6110d517b9f22962bd4f9cfd6a5da979de341b37", date: "2022-04-16 06:46:58 UTC", description: "typos", pr_number: 12238, scopes: [], type: "docs", breaking_change: false, author: "Tshepang Lekhonkhobe", files_count: 1, insertions_count: 2, deletions_count: 2},
 	]
 }

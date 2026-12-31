@@ -25,12 +25,11 @@ components: sources: kafka: {
 	}
 
 	classes: {
-		commonly_used: true
 		deployment_roles: ["aggregator"]
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "stream"
-		stateful:      false
+		delivery:         "at_least_once"
+		development:      "stable"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	support: components._kafka.support
@@ -57,7 +56,7 @@ components: sources: kafka: {
 					required:    true
 					type: uint: {
 						examples: [100]
-						unit: null
+						unit:     null
 					}
 				}
 				partition: {
@@ -87,10 +86,10 @@ components: sources: kafka: {
 			}
 		}
 		metrics: "": {
-			description: "The input `metric` event."
+			description: "Metric events that may be emitted by this source."
 		}
 		traces: "": {
-			description: "The input `trace` event."
+			description: "Trace events that may be emitted by this source."
 		}
 	}
 

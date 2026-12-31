@@ -5,8 +5,26 @@ weight: 5
 tags: ["env", "environment variables", "interpolation"]
 ---
 
-Vector interpolates environment variables within your configuration file with
-the following syntax:
+**Environment variable interpolation is disabled by default** (since v0.57.0). To enable it, start Vector with the `--dangerously-allow-env-var-interpolation` flag:
+
+```shell
+vector --config vector.yaml --dangerously-allow-env-var-interpolation
+```
+
+Alternatively, set `VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION=true`.
+
+{{< warning >}}
+Environment variables can be read by any user that is able to read `/proc/<PID>/environ` (or similar
+in other operating systems) of
+the running Vector process, regardless of whether interpolation is enabled. Operators are
+advised not to include sensitive data in environment variables and are encouraged to use the
+[secrets backend](/docs/reference/configuration/secrets/) instead.
+{{< /warning >}}
+
+## Usage
+
+With interpolation enabled, Vector substitutes environment variables in string values
+after parsing the configuration:
 
 ```yaml
 transforms:
@@ -22,6 +40,28 @@ transforms:
       # Requiring an environment variable to be present.
       .tenant = "${TENANT:?tenant must be supplied}"
 ```
+
+## How interpolation can be misused
+
+Vector configuration templates can use environment variable interpolation, for example:
+
+```yaml
+sources:
+  app_logs:
+    type: file
+    include:
+      - "${LOG_PATH}"
+```
+
+If an attacker can influence the value of LOG_PATH, they can point Vector at any file the process can read, including sensitive system files:
+
+```shell
+export LOG_PATH=/etc/shadow
+```
+
+After substitution, Vector reads `/etc/shadow` as if it were a log file and forward its contents to whatever sink is configured, leaking password hashes or other sensitive data.
+
+This is one example of the risks that environment variable interpolation exposes. Environment variable interpolation is disabled by default for this reason.
 
 ## Default values
 
@@ -57,43 +97,46 @@ You can escape environment variables by prefacing them with a `$` character. For
 example `$${HOSTNAME}` or `$$HOSTNAME` is treated literally in the above
 environment variable example.
 
-## Interpolation Pitfalls
+## Security Restrictions
 
+Enable interpolation only when you control the environment. Vector doesn't escape substituted
+values, so they can change file paths, destinations, or embedded VRL code.
 
-It is possible to inject multiline blocks.
+Configuration must be valid before substitution:
 
-{{< warning >}}
-Support for block interpolation feature may be removed in the future.
-We do not recommend using this feature, as it can lead to unwanted injections.
-For example, a malicious actor could inject components that execute arbitrary code.
-Of course this assumes said actor penetrated the system and has write access to the environment variables.
-{{< /warning >}}
+- Quote placeholders in TOML, JSON, and YAML flow collections, for example `inputs: ["${SOURCE}"]`.
+- Quoted placeholders also work for numeric and boolean fields, such as `count: "${MY_COUNT}"`.
+  Vector converts the string to the field's type.
+- Keys, table headers, and comments are not interpolated.
+- Use a separate placeholder for each array element.
 
-For example, the following section of a config:
+Multi-line values work within strings but can't insert configuration blocks.
+To insert configuration blocks, preprocess the file with a tool such as `envsubst` and inspect
+the result before starting Vector. `envsubst` supports `$VAR` and `${VAR}`, but not Vector's
+default or required-variable syntax, such as `${VAR:-default}` or `${VAR:?err}`.
 
-```yaml
+```shell
+# config_template.yaml
 ${SOURCES_BLOCK}
+sinks:
+  console:
+    type: console
+    inputs: ["demo"]
+    encoding:
+      codec: json
 ```
 
-will be replaced by the following value:
-
 ```shell
-export SOURCES_BLOCK="sources:\"
+# Export multi-line block
+export SOURCES_BLOCK="sources:
   demo:
     type: demo_logs
     format: json
-    interval: 1
-```
+    interval: 1"
 
-A better approach is to introduce a config pre-processing step with a mature tool. This also has the benefit of giving the user
-more control over the configuration and the result can be inspected before it is passed to Vector. See the following example:
+# Process template and inspect result
+envsubst < config_template.yaml > config.yaml
 
-```shell
-envsubst < snippet_in.yaml > snippet_out.yaml
-cat snippet_out.yaml
-sources:"
-  demo:
-    type: demo_logs
-    format: json
-    interval: 1
+# Start Vector with processed config
+vector --config config.yaml
 ```

@@ -1,12 +1,18 @@
 use std::{borrow::Cow, str::FromStr};
-use vrl::path::PathParseError;
 
-use bytes::Bytes;
-use vector_lib::configurable::configurable_component;
-use vector_lib::event::{Event, LogEvent, Value};
-use vrl::datadog_filter::regex::{wildcard_regex, word_regex};
-use vrl::datadog_filter::{build_matcher, Filter, Matcher, Resolver, Run};
-use vrl::datadog_search_syntax::{Comparison, ComparisonValue, Field, QueryNode};
+use vector_lib::{
+    configurable::configurable_component,
+    event::{Event, EventRef, LogEvent, Value},
+};
+use vector_vrl_metrics::MetricsStorage;
+use vrl::{
+    datadog_filter::{
+        Filter, Matcher, Resolver, Run, build_matcher,
+        regex::{WildcardMatcher, word_regex},
+    },
+    datadog_search_syntax::{Comparison, ComparisonValue, Field, QueryNode},
+    path::PathParseError,
+};
 
 use super::{Condition, Conditional, ConditionalConfig};
 
@@ -23,6 +29,17 @@ impl Default for DatadogSearchConfig {
         Self {
             source: QueryNode::MatchAllDocs,
         }
+    }
+}
+
+impl DatadogSearchConfig {
+    /// Builds a log event matcher from the configured query.
+    ///
+    /// # Errors
+    ///
+    /// Currently never returns an error.
+    pub fn build_matcher(&self) -> crate::Result<Box<dyn Matcher<LogEvent>>> {
+        Ok(build_matcher(&self.source, &EventFilter)?)
     }
 }
 
@@ -45,13 +62,28 @@ impl_generate_config_from_default!(DatadogSearchConfig);
 /// a [Datadog Search Syntax query](https://docs.datadoghq.com/logs/explorer/search_syntax/).
 #[derive(Debug, Clone)]
 pub struct DatadogSearchRunner {
-    matcher: Box<dyn Matcher<Event>>,
+    matcher: Box<dyn Matcher<LogEvent>>,
+}
+
+impl TryFrom<&DatadogSearchConfig> for DatadogSearchRunner {
+    type Error = crate::Error;
+    fn try_from(config: &DatadogSearchConfig) -> Result<Self, Self::Error> {
+        config.build_matcher().map(|matcher| Self { matcher })
+    }
+}
+
+impl DatadogSearchRunner {
+    pub fn matches<'a>(&self, event: impl Into<EventRef<'a>>) -> bool {
+        match event.into() {
+            EventRef::Log(log) => self.matcher.run(log),
+            _ => false,
+        }
+    }
 }
 
 impl Conditional for DatadogSearchRunner {
-    fn check(&self, e: Event) -> (bool, Event) {
-        let result = self.matcher.run(&e);
-        (result, e)
+    fn check(&self, event: Event) -> (bool, Event) {
+        (self.matches(&event), event)
     }
 }
 
@@ -59,19 +91,10 @@ impl ConditionalConfig for DatadogSearchConfig {
     fn build(
         &self,
         _enrichment_tables: &vector_lib::enrichment::TableRegistry,
+        _: &MetricsStorage,
     ) -> crate::Result<Condition> {
-        let matcher = as_log(build_matcher(&self.source, &EventFilter).map_err(|e| e.to_string())?);
-
-        Ok(Condition::DatadogSearch(DatadogSearchRunner { matcher }))
+        Ok(Condition::DatadogSearch(self.try_into()?))
     }
-}
-
-/// Run the provided `Matcher` when we're dealing with `LogEvent`s. Otherwise, return false.
-fn as_log(matcher: Box<dyn Matcher<LogEvent>>) -> Box<dyn Matcher<Event>> {
-    Run::boxed(move |ev| match ev {
-        Event::Log(log) => matcher.run(log),
-        _ => false,
-    })
 }
 
 #[derive(Default, Clone)]
@@ -84,7 +107,7 @@ impl Filter<LogEvent> for EventFilter {
     fn exists(&self, field: Field) -> Result<Box<dyn Matcher<LogEvent>>, PathParseError> {
         Ok(match field {
             Field::Tag(tag) => {
-                let starts_with = format!("{}:", tag);
+                let starts_with = format!("{tag}:");
 
                 any_string_match_multiple(vec!["ddtags", "tags"], move |value| {
                     value == tag || value.starts_with(&starts_with)
@@ -119,17 +142,13 @@ impl Filter<LogEvent> for EventFilter {
             Field::Reserved(field) if field == "tags" => {
                 let to_match = to_match.to_owned();
 
-                array_match_multiple(vec!["ddtags", "tags"], move |values| {
-                    values.contains(&Value::Bytes(Bytes::copy_from_slice(to_match.as_bytes())))
-                })
+                any_string_match_multiple(vec!["ddtags", "tags"], move |value| value == to_match)
             }
             // Individual tags are compared by element key:value.
             Field::Tag(tag) => {
-                let value_bytes = Value::Bytes(format!("{}:{}", tag, to_match).into());
+                let to_match = format!("{tag}:{to_match}");
 
-                array_match_multiple(vec!["ddtags", "tags"], move |values| {
-                    values.contains(&value_bytes)
-                })
+                any_string_match_multiple(vec!["ddtags", "tags"], move |value| value == to_match)
             }
             // A literal "source" field should string match in "source" and "ddsource" fields (OR condition).
             Field::Reserved(field) if field == "source" => {
@@ -160,13 +179,13 @@ impl Filter<LogEvent> for EventFilter {
         Ok(match field {
             // Default fields are matched by word boundary.
             Field::Default(field) => {
-                let re = word_regex(&format!("{}*", prefix));
+                let re = word_regex(&format!("{prefix}*"));
 
                 string_match(field, move |value| re.is_match(&value))
             }
             // Tags are recursed until a match is found.
             Field::Tag(tag) => {
-                let starts_with = format!("{}:{}", tag, prefix);
+                let starts_with = format!("{tag}:{prefix}");
 
                 any_string_match_multiple(vec!["ddtags", "tags"], move |value| {
                     value.starts_with(&starts_with)
@@ -202,24 +221,33 @@ impl Filter<LogEvent> for EventFilter {
                 string_match(field, move |value| re.is_match(&value))
             }
             Field::Tag(tag) => {
-                let re = wildcard_regex(&format!("{}:{}", tag, wildcard));
+                let matcher = WildcardMatcher::new(&format!("{tag}:{wildcard}"));
 
-                any_string_match_multiple(vec!["ddtags", "tags"], move |value| re.is_match(&value))
+                any_string_match_multiple(vec!["ddtags", "tags"], move |value| {
+                    matcher.is_match(&value)
+                })
             }
             // A literal "source" field should string match in "source" and "ddsource" fields (OR condition).
             Field::Reserved(field) if field == "source" => {
-                let re = wildcard_regex(wildcard);
+                let matcher = WildcardMatcher::new(wildcard);
 
-                string_match_multiple(vec!["ddsource", "source"], move |value| re.is_match(&value))
+                string_match_multiple(vec!["ddsource", "source"], move |value| {
+                    matcher.is_match(&value)
+                })
             }
             Field::Reserved(field) | Field::Attribute(field) => {
-                let re = wildcard_regex(wildcard);
+                let matcher = WildcardMatcher::new(wildcard);
 
-                string_match(field, move |value| re.is_match(&value))
+                string_match(field, move |value| matcher.is_match(&value))
             }
         })
     }
 
+    // https://github.com/vectordotdev/vector/issues/23659
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "Numeric precision audit deferred"
+    )]
     fn compare(
         &self,
         field: Field,
@@ -273,8 +301,11 @@ impl Filter<LogEvent> for EventFilter {
                             }
                         }
                         // Where the rhs is a string ref, the lhs is coerced into a string.
-                        (Some(Value::Bytes(v)), ComparisonValue::String(rhs)) => {
-                            let lhs = String::from_utf8_lossy(v);
+                        (
+                            Some(v @ (Value::Bytes(_) | Value::String(_))),
+                            ComparisonValue::String(rhs),
+                        ) => {
+                            let lhs = v.to_string_lossy();
                             let rhs = Cow::from(rhs);
 
                             match comparator {
@@ -285,8 +316,8 @@ impl Filter<LogEvent> for EventFilter {
                             }
                         }
                         // Otherwise, compare directly as strings.
-                        (Some(Value::Bytes(v)), _) => {
-                            let lhs = String::from_utf8_lossy(v);
+                        (Some(v @ (Value::Bytes(_) | Value::String(_))), _) => {
+                            let lhs = v.to_string_lossy();
 
                             match comparator {
                                 Comparison::Lt => lhs < rhs,
@@ -365,6 +396,7 @@ where
         match log.parse_path_and_get_value(field.as_str()).ok().flatten() {
             Some(Value::Boolean(v)) => func(v.to_string().into()),
             Some(Value::Bytes(v)) => func(String::from_utf8_lossy(v)),
+            Some(Value::String(v)) => func(Cow::Borrowed(v.as_ref())),
             Some(Value::Integer(v)) => func(v.to_string().into()),
             Some(Value::Float(v)) => func(v.to_string().into()),
             _ => false,
@@ -384,6 +416,7 @@ where
     Run::boxed(move |log: &LogEvent| {
         match log.parse_path_and_get_value(field.as_str()).ok().flatten() {
             Some(Value::Bytes(v)) => func(String::from_utf8_lossy(v)),
+            Some(Value::String(v)) => func(Cow::Borrowed(v.as_ref())),
             _ => false,
         }
     })
@@ -463,6 +496,8 @@ mod test {
     /// should pass when matched against the compiled source, and an `Event` that should fail.
     /// This is exported as public so any implementor of this lib can assert that each check
     /// still passes/fails in the context it's used.
+    // https://github.com/vectordotdev/vector/issues/23659
+    #[allow(clippy::too_many_lines, reason = "Preserve existing control flow")]
     fn get_checks() -> Vec<(&'static str, Event, Event)> {
         vec![
             // Tag exists.
@@ -814,6 +849,18 @@ mod test {
             ),
             // Float attribute match (negate w/-).
             ("-@a:0.75", log_event!["a" => 0.74], log_event!["a" => 0.75]),
+            // Attribute match with dot in name
+            (
+                "@a.b:x",
+                log_event!["a" => serde_json::json!({"b": "x"})],
+                Event::Log(LogEvent::from(Value::from(serde_json::json!({"a.b": "x"})))),
+            ),
+            // Attribute with dot in name (flattened key) - requires escaped quotes.
+            (
+                r#"@\"a.b\":x"#,
+                Event::Log(LogEvent::from(Value::from(serde_json::json!({"a.b": "x"})))),
+                log_event!["a" => serde_json::json!({"b": "x"})],
+            ),
             // Wildcard prefix.
             (
                 "*bla",
@@ -1239,9 +1286,9 @@ mod test {
             ),
             // negate OR of two values
             (
-                "-@field:value1 OR -@field:value2",
-                log_event!["field" => "value"],
-                log_event!["field" => "value2"],
+                "-@field1:value1 OR -@field2:value2",
+                log_event!["field1" => "value1"],
+                log_event!["field1" => "value1", "field2" => "value2"],
             ),
             // default AND of two values
             (
@@ -1575,6 +1622,11 @@ mod test {
     /// Test a `Matcher` by providing a `Filter<V>` and a processor that receives an
     /// `Event`, and returns a `V`. This allows testing against the pass/fail events that are returned
     /// from `get_checks()` and modifying into a type that allows for their processing.
+    // https://github.com/vectordotdev/vector/issues/23659
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "Preserve ownership and drop timing"
+    )]
     fn test_filter<V, F, P>(filter: F, processor: P)
     where
         V: std::fmt::Debug + Send + Sync + Clone + 'static,
@@ -1595,7 +1647,29 @@ mod test {
     #[test]
     /// Parse each Datadog Search Syntax query and check that it passes/fails.
     fn event_filter() {
-        test_filter(EventFilter, |ev| ev.into_log())
+        test_filter(EventFilter, vector_lib::event::Event::into_log);
+    }
+
+    #[test]
+    fn tag_equality_matches_byte_values() {
+        for query in ["tags:foo", "env:prod"] {
+            let config: DatadogSearchConfig = query.parse().unwrap();
+            let runner = DatadogSearchRunner::try_from(&config).unwrap();
+            let mut log = LogEvent::default();
+            log.insert(
+                vrl::event_path!("tags"),
+                Value::Array(vec![Value::Bytes(
+                    if query == "tags:foo" {
+                        "foo"
+                    } else {
+                        "env:prod"
+                    }
+                    .into(),
+                )]),
+            );
+
+            assert!(runner.matches(&Event::Log(log)), "query: {query}");
+        }
     }
 
     #[test]
@@ -1604,26 +1678,29 @@ mod test {
     }
 
     #[test]
+    // https://github.com/vectordotdev/vector/issues/23659
+    #[allow(
+        clippy::default_trait_access,
+        reason = "Preserve inferred default types"
+    )]
     fn check_datadog() {
         for (source, pass, fail) in get_checks() {
             let config: DatadogSearchConfig = source.parse().unwrap();
 
             // Every query should build successfully.
             let cond = config
-                .build(&Default::default())
-                .unwrap_or_else(|_| panic!("build failed: {}", source));
+                .build(&Default::default(), &MetricsStorage::default())
+                .unwrap_or_else(|_| panic!("build failed: {source}"));
 
             assert!(
                 cond.check_with_context(pass.clone()).0.is_ok(),
-                "should pass: {}\nevent: {}",
-                source,
+                "should pass: {source}\nevent: {}",
                 serde_json::to_string(&pass.as_log()).unwrap(),
             );
 
             assert!(
                 cond.check_with_context(fail.clone()).0.is_err(),
-                "should fail: {}\nevent: {}",
-                source,
+                "should fail: {source}\nevent: {}",
                 serde_json::to_string(&fail.as_log()).unwrap(),
             );
         }

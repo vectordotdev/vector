@@ -4,12 +4,11 @@ components: sinks: keep: {
 	title: "Keep"
 
 	classes: {
-		commonly_used: false
-		delivery:      "at_least_once"
-		development:   "beta"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "beta"
+		egress_method:     "batch"
 		service_providers: ["Keep"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -19,7 +18,6 @@ components: sinks: keep: {
 		send: {
 			batch: {
 				enabled:      true
-				common:       false
 				max_events:   1000
 				max_bytes:    1_048_576
 				timeout_secs: 1.0
@@ -54,7 +52,7 @@ components: sinks: keep: {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}
@@ -63,8 +61,7 @@ components: sinks: keep: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.keep.configuration
@@ -78,7 +75,7 @@ components: sinks: keep: {
 	how_it_works: {
 		setup: {
 			title: "Setup"
-			body:  """
+			body: """
 				1. Register for a free account at [platform.keephq.dev](\(urls.keep_platform))
 
 				2. Go to providers tab and setup vector as a provider

@@ -1,0 +1,43 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:9876
+  otlp/sink:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+
+exporters:
+  logging: {}
+  otlp:
+    endpoint: runner:4317
+    tls:
+      insecure: true
+  otlphttp:
+    endpoint: http://runner:4318
+    tls:
+      insecure: true
+
+extensions:
+  health_check:
+
+service:
+  telemetry:
+    logs:
+      level: debug
+  extensions: [health_check]
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [otlp, otlphttp]
+    # Keep sink-test records out of the source tests' receiver.
+    logs/sink:
+      receivers: [otlp/sink]
+      exporters: [logging]
+    traces:
+      receivers: [otlp]
+      exporters: [otlp, otlphttp]
+    metrics:
+      receivers: [otlp]
+      exporters: [otlp, otlphttp]

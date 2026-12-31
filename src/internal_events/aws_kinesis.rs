@@ -1,10 +1,13 @@
+use vector_lib::NamedInternalEvent;
 /// Used in both `aws_kinesis_streams` and `aws_kinesis_firehose` sinks
-use metrics::counter;
-use vector_lib::internal_event::InternalEvent;
-use vector_lib::internal_event::{error_stage, error_type, ComponentEventsDropped, UNINTENTIONAL};
+use vector_lib::counter;
+use vector_lib::internal_event::{
+    ComponentEventsDropped, CounterName, InternalEvent, UNINTENTIONAL, emit, error_stage,
+    error_type,
+};
 
-#[derive(Debug)]
-pub struct AwsKinesisStreamNoPartitionKeyError<'a> {
+#[derive(Debug, NamedInternalEvent)]
+pub(crate) struct AwsKinesisStreamNoPartitionKeyError<'a> {
     pub partition_key_field: &'a str,
 }
 
@@ -17,16 +20,15 @@ impl InternalEvent for AwsKinesisStreamNoPartitionKeyError<'_> {
             partition_key_field = %self.partition_key_field,
             error_type = error_type::PARSER_FAILED,
             stage = error_stage::PROCESSING,
-
         );
 
         counter!(
-            "component_errors_total",
+            CounterName::ComponentErrorsTotal,
             "error_type" => error_type::PARSER_FAILED,
             "stage" => error_stage::PROCESSING,
         )
         .increment(1);
 
-        emit!(ComponentEventsDropped::<UNINTENTIONAL> { count: 1, reason });
+        emit(ComponentEventsDropped::<UNINTENTIONAL> { count: 1, reason });
     }
 }

@@ -1,13 +1,23 @@
-use std::{collections::HashMap, fmt, task::Poll, time::Instant};
+use std::{
+    collections::HashMap,
+    fmt,
+    future::poll_fn,
+    task::{Context, Poll},
+    time::Instant,
+};
 
-use futures::{Stream, StreamExt};
+use futures::Stream;
 use futures_util::{pending, poll};
 use indexmap::IndexMap;
 use tokio::sync::mpsc;
 use tokio_util::sync::ReusableBoxFuture;
 use vector_buffers::topology::channel::BufferSender;
 
-use crate::{config::ComponentKey, event::EventArray};
+use crate::{
+    config::ComponentKey,
+    event::{EventArray, EventContainer},
+    utilization::UtilizationComponentSender,
+};
 
 pub enum ControlMessage {
     /// Adds a new sink to the fanout.
@@ -45,15 +55,17 @@ pub type ControlChannel = mpsc::UnboundedSender<ControlMessage>;
 pub struct Fanout {
     senders: IndexMap<ComponentKey, Option<Sender>>,
     control_channel: mpsc::UnboundedReceiver<ControlMessage>,
+    upstream_component: ComponentKey,
 }
 
 impl Fanout {
-    pub fn new() -> (Self, ControlChannel) {
+    pub fn new(upstream_component: ComponentKey) -> (Self, ControlChannel) {
         let (control_tx, control_rx) = mpsc::unbounded_channel();
 
         let fanout = Self {
-            senders: Default::default(),
+            senders: IndexMap::default(),
             control_channel: control_rx,
+            upstream_component,
         };
 
         (fanout, control_tx)
@@ -108,11 +120,31 @@ impl Fanout {
         }
     }
 
+    /// Waits for the next control message and applies it.
+    ///
+    /// Returns `true` if a message was processed, `false` if the control
+    /// channel was closed.
+    pub async fn recv_control_message(&mut self) -> bool {
+        poll_fn(|cx| self.poll_control_message(cx)).await
+    }
+
+    /// Polls for the next control message and applies it.
+    ///
+    /// Returns `Ready(true)` if a message was processed, `Ready(false)` if the control channel was
+    /// closed.
+    pub(crate) fn poll_control_message(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
+        self.control_channel.poll_recv(cx).map(|message| {
+            message
+                .map(|message| self.apply_control_message(message))
+                .is_some()
+        })
+    }
+
     /// Apply a control message directly against this instance.
     ///
     /// This method should not be used if there is an active `SendGroup` being processed.
     fn apply_control_message(&mut self, message: ControlMessage) {
-        trace!("Processing control message outside of send: {:?}", message);
+        trace!("Processing control message outside of send: {message:?}");
 
         match message {
             ControlMessage::Add(id, sink) => self.add(id, sink),
@@ -157,6 +189,8 @@ impl Fanout {
     /// This function will send events until the provided stream finishes. It will also block on the
     /// resolution of any pending reload before proceeding with a send operation, similar to `send`.
     ///
+    /// Time spent blocked on a send is reported to `utilization` as wait time.
+    ///
     /// # Panics
     ///
     /// This method can panic if the fanout receives a control message that violates some invariant
@@ -170,12 +204,34 @@ impl Fanout {
     pub async fn send_stream(
         &mut self,
         events: impl Stream<Item = (EventArray, Instant)>,
+        utilization: UtilizationComponentSender,
     ) -> crate::Result<()> {
         tokio::pin!(events);
-        while let Some((event_array, send_reference)) = events.next().await {
-            self.send(event_array, Some(send_reference)).await?;
+        // Control messages are also applied while waiting for events, so that removing or pausing a
+        // sink drops its sender even if no further events arrive.
+        let mut control_channel_open = true;
+        loop {
+            tokio::select! {
+                biased;
+
+                open = self.recv_control_message(), if control_channel_open => {
+                    control_channel_open = open;
+                }
+                // The stream may do work without its input being ready, e.g. on a timer, so any
+                // wait ends when it is polled.
+                item = poll_fn(|cx| {
+                    utilization.stop_wait();
+                    events.as_mut().poll_next(cx)
+                }) => match item {
+                    Some((event_array, send_reference)) => {
+                        utilization
+                            .wait_on(self.send(event_array, Some(send_reference)))
+                            .await?;
+                    }
+                    None => return Ok(()),
+                },
+            }
         }
-        Ok(())
     }
 
     /// Send a batch of events to all connected sinks.
@@ -206,6 +262,27 @@ impl Fanout {
         // Wait for any senders that are paused to be replaced first before continuing with the send.
         self.wait_for_replacements().await;
 
+        // Drop empty event batches before they reach any downstream buffer, this is technically
+        // programmer error. In debug/test builds the `debug_assert!` makes the underlying bug fail
+        // loudly.
+        debug_assert!(
+            !events.is_empty(),
+            "Fanout received empty event batch from upstream component '{}'",
+            self.upstream_component,
+        );
+        // TODO: Wrap the conditional below with `std::hint::unlikely` once it stabilizes. This is an
+        // applicable situation to use it in since the following conditional should never evaluate to
+        // true.
+        #[cfg(not(debug_assertions))]
+        if events.is_empty() {
+            warn!(
+                message = "Dropping empty event batch emitted by upstream component. This is likely a bug in that component.",
+                component_id = %self.upstream_component,
+                downstream_count = self.senders.len(),
+            );
+            return Ok(());
+        }
+
         // Nothing to send if we have no sender.
         if self.senders.is_empty() {
             trace!("No senders present.");
@@ -232,13 +309,13 @@ impl Fanout {
                 biased;
 
                 maybe_msg = self.control_channel.recv(), if control_channel_open => {
-                    trace!("Processing control message inside of send: {:?}", maybe_msg);
+                    trace!("Processing control message inside of send: {maybe_msg:?}");
 
                     // During a send operation, control messages must be applied via the
                     // `SendGroup`, since it has exclusive access to the senders.
                     match maybe_msg {
                         Some(ControlMessage::Add(id, sink)) => {
-                            send_group.add(id, sink);
+                            send_group.add(&id, sink);
                         },
                         Some(ControlMessage::Remove(id)) => {
                             send_group.remove(&id);
@@ -318,6 +395,10 @@ impl<'a> SendGroup<'a> {
 
     fn try_detach_send(&mut self, id: &ComponentKey) -> bool {
         if let Some(send) = self.sends.remove(id) {
+            // Deliberately not instrumented with the current span: this drains a send to a sink
+            // that has just been detached from the topology, so it is unrelated to the upstream
+            // component that owns this fanout. Attaching the current span would mis-tag this
+            // task's logs with the upstream component's identity rather than the detached sink's.
             tokio::spawn(async move {
                 if let Err(e) = send.await {
                     warn!(
@@ -332,8 +413,7 @@ impl<'a> SendGroup<'a> {
         }
     }
 
-    #[allow(clippy::needless_pass_by_value)]
-    fn add(&mut self, id: ComponentKey, sink: BufferSender<EventArray>) {
+    fn add(&mut self, id: &ComponentKey, sink: BufferSender<EventArray>) {
         // When we're in the middle of a send, we can only keep track of the new sink, but can't
         // actually send to it, as we don't have the item to send... so only add it to `senders`.
         assert!(
@@ -460,57 +540,61 @@ impl Sender {
 
 #[cfg(test)]
 mod tests {
-    use std::mem;
-    use std::num::NonZeroUsize;
+    use std::{mem, num::NonZeroUsize, pin::pin, task::Poll, time::Instant};
 
     use futures::poll;
     use tokio::sync::mpsc::UnboundedSender;
     use tokio_test::{assert_pending, assert_ready, task::spawn};
     use tracing::Span;
     use vector_buffers::{
+        WhenFull,
         topology::{
             builder::TopologyBuilder,
             channel::{BufferReceiver, BufferSender},
         },
-        WhenFull,
     };
-    use vrl::value::Value;
+    use vector_common::{gauge, internal_event::GaugeName};
+    use vrl::{event_path, value::Value};
 
     use super::{ControlMessage, Fanout};
-    use crate::event::{Event, EventArray, LogEvent};
-    use crate::test_util::{collect_ready, collect_ready_events};
-    use crate::{config::ComponentKey, event::EventContainer};
+    use crate::{
+        config::ComponentKey,
+        event::{Event, EventArray, EventContainer, LogEvent},
+        test_util::{collect_ready, collect_ready_events},
+        utilization::UtilizationEmitter,
+    };
 
-    async fn build_sender_pair(
+    fn build_sender_pair(
         capacity: usize,
     ) -> (BufferSender<EventArray>, BufferReceiver<EventArray>) {
         TopologyBuilder::standalone_memory(
             NonZeroUsize::new(capacity).expect("capacity must be nonzero"),
             WhenFull::Block,
             &Span::current(),
+            None,
+            None,
         )
-        .await
     }
 
-    async fn build_sender_pairs(
+    fn build_sender_pairs(
         capacities: &[usize],
     ) -> Vec<(BufferSender<EventArray>, BufferReceiver<EventArray>)> {
         let mut pairs = Vec::new();
         for capacity in capacities {
-            pairs.push(build_sender_pair(*capacity).await);
+            pairs.push(build_sender_pair(*capacity));
         }
         pairs
     }
 
-    async fn fanout_from_senders(
+    fn fanout_from_senders(
         capacities: &[usize],
     ) -> (
         Fanout,
         UnboundedSender<ControlMessage>,
         Vec<BufferReceiver<EventArray>>,
     ) {
-        let (mut fanout, control) = Fanout::new();
-        let pairs = build_sender_pairs(capacities).await;
+        let (mut fanout, control) = Fanout::new(ComponentKey::from("test_upstream"));
+        let pairs = build_sender_pairs(capacities);
 
         let mut receivers = Vec::new();
         for (i, (sender, receiver)) in pairs.into_iter().enumerate() {
@@ -521,13 +605,13 @@ mod tests {
         (fanout, control, receivers)
     }
 
-    async fn add_sender_to_fanout(
+    fn add_sender_to_fanout(
         fanout: &mut Fanout,
         receivers: &mut Vec<BufferReceiver<EventArray>>,
         sender_id: usize,
         capacity: usize,
     ) {
-        let (sender, receiver) = build_sender_pair(capacity).await;
+        let (sender, receiver) = build_sender_pair(capacity);
         receivers.push(receiver);
 
         fanout.add(ComponentKey::from(sender_id.to_string()), sender);
@@ -541,13 +625,13 @@ mod tests {
             .expect("sending control message should not fail");
     }
 
-    async fn replace_sender_in_fanout(
+    fn replace_sender_in_fanout(
         control: &UnboundedSender<ControlMessage>,
         receivers: &mut [BufferReceiver<EventArray>],
         sender_id: usize,
         capacity: usize,
     ) -> BufferReceiver<EventArray> {
-        let (sender, receiver) = build_sender_pair(capacity).await;
+        let (sender, receiver) = build_sender_pair(capacity);
         let old_receiver = mem::replace(&mut receivers[sender_id], receiver);
 
         control
@@ -566,13 +650,13 @@ mod tests {
         old_receiver
     }
 
-    async fn start_sender_replace(
+    fn start_sender_replace(
         control: &UnboundedSender<ControlMessage>,
         receivers: &mut [BufferReceiver<EventArray>],
         sender_id: usize,
         capacity: usize,
     ) -> (BufferReceiver<EventArray>, BufferSender<EventArray>) {
-        let (sender, receiver) = build_sender_pair(capacity).await;
+        let (sender, receiver) = build_sender_pair(capacity);
         let old_receiver = mem::replace(&mut receivers[sender_id], receiver);
 
         control
@@ -607,7 +691,7 @@ mod tests {
             .expect("must have at least one event");
         let event = event.into_log();
         event
-            .get("message")
+            .get(event_path!("message"))
             .and_then(Value::as_bytes)
             .and_then(|b| String::from_utf8(b.to_vec()).ok())
             .expect("must be valid log event with `message` field")
@@ -615,20 +699,23 @@ mod tests {
 
     #[tokio::test]
     async fn fanout_writes_to_all() {
-        let (mut fanout, _, receivers) = fanout_from_senders(&[2, 2]).await;
+        let (mut fanout, _, receivers) = fanout_from_senders(&[2, 2]);
         let events = make_event_array(2);
 
         let clones = events.clone();
         fanout.send(clones, None).await.expect("should not fail");
 
         for receiver in receivers {
-            assert_eq!(collect_ready(receiver.into_stream()), &[events.clone()]);
+            assert_eq!(
+                collect_ready(receiver.into_stream()),
+                std::slice::from_ref(&events)
+            );
         }
     }
 
     #[tokio::test]
     async fn fanout_notready() {
-        let (mut fanout, _, mut receivers) = fanout_from_senders(&[2, 1, 2]).await;
+        let (mut fanout, _, mut receivers) = fanout_from_senders(&[2, 1, 2]);
         let events = make_events(2);
 
         // First send should immediately complete because all senders have capacity:
@@ -657,7 +744,7 @@ mod tests {
 
     #[tokio::test]
     async fn fanout_grow() {
-        let (mut fanout, _, mut receivers) = fanout_from_senders(&[4, 4]).await;
+        let (mut fanout, _, mut receivers) = fanout_from_senders(&[4, 4]);
         let events = make_events(3);
 
         // Send in the first two events to our initial two senders:
@@ -671,7 +758,7 @@ mod tests {
             .expect("should not fail");
 
         // Now add a third sender:
-        add_sender_to_fanout(&mut fanout, &mut receivers, 2, 4).await;
+        add_sender_to_fanout(&mut fanout, &mut receivers, 2, 4);
 
         // Send in the last event which all three senders will now get:
         fanout
@@ -692,7 +779,7 @@ mod tests {
 
     #[tokio::test]
     async fn fanout_shrink() {
-        let (mut fanout, control, receivers) = fanout_from_senders(&[4, 4]).await;
+        let (mut fanout, control, receivers) = fanout_from_senders(&[4, 4]);
         let events = make_events(3);
 
         // Send in the first two events to our initial two senders:
@@ -722,6 +809,41 @@ mod tests {
                 expected_events[i]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn fanout_send_stream_removes_sender_while_idle() {
+        assert_send_stream_drops_sender_while_idle(ControlMessage::Remove(ComponentKey::from("0")))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn fanout_send_stream_pauses_sender_while_idle() {
+        assert_send_stream_drops_sender_while_idle(ControlMessage::Pause(ComponentKey::from("0")))
+            .await;
+    }
+
+    async fn assert_send_stream_drops_sender_while_idle(message: ControlMessage) {
+        let (mut fanout, control, mut receivers) = fanout_from_senders(&[4]);
+        let (_, registry) = UtilizationEmitter::new();
+        let utilization = registry.add_component(
+            ComponentKey::from("test_upstream"),
+            gauge!(GaugeName::Utilization),
+        );
+        let mut send_stream = spawn(fanout.send_stream(
+            futures::stream::pending::<(EventArray, Instant)>(),
+            utilization,
+        ));
+        assert_pending!(send_stream.poll());
+
+        control
+            .send(message)
+            .expect("sending control message should not fail");
+        assert_pending!(send_stream.poll());
+        assert!(matches!(
+            poll!(pin!(receivers[0].next())),
+            Poll::Ready(None)
+        ));
     }
 
     #[tokio::test]
@@ -768,7 +890,7 @@ mod tests {
         ];
 
         for (sender_id, should_complete, expected_last_seen) in cases {
-            let (mut fanout, control, mut receivers) = fanout_from_senders(&[2, 1, 2]).await;
+            let (mut fanout, control, mut receivers) = fanout_from_senders(&[2, 1, 2]);
 
             // First send should immediately complete because all senders have capacity:
             let mut first_send = spawn(fanout.send(events[0].clone().into(), None));
@@ -808,7 +930,7 @@ mod tests {
 
     #[tokio::test]
     async fn fanout_no_sinks() {
-        let (mut fanout, _) = Fanout::new();
+        let (mut fanout, _) = Fanout::new(ComponentKey::from("test_upstream"));
         let events = make_events(2);
 
         fanout
@@ -821,9 +943,19 @@ mod tests {
             .expect("should not fail");
     }
 
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    #[should_panic(expected = "Fanout received empty event batch from upstream component")]
+    async fn fanout_panics_on_empty_event_array_in_debug_builds() {
+        let (mut fanout, _, _receivers) = fanout_from_senders(&[2, 2]);
+        let empty: EventArray = Vec::<LogEvent>::new().into();
+
+        _ = fanout.send(empty, None).await;
+    }
+
     #[tokio::test]
     async fn fanout_replace() {
-        let (mut fanout, control, mut receivers) = fanout_from_senders(&[4, 4, 4]).await;
+        let (mut fanout, control, mut receivers) = fanout_from_senders(&[4, 4, 4]);
         let events = make_events(3);
 
         // First two sends should immediately complete because all senders have capacity:
@@ -837,7 +969,7 @@ mod tests {
             .expect("should not fail");
 
         // Replace the first sender with a brand new one before polling again:
-        let old_first_receiver = replace_sender_in_fanout(&control, &mut receivers, 0, 4).await;
+        let old_first_receiver = replace_sender_in_fanout(&control, &mut receivers, 0, 4);
 
         // And do the third send which should also complete since all senders still have capacity:
         fanout
@@ -864,7 +996,7 @@ mod tests {
 
     #[tokio::test]
     async fn fanout_wait() {
-        let (mut fanout, control, mut receivers) = fanout_from_senders(&[4, 4]).await;
+        let (mut fanout, control, mut receivers) = fanout_from_senders(&[4, 4]);
         let events = make_events(3);
 
         // First two sends should immediately complete because all senders have capacity:
@@ -877,7 +1009,7 @@ mod tests {
         // doesn't let any writes through until we replace it properly.  We get back the receiver
         // we've replaced, but also the sender that we want to eventually install:
         let (old_first_receiver, new_first_sender) =
-            start_sender_replace(&control, &mut receivers, 0, 4).await;
+            start_sender_replace(&control, &mut receivers, 0, 4);
 
         // Third send should return pending because now we have an in-flight replacement:
         let mut third_send = spawn(fanout.send(events[2].clone().into(), None));

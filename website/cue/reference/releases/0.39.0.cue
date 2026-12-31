@@ -1,8 +1,7 @@
 package metadata
 
 releases: "0.39.0": {
-	date:     "2024-06-17"
-	codename: ""
+	date: "2024-06-17"
 
 	whats_next: []
 
@@ -71,7 +70,7 @@ releases: "0.39.0": {
 			contributors: ["NishantJoshi00"]
 		},
 		{
-			type: "enhancement"
+			type: "perf"
 			description: """
 				Vector's start-up time was greatly improved when loading configurations including many `remap` transforms.
 				"""
@@ -93,7 +92,7 @@ releases: "0.39.0": {
 				"""
 		},
 		{
-			type: "feat"
+			type: "perf"
 			description: """
 				The `kafka` source will now consume less memory by not over allocating buffers while reading.
 				"""

@@ -1,71 +1,89 @@
-use metrics::counter;
 #[cfg(feature = "sources-pulsar")]
 use metrics::Counter;
-use vector_lib::internal_event::{
-    error_stage, error_type, ComponentEventsDropped, InternalEvent, UNINTENTIONAL,
+#[cfg(feature = "sources-pulsar")]
+use vector_lib::{
+    counter,
+    internal_event::{CounterName, error_stage, error_type},
 };
 
-#[derive(Debug)]
-pub struct PulsarSendingError {
-    pub count: usize,
-    pub error: vector_lib::Error,
-}
+#[cfg(feature = "sinks-pulsar")]
+pub(crate) use self::sink::*;
 
-impl InternalEvent for PulsarSendingError {
-    fn emit(self) {
-        let reason = "A Pulsar sink generated an error.";
-        error!(
-            message = reason,
-            error = %self.error,
-            error_type = error_type::REQUEST_FAILED,
-            stage = error_stage::SENDING,
+#[cfg(feature = "sinks-pulsar")]
+mod sink {
+    use vector_lib::{
+        NamedInternalEvent, counter,
+        internal_event::{
+            ComponentEventsDropped, CounterName, InternalEvent, UNINTENTIONAL, emit, error_stage,
+            error_type,
+        },
+    };
 
-        );
-        counter!(
-            "component_errors_total",
-            "error_type" => error_type::REQUEST_FAILED,
-            "stage" => error_stage::SENDING,
-        )
-        .increment(1);
-        emit!(ComponentEventsDropped::<UNINTENTIONAL> {
-            count: self.count,
-            reason,
-        });
+    #[derive(Debug, NamedInternalEvent)]
+    pub(crate) struct PulsarSendingError {
+        pub count: usize,
+        pub error: vector_lib::Error,
     }
-}
 
-pub struct PulsarPropertyExtractionError<F: std::fmt::Display> {
-    pub property_field: F,
-}
+    impl InternalEvent for PulsarSendingError {
+        fn emit(self) {
+            let reason = "A Pulsar sink generated an error.";
+            error!(
+                message = reason,
+                error = %self.error,
+                error_type = error_type::REQUEST_FAILED,
+                stage = error_stage::SENDING,
+            );
+            counter!(
+                CounterName::ComponentErrorsTotal,
+                "error_type" => error_type::REQUEST_FAILED,
+                "stage" => error_stage::SENDING,
+            )
+            .increment(1);
+            emit(ComponentEventsDropped::<UNINTENTIONAL> {
+                count: self.count,
+                reason,
+            });
+        }
+    }
 
-impl<F: std::fmt::Display> InternalEvent for PulsarPropertyExtractionError<F> {
-    fn emit(self) {
-        error!(
-            message = "Failed to extract properties. Value should be a map of String -> Bytes.",
-            error_code = "extracting_property",
-            error_type = error_type::PARSER_FAILED,
-            stage = error_stage::PROCESSING,
-            property_field = %self.property_field,
+    #[derive(NamedInternalEvent)]
+    pub(crate) struct PulsarPropertyExtractionError<F: std::fmt::Display> {
+        pub property_field: F,
+    }
 
-        );
-        counter!(
-            "component_errors_total",
-            "error_code" => "extracting_property",
-            "error_type" => error_type::PARSER_FAILED,
-            "stage" => error_stage::PROCESSING,
-        )
-        .increment(1);
+    impl<F: std::fmt::Display> InternalEvent for PulsarPropertyExtractionError<F> {
+        fn emit(self) {
+            error!(
+                message = "Failed to extract properties. Value should be a map of String -> Bytes.",
+                error_code = "extracting_property",
+                error_type = error_type::PARSER_FAILED,
+                stage = error_stage::PROCESSING,
+                property_field = %self.property_field,
+            );
+            counter!(
+                CounterName::ComponentErrorsTotal,
+                "error_code" => "extracting_property",
+                "error_type" => error_type::PARSER_FAILED,
+                "stage" => error_stage::PROCESSING,
+            )
+            .increment(1);
+        }
     }
 }
 
 #[cfg(feature = "sources-pulsar")]
-pub enum PulsarErrorEventType {
+pub(crate) enum PulsarErrorEventType {
     Read,
     Ack,
     NAck,
 }
 
 #[cfg(feature = "sources-pulsar")]
+#[expect(
+    unreachable_pub,
+    reason = "`registered_event!` generates a public handle with this type as `InternalEventHandle::Data`"
+)]
 pub struct PulsarErrorEventData {
     pub msg: String,
     pub error_type: PulsarErrorEventType,
@@ -75,21 +93,21 @@ pub struct PulsarErrorEventData {
 registered_event!(
     PulsarErrorEvent => {
         ack_errors: Counter = counter!(
-            "component_errors_total",
+            CounterName::ComponentErrorsTotal,
             "error_code" => "acknowledge_message",
             "error_type" => error_type::ACKNOWLEDGMENT_FAILED,
             "stage" => error_stage::RECEIVING,
         ),
 
         nack_errors: Counter = counter!(
-            "component_errors_total",
+            CounterName::ComponentErrorsTotal,
             "error_code" => "negative_acknowledge_message",
             "error_type" => error_type::ACKNOWLEDGMENT_FAILED,
             "stage" => error_stage::RECEIVING,
         ),
 
         read_errors: Counter = counter!(
-            "component_errors_total",
+            CounterName::ComponentErrorsTotal,
             "error_code" => "reading_message",
             "error_type" => error_type::READER_FAILED,
             "stage" => error_stage::RECEIVING,
@@ -105,7 +123,6 @@ registered_event!(
                     error_code = "reading_message",
                     error_type = error_type::READER_FAILED,
                     stage = error_stage::RECEIVING,
-
                 );
 
                 self.read_errors.increment(1_u64);
@@ -117,7 +134,6 @@ registered_event!(
                     error_code = "acknowledge_message",
                     error_type = error_type::ACKNOWLEDGMENT_FAILED,
                     stage = error_stage::RECEIVING,
-
                 );
 
                 self.ack_errors.increment(1_u64);
@@ -129,7 +145,6 @@ registered_event!(
                     error_code = "negative_acknowledge_message",
                     error_type = error_type::ACKNOWLEDGMENT_FAILED,
                     stage = error_stage::RECEIVING,
-
                 );
 
                 self.nack_errors.increment(1_u64);

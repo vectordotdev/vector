@@ -11,29 +11,23 @@
 //!   - Only counters and histograms can be aggregated as there is no meaningful
 //!     way to aggregate gauges or summaries.
 
-use base64::prelude::BASE64_URL_SAFE;
-use base64::Engine;
 use std::{collections::HashMap, net::SocketAddr};
 
+use base64::{Engine, prelude::BASE64_URL_SAFE};
 use bytes::Bytes;
 use itertools::Itertools;
-use vector_lib::config::LogNamespace;
-use vector_lib::configurable::configurable_component;
-use warp::http::HeaderMap;
+use vector_lib::{config::LogNamespace, configurable::configurable_component};
+use warp::http::{HeaderMap, StatusCode};
 
 use super::parser;
-use crate::common::http::server_auth::HttpServerAuthConfig;
-use crate::common::http::ErrorMessage;
-use crate::http::KeepaliveConfig;
 use crate::{
-    config::{
-        GenerateConfig, SourceAcknowledgementsConfig, SourceConfig, SourceContext, SourceOutput,
-    },
+    common::http::{ErrorMessage, server_auth::HttpServerAuthConfig},
+    config::{GenerateConfig, SourceConfig, SourceContext, SourceOutput},
     event::Event,
-    serde::bool_or_struct,
+    http::KeepaliveConfig,
     sources::{
         self,
-        util::{http::HttpMethod, HttpSource},
+        util::{HttpSource, http::HttpMethod},
     },
     tls::TlsEnableableConfig,
 };
@@ -51,18 +45,10 @@ pub struct PrometheusPushgatewayConfig {
     #[configurable(metadata(docs::examples = "0.0.0.0:9091"))]
     address: SocketAddr,
 
-    #[configurable(derived)]
     tls: Option<TlsEnableableConfig>,
 
-    #[configurable(derived)]
-    #[configurable(metadata(docs::advanced))]
     auth: Option<HttpServerAuthConfig>,
 
-    #[configurable(derived)]
-    #[serde(default, deserialize_with = "bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
-
-    #[configurable(derived)]
     #[serde(default)]
     keepalive: KeepaliveConfig,
 
@@ -75,12 +61,11 @@ pub struct PrometheusPushgatewayConfig {
 }
 
 impl GenerateConfig for PrometheusPushgatewayConfig {
-    fn generate_config() -> toml::Value {
-        toml::Value::try_from(Self {
+    fn generate_config() -> serde_json::Value {
+        serde_json::to_value(Self {
             address: "127.0.0.1:9091".parse().unwrap(),
             tls: None,
             auth: None,
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             aggregate_metrics: false,
             keepalive: KeepaliveConfig::default(),
         })
@@ -94,17 +79,18 @@ impl SourceConfig for PrometheusPushgatewayConfig {
     async fn build(&self, cx: SourceContext) -> crate::Result<sources::Source> {
         let source = PushgatewaySource {
             aggregate_metrics: self.aggregate_metrics,
+            log_namespace: cx.log_namespace(None),
         };
         source.run(
             self.address,
             "",
             HttpMethod::Post,
-            http::StatusCode::OK,
+            StatusCode::OK,
             false,
             self.tls.as_ref(),
+            None,
             self.auth.as_ref(),
             cx,
-            self.acknowledgements,
             self.keepalive.clone(),
         )
     }
@@ -121,6 +107,7 @@ impl SourceConfig for PrometheusPushgatewayConfig {
 #[derive(Clone)]
 struct PushgatewaySource {
     aggregate_metrics: bool,
+    log_namespace: LogNamespace,
 }
 
 impl PushgatewaySource {
@@ -130,6 +117,14 @@ impl PushgatewaySource {
 }
 
 impl HttpSource for PushgatewaySource {
+    fn name() -> &'static str {
+        PrometheusPushgatewayConfig::NAME
+    }
+
+    fn log_namespace(&self) -> LogNamespace {
+        self.log_namespace
+    }
+
     fn build_events(
         &self,
         body: Bytes,
@@ -144,8 +139,8 @@ impl HttpSource for PushgatewaySource {
         parser::parse_text_with_overrides(&body, path_labels, self.aggregation_enabled()).map_err(
             |error| {
                 ErrorMessage::new(
-                    http::StatusCode::UNPROCESSABLE_ENTITY,
-                    format!("Failed to parse metrics body: {}", error),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("Failed to parse metrics body: {error}"),
                 )
             },
         )
@@ -155,7 +150,7 @@ impl HttpSource for PushgatewaySource {
 fn parse_path_labels(path: &str) -> Result<Vec<(String, String)>, ErrorMessage> {
     if !path.starts_with("/metrics/job") {
         return Err(ErrorMessage::new(
-            http::StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
             "Path must begin with '/metrics/job'".to_owned(),
         ));
     }
@@ -175,7 +170,7 @@ fn parse_path_labels(path: &str) -> Result<Vec<(String, String)>, ErrorMessage> 
         .map(|mut c| {
             c.next().zip(c.next()).ok_or_else(|| {
                 ErrorMessage::new(
-                    http::StatusCode::BAD_REQUEST,
+                    StatusCode::BAD_REQUEST,
                     "Request path must have an even number of segments to form grouping key"
                         .to_string(),
                 )
@@ -208,12 +203,12 @@ fn decode_label_pair(k: &str, v: &str) -> Result<(String, String), ErrorMessage>
         // An empty job label isn't valid, so return an error if that's the key
         if stripped_key == "job" {
             return Err(ErrorMessage::new(
-                http::StatusCode::BAD_REQUEST,
+                StatusCode::BAD_REQUEST,
                 "Job must not have an empty value".to_owned(),
             ));
         }
 
-        return Ok((stripped_key.to_owned(), "".to_owned()));
+        return Ok((stripped_key.to_owned(), String::new()));
     }
 
     // The Prometheus Pushgateway has a fairly permissive base64 implementation
@@ -233,21 +228,15 @@ fn decode_label_pair(k: &str, v: &str) -> Result<(String, String), ErrorMessage>
 
     let decoded_bytes = BASE64_URL_SAFE.decode(padded_value).map_err(|_| {
         ErrorMessage::new(
-            http::StatusCode::BAD_REQUEST,
-            format!(
-                "Grouping key invalid - invalid base64 value for key {}: {}",
-                k, v
-            ),
+            StatusCode::BAD_REQUEST,
+            format!("Grouping key invalid - invalid base64 value for key {k}: {v}"),
         )
     })?;
 
     let decoded = String::from_utf8(decoded_bytes).map_err(|_| {
         ErrorMessage::new(
-            http::StatusCode::BAD_REQUEST,
-            format!(
-                "Grouping key invalid - invalid UTF-8 in decoded base64 value for key {}",
-                k
-            ),
+            StatusCode::BAD_REQUEST,
+            format!("Grouping key invalid - invalid UTF-8 in decoded base64 value for key {k}"),
         )
     })?;
 
@@ -256,13 +245,20 @@ fn decode_label_pair(k: &str, v: &str) -> Result<(String, String), ErrorMessage>
 
 #[cfg(test)]
 mod test {
-    use super::*;
-    use crate::test_util::components::{assert_source_compliance, HTTP_PUSH_SOURCE_TAGS};
-    use crate::test_util::wait_for_tcp;
-    use crate::{test_util, SourceSender};
     use chrono::{TimeZone, Timelike, Utc};
-    use vector_lib::event::{EventStatus, Metric, MetricKind, MetricValue};
-    use vector_lib::tls::MaybeTlsSettings;
+    use vector_lib::{
+        event::{EventStatus, Metric, MetricKind, MetricValue},
+        tls::MaybeTlsSettings,
+    };
+
+    use super::*;
+    use crate::{
+        SourceSender, test_util,
+        test_util::{
+            components::{HTTP_PUSH_SOURCE_TAGS, assert_source_compliance},
+            wait_for_tcp,
+        },
+    };
 
     fn events_to_metrics(events: Vec<Event>) -> Vec<Metric> {
         events.into_iter().map(Event::into_metric).collect()
@@ -364,16 +360,19 @@ mod test {
     async fn test_whole_request_happy_path_https() {
         whole_request_happy_path(Some(TlsEnableableConfig::test_config())).await;
     }
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Splitting this source routine is deferred to keep the lint cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
+    )]
     async fn whole_request_happy_path(tls: Option<TlsEnableableConfig>) {
         assert_source_compliance(&HTTP_PUSH_SOURCE_TAGS, async {
-            let address = test_util::next_addr();
+            let (_guard, address) = test_util::addr::next_addr();
             let (tx, rx) = SourceSender::new_test_finalize(EventStatus::Delivered);
 
             let source = PrometheusPushgatewayConfig {
                 address,
                 auth: None,
                 tls: tls.clone(),
-                acknowledgements: SourceAcknowledgementsConfig::default(),
                 keepalive: KeepaliveConfig::default(),
                 aggregate_metrics: true,
             };
@@ -388,13 +387,7 @@ mod test {
                 .unwrap()
                 .http_protocol_name();
             let push_path = "metrics/job/async_worker";
-            let push_url = format!(
-                "{}://{}:{}/{}",
-                proto,
-                address.ip(),
-                address.port(),
-                push_path
-            );
+            let push_url = format!("{proto}://{}:{}/{push_path}", address.ip(), address.port());
             let push_body = r#"
                 # TYPE jobs_total counter
                 # HELP jobs_total Total number of jobs
@@ -450,7 +443,7 @@ mod test {
                             1.0 => 0, 2.5 => 0, 5.0 => 0, 10.0 => 1
                         ],
                         count: 1,
-                        sum: 8.0,
+                        sum: Some(8.0),
                     },
                 )
                 .with_tags(Some(

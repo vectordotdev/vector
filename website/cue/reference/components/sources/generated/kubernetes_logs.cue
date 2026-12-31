@@ -12,6 +12,8 @@ generated: components: sources: kubernetes_logs: configuration: {
 		type: bool: default: true
 	}
 	data_dir: {
+		deprecated:         true
+		deprecated_message: "Use the global `data_dir` and [migrate existing checkpoints](https://vector.dev/deprecations/#source-data-dir)."
 		description: """
 			The directory used to persist file checkpoint positions.
 
@@ -60,7 +62,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: ""
+			default:  ""
 			examples: ["metadata.name!=pod-name-to-exclude", "metadata.name!=pod-name-to-exclude,metadata.name=mypod"]
 		}
 	}
@@ -75,7 +77,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: ""
+			default:  ""
 			examples: ["my_custom_label!=my_value", "my_custom_label!=my_value,my_other_custom_label=my_value"]
 		}
 	}
@@ -90,7 +92,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: ""
+			default:  ""
 			examples: ["my_custom_label!=my_value", "my_custom_label!=my_value,my_other_custom_label=my_value"]
 		}
 	}
@@ -128,7 +130,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 		required:    false
 		type: uint: {
 			examples: [
-				600,
+				600
 			]
 			unit: "seconds"
 		}
@@ -138,7 +140,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 		required:    false
 		type: array: {
 			default: [
-				"**/*",
+				"**/*"
 			]
 			items: type: string: examples: ["**/include/**"]
 		}
@@ -154,19 +156,21 @@ generated: components: sources: kubernetes_logs: configuration: {
 		required: false
 		type: string: examples: [".ingest_timestamp", "ingest_ts"]
 	}
+	insert_namespace_fields: {
+		description: """
+			Specifies whether or not to enrich logs with namespace fields.
+
+			Setting to `false` prevents Vector from pulling in namespaces and thus namespace label fields will not
+			be available. This helps reduce load on the `kube-apiserver` and lowers daemonset memory usage in clusters
+			with many namespaces.
+			"""
+		required: false
+		type: bool: default: true
+	}
 	internal_metrics: {
 		description: "Configuration of internal metrics for file-based components."
 		required:    false
-		type: object: options: include_file_tag: {
-			description: """
-				Whether or not to include the "file" tag on the component's corresponding internal metrics.
-
-				This is useful for distinguishing between different files while monitoring. However, the tag's
-				cardinality is unbounded.
-				"""
-			required: false
-			type: bool: default: false
-		}
+		type:        _schemaDefinitions["vector::internal_events::file::FileInternalMetricsConfig"]
 	}
 	kube_config_file: {
 		description: """
@@ -191,15 +195,48 @@ generated: components: sources: kubernetes_logs: configuration: {
 			unit:    "bytes"
 		}
 	}
+	max_merged_line_action: {
+		description: """
+			The behavior when a merged line exceeds `max_merged_line_bytes`.
+
+			When set to `drop` (the default), the entire oversized merged line is discarded.
+			When set to `truncate`, the line is truncated to `max_merged_line_bytes` bytes and
+			emitted as a partial event. Any remaining partial events for that line are discarded.
+
+			This option has no effect if `max_merged_line_bytes` is not set.
+			"""
+		required: false
+		type: string: {
+			default: "drop"
+			enum: {
+				drop: "Drop the entire oversized frame."
+				truncate: """
+					Truncate the frame to the maximum allowed size and emit the partial content.
+
+					The remainder of the oversized frame is discarded up to the next delimiter.
+					"""
+			}
+		}
+	}
 	max_merged_line_bytes: {
 		description: """
-			The maximum number of bytes a line can contain - after merging - before being discarded.
+			The maximum number of bytes a line can contain after merging partial events.
 
 			This protects against malformed lines or tailing incorrect files.
+			The behavior when a merged line exceeds this limit is controlled by
+			`max_merged_line_action`: `drop` (default) discards the line, `truncate` truncates
+			it to this limit and appends a `..TRUNCATED` suffix.
 
-			Note that, if auto_partial_merge is false, this config will be ignored. Also, if max_line_bytes is too small to reach the continuation character, then this
-			config will have no practical impact (the same is true of `auto_partial_merge`). Finally, the smaller of `max_merged_line_bytes` and `max_line_bytes` will apply
-			if auto_partial_merge is true, so if this is set to be 1 MiB, for example, but `max_line_bytes` is set to ~2.5 MiB, then every line greater than 1 MiB will be dropped.
+			Note that, if `auto_partial_merge` is false, this config will be ignored. Also, if
+			`max_line_bytes` is too small to reach the continuation character, then this config
+			will have no practical impact (the same is true of `auto_partial_merge`).
+
+			When `max_merged_line_action` is `drop`, the smaller of `max_merged_line_bytes` and
+			`max_line_bytes` is used as the file-level read limit to avoid wasted I/O.
+			When `max_merged_line_action` is `truncate`, individual lines up to `max_line_bytes`
+			are allowed through so the merger can truncate the combined result. Note that
+			`max_line_bytes` still applies at the file level and always drops individual lines
+			that exceed it; truncation at that level is not currently supported.
 			"""
 		required: false
 		type: uint: unit: "bytes"
@@ -221,16 +258,30 @@ generated: components: sources: kubernetes_logs: configuration: {
 	namespace_annotation_fields: {
 		description: "Configuration for how the events are enriched with Namespace metadata."
 		required:    false
-		type: object: options: namespace_labels: {
-			description: """
-				Event field for the Namespace's labels.
+		type: object: options: {
+			namespace_annotations: {
+				description: """
+					Event field for the Namespace's annotations.
 
-				Set to `""` to suppress this key.
-				"""
-			required: false
-			type: string: {
-				default: ".kubernetes.namespace_labels"
-				examples: [".k8s.ns_labels", "k8s.ns_labels", ""]
+					Set to `""` to suppress this key.
+					"""
+				required: false
+				type: string: {
+					default:  ".kubernetes.namespace_annotations"
+					examples: [".k8s.ns_annotations", "k8s.ns_annotations", ""]
+				}
+			}
+			namespace_labels: {
+				description: """
+					Event field for the Namespace's labels.
+
+					Set to `""` to suppress this key.
+					"""
+				required: false
+				type: string: {
+					default:  ".kubernetes.namespace_labels"
+					examples: [".k8s.ns_labels", "k8s.ns_labels", ""]
+				}
 			}
 		}
 	}
@@ -245,7 +296,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 				"""
 			required: false
 			type: string: {
-				default: ".kubernetes.node_labels"
+				default:  ".kubernetes.node_labels"
 				examples: [".k8s.node_labels", "k8s.node_labels", ""]
 			}
 		}
@@ -267,7 +318,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.container_id"
+					default:  ".kubernetes.container_id"
 					examples: [".k8s.container_id", "k8s.container_id", ""]
 				}
 			}
@@ -279,7 +330,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.container_image"
+					default:  ".kubernetes.container_image"
 					examples: [".k8s.container_image", "k8s.container_image", ""]
 				}
 			}
@@ -291,7 +342,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.container_image_id"
+					default:  ".kubernetes.container_image_id"
 					examples: [".k8s.container_image_id", "k8s.container_image_id", ""]
 				}
 			}
@@ -303,7 +354,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.container_name"
+					default:  ".kubernetes.container_name"
 					examples: [".k8s.container_name", "k8s.container_name", ""]
 				}
 			}
@@ -315,7 +366,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.pod_annotations"
+					default:  ".kubernetes.pod_annotations"
 					examples: [".k8s.pod_annotations", "k8s.pod_annotations", ""]
 				}
 			}
@@ -327,7 +378,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.pod_ip"
+					default:  ".kubernetes.pod_ip"
 					examples: [".k8s.pod_ip", "k8s.pod_ip", ""]
 				}
 			}
@@ -339,7 +390,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.pod_ips"
+					default:  ".kubernetes.pod_ips"
 					examples: [".k8s.pod_ips", "k8s.pod_ips", ""]
 				}
 			}
@@ -351,7 +402,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.pod_labels"
+					default:  ".kubernetes.pod_labels"
 					examples: [".k8s.pod_labels", "k8s.pod_labels", ""]
 				}
 			}
@@ -363,7 +414,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.pod_name"
+					default:  ".kubernetes.pod_name"
 					examples: [".k8s.pod_name", "k8s.pod_name", ""]
 				}
 			}
@@ -375,19 +426,19 @@ generated: components: sources: kubernetes_logs: configuration: {
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.pod_namespace"
+					default:  ".kubernetes.pod_namespace"
 					examples: [".k8s.pod_ns", "k8s.pod_ns", ""]
 				}
 			}
 			pod_node_name: {
 				description: """
-					Event field for the Pod's node_name.
+					Event field for the Pod's `node_name`.
 
 					Set to `""` to suppress this key.
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.pod_node_name"
+					default:  ".kubernetes.pod_node_name"
 					examples: [".k8s.pod_host", "k8s.pod_host", ""]
 				}
 			}
@@ -399,7 +450,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.pod_owner"
+					default:  ".kubernetes.pod_owner"
 					examples: [".k8s.pod_owner", "k8s.pod_owner", ""]
 				}
 			}
@@ -411,7 +462,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.pod_uid"
+					default:  ".kubernetes.pod_uid"
 					examples: [".k8s.pod_uid", "k8s.pod_uid", ""]
 				}
 			}
@@ -459,6 +510,6 @@ generated: components: sources: kubernetes_logs: configuration: {
 	use_apiserver_cache: {
 		description: "Determines if requests to the kube-apiserver can be served by a cache."
 		required:    false
-		type: bool: default: false
+		type: bool: default: true
 	}
 }

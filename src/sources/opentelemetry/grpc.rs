@@ -1,29 +1,45 @@
 use futures::TryFutureExt;
-use tonic::{Request, Response, Status};
-use vector_lib::internal_event::{CountByteSize, InternalEventHandle as _, Registered};
-use vector_lib::opentelemetry::proto::collector::{
-    logs::v1::{
-        logs_service_server::LogsService, ExportLogsServiceRequest, ExportLogsServiceResponse,
-    },
-    metrics::v1::{
-        metrics_service_server::MetricsService, ExportMetricsServiceRequest,
-        ExportMetricsServiceResponse,
-    },
-    trace::v1::{
-        trace_service_server::TraceService, ExportTraceServiceRequest, ExportTraceServiceResponse,
-    },
-};
+use prost::Message;
+use smallvec::SmallVec;
+use tonic::{Request, Response, Status, body::Body as TonicBody};
+use vector_lib::opentelemetry::proto::metrics::v1::ResourceMetrics;
+use vector_lib::opentelemetry::proto::trace::v1::ResourceSpans;
 use vector_lib::{
-    config::LogNamespace,
-    event::{BatchNotifier, BatchStatus, BatchStatusReceiver, Event},
     EstimatedJsonEncodedSizeOf,
+    codecs::decoding::{OtlpDeserializer, format::Deserializer},
+    config::LogNamespace,
+    event::{BatchNotifier, BatchStatusReceiver, Event},
+    internal_event::{CountByteSize, InternalEventHandle as _, Registered, emit},
+    opentelemetry::proto::collector::{
+        logs::v1::{
+            ExportLogsServiceRequest, ExportLogsServiceResponse, logs_service_server::LogsService,
+        },
+        metrics::v1::{
+            ExportMetricsServiceRequest, ExportMetricsServiceResponse,
+            metrics_service_server::MetricsService,
+        },
+        trace::v1::{
+            ExportTraceServiceRequest, ExportTraceServiceResponse,
+            trace_service_server::TraceService,
+        },
+    },
 };
 
 use crate::{
-    internal_events::{EventsReceived, StreamClosedError},
-    sources::opentelemetry::{LOGS, METRICS, TRACES},
     SourceSender,
+    internal_events::{EventsReceived, StreamClosedError},
+    sources::opentelemetry::{
+        config::{LOGS, METRICS, TRACES},
+        request_control::{
+            AcknowledgementFailure, MiddlewareError, PendingAcknowledgement,
+            SharedPendingAcknowledgement,
+        },
+    },
 };
+
+pub(crate) fn middleware_error_response(error: MiddlewareError) -> http::Response<TonicBody> {
+    Status::unavailable(error.message()).into_http()
+}
 
 #[derive(Clone)]
 pub(super) struct Service {
@@ -31,6 +47,7 @@ pub(super) struct Service {
     pub acknowledgements: bool,
     pub events_received: Registered<EventsReceived>,
     pub log_namespace: LogNamespace,
+    pub deserializer: Option<OtlpDeserializer>,
 }
 
 #[tonic::async_trait]
@@ -39,17 +56,29 @@ impl TraceService for Service {
         &self,
         request: Request<ExportTraceServiceRequest>,
     ) -> Result<Response<ExportTraceServiceResponse>, Status> {
-        let events: Vec<Event> = request
-            .into_inner()
-            .resource_spans
-            .into_iter()
-            .flat_map(|v| v.into_event_iter())
-            .collect();
-        self.handle_events(events, TRACES).await?;
+        let events = if let Some(deserializer) = self.deserializer.as_ref() {
+            let raw_bytes = request.get_ref().encode_to_vec();
+            let bytes = bytes::Bytes::from(raw_bytes);
+            deserializer
+                .parse(bytes, self.log_namespace)
+                .map_err(|e| Status::invalid_argument(e.to_string()))
+                .map(SmallVec::into_vec)?
+        } else {
+            request
+                .into_inner()
+                .resource_spans
+                .into_iter()
+                .flat_map(ResourceSpans::into_event_iter)
+                .collect()
+        };
+        let receiver = self.handle_events(events, TRACES).await?;
 
-        Ok(Response::new(ExportTraceServiceResponse {
-            partial_success: None,
-        }))
+        Ok(response_with_acknowledgement(
+            ExportTraceServiceResponse {
+                partial_success: None,
+            },
+            receiver,
+        ))
     }
 }
 
@@ -59,17 +88,29 @@ impl LogsService for Service {
         &self,
         request: Request<ExportLogsServiceRequest>,
     ) -> Result<Response<ExportLogsServiceResponse>, Status> {
-        let events: Vec<Event> = request
-            .into_inner()
-            .resource_logs
-            .into_iter()
-            .flat_map(|v| v.into_event_iter(self.log_namespace))
-            .collect();
-        self.handle_events(events, LOGS).await?;
+        let events = if let Some(deserializer) = self.deserializer.as_ref() {
+            let raw_bytes = request.get_ref().encode_to_vec();
+            let bytes = bytes::Bytes::from(raw_bytes);
+            deserializer
+                .parse(bytes, self.log_namespace)
+                .map_err(|e| Status::invalid_argument(e.to_string()))
+                .map(SmallVec::into_vec)?
+        } else {
+            request
+                .into_inner()
+                .resource_logs
+                .into_iter()
+                .flat_map(|v| v.into_event_iter(self.log_namespace))
+                .collect()
+        };
+        let receiver = self.handle_events(events, LOGS).await?;
 
-        Ok(Response::new(ExportLogsServiceResponse {
-            partial_success: None,
-        }))
+        Ok(response_with_acknowledgement(
+            ExportLogsServiceResponse {
+                partial_success: None,
+            },
+            receiver,
+        ))
     }
 }
 
@@ -79,17 +120,31 @@ impl MetricsService for Service {
         &self,
         request: Request<ExportMetricsServiceRequest>,
     ) -> Result<Response<ExportMetricsServiceResponse>, Status> {
-        let events: Vec<Event> = request
-            .into_inner()
-            .resource_metrics
-            .into_iter()
-            .flat_map(|v| v.into_event_iter())
-            .collect();
-        self.handle_events(events, METRICS).await?;
+        let events = if let Some(deserializer) = self.deserializer.as_ref() {
+            let raw_bytes = request.get_ref().encode_to_vec();
+            // Major caveat here, the output event will be logs.
+            let bytes = bytes::Bytes::from(raw_bytes);
+            deserializer
+                .parse(bytes, self.log_namespace)
+                .map_err(|e| Status::invalid_argument(e.to_string()))
+                .map(SmallVec::into_vec)?
+        } else {
+            request
+                .into_inner()
+                .resource_metrics
+                .into_iter()
+                .flat_map(ResourceMetrics::into_event_iter)
+                .collect()
+        };
 
-        Ok(Response::new(ExportMetricsServiceResponse {
-            partial_success: None,
-        }))
+        let receiver = self.handle_events(events, METRICS).await?;
+
+        Ok(response_with_acknowledgement(
+            ExportMetricsServiceResponse {
+                partial_success: None,
+            },
+            receiver,
+        ))
     }
 }
 
@@ -98,8 +153,14 @@ impl Service {
         &self,
         mut events: Vec<Event>,
         log_name: &'static str,
-    ) -> Result<(), Status> {
-        let count = events.len();
+    ) -> Result<Option<BatchStatusReceiver>, Status> {
+        // When using OTLP decoding, count individual items within the batch
+        // to maintain consistency with other Vector sources
+        let count = if self.deserializer.is_some() {
+            super::count_otlp_items(&events)
+        } else {
+            events.len()
+        };
         let byte_size = events.estimated_json_encoded_size_of();
         self.events_received.emit(CountByteSize(count, byte_size));
 
@@ -110,24 +171,36 @@ impl Service {
             .send_batch_named(log_name, events)
             .map_err(|error| {
                 let message = error.to_string();
-                emit!(StreamClosedError { count });
+                emit(StreamClosedError { count });
                 Status::unavailable(message)
             })
-            .and_then(|_| handle_batch_status(receiver))
             .await?;
-        Ok(())
+        Ok(receiver)
     }
 }
 
-async fn handle_batch_status(receiver: Option<BatchStatusReceiver>) -> Result<(), Status> {
-    let status = match receiver {
-        Some(receiver) => receiver.await,
-        None => BatchStatus::Delivered,
-    };
-
-    match status {
-        BatchStatus::Errored => Err(Status::internal("Delivery error")),
-        BatchStatus::Rejected => Err(Status::data_loss("Delivery failed")),
-        BatchStatus::Delivered => Ok(()),
+fn response_with_acknowledgement<T>(
+    message: T,
+    receiver: Option<BatchStatusReceiver>,
+) -> Response<T> {
+    let mut response = Response::new(message);
+    if let Some(receiver) = receiver {
+        // Request control looks this slot up by the native gRPC response type.
+        let pending = PendingAcknowledgement::<http::Response<TonicBody>>::new(
+            receiver,
+            acknowledgement_failure_response,
+        );
+        response
+            .extensions_mut()
+            .insert(SharedPendingAcknowledgement::new(pending));
     }
+    response
+}
+
+fn acknowledgement_failure_response(status: AcknowledgementFailure) -> http::Response<TonicBody> {
+    match status {
+        AcknowledgementFailure::Errored => Status::internal("Delivery error"),
+        AcknowledgementFailure::Rejected => Status::data_loss("Delivery failed"),
+    }
+    .into_http()
 }

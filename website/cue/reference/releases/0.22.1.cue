@@ -1,8 +1,7 @@
 package metadata
 
 releases: "0.22.1": {
-	date:     "2022-06-08"
-	codename: ""
+	date: "2022-06-08"
 
 	whats_next: []
 
@@ -14,7 +13,7 @@ releases: "0.22.1": {
 		"""
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["journald source"]
 			description: """
 				The `journald' source no longer deadlocks immediately.
@@ -22,25 +21,25 @@ releases: "0.22.1": {
 			pr_numbers: [12885, 12889]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["kubernetes_logs source"]
 			description: """
 				The `kubernetes_logs` source works with k3s and k3d again rather than erroring with certificate issues.
 				"""
-			pr_numbers: [13038]
+			pr_numbers:   [13038]
 			contributors: ["jaysonsantos"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["config"]
 			description: """
 				Vector no longer panics reloading configuration using `compression` and `concurrency` options.
 				"""
-			pr_numbers: [12992, 13019]
+			pr_numbers:   [12992, 13019]
 			contributors: ["jorgebay", "KH-Moogsoft"]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["socket source", "syslog source"]
 			description: """
 				When using a component that creates a unix socket, `vector validate` no longer creates the socket. This
@@ -50,7 +49,7 @@ releases: "0.22.1": {
 			pr_numbers: [13021]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vrl"]
 			description: """
 				VRL now correctly calculates type definitions when conditionals are used. Previously VRL was setting the
@@ -58,7 +57,7 @@ releases: "0.22.1": {
 
 				For example:
 
-				```coffeescript
+				```vrl
 				thing = 5
 				if .foo == .bar {
 					thing = null
@@ -78,7 +77,7 @@ releases: "0.22.1": {
 
 	commits: [
 		{sha: "9cedaea345b4a4d05220de60887f5115230e99c4", date: "2022-06-02 01:30:35 UTC", description: "Fixup Docker quickstart instructions", pr_number: 12915, scopes: [], type: "docs", breaking_change: false, author: "Spencer Gilbert", files_count: 1, insertions_count: 5, deletions_count: 6},
-		{sha: "e2f96300eaaf0fda6817578290fccda17106ddf8", date: "2022-06-03 06:24:09 UTC", description: "typoes", pr_number: 12941, scopes: [], type: "docs", breaking_change: false, author: "Tshepang Mbambo", files_count: 1, insertions_count: 2, deletions_count: 2},
+		{sha: "e2f96300eaaf0fda6817578290fccda17106ddf8", date: "2022-06-03 06:24:09 UTC", description: "typos", pr_number: 12941, scopes: [], type: "docs", breaking_change: false, author: "Tshepang Mbambo", files_count: 1, insertions_count: 2, deletions_count: 2},
 		{sha: "f7239176a9e0b3f909e4c4ac5884f9be2dba0ff5", date: "2022-06-02 22:48:26 UTC", description: "Fix contributor links on releases", pr_number: 12945, scopes: ["docs"], type: "fix", breaking_change: false, author: "Jesse Szwedko", files_count: 1, insertions_count: 1, deletions_count: 1},
 		{sha: "466e30c9a343af4f44b608422eebdde9b69b997c", date: "2022-06-07 00:26:36 UTC", description: "Remove notice from parse_logfmt intended for encoding", pr_number: 12967, scopes: [], type: "docs", breaking_change: false, author: "Spencer Gilbert", files_count: 1, insertions_count: 0, deletions_count: 1},
 		{sha: "7c509190ee450847a73406648bd7235782f67baf", date: "2022-06-06 22:51:15 UTC", description: "Add note about making metrics unique", pr_number: 12975, scopes: ["internal_metrics source"], type: "docs", breaking_change: false, author: "Jesse Szwedko", files_count: 1, insertions_count: 15, deletions_count: 0},

@@ -1,17 +1,21 @@
 use bytes::{BufMut, BytesMut};
 use syslog::{Facility, Formatter3164, LogFormat, Severity};
 use vector_lib::configurable::configurable_component;
+use vector_lib::internal_event::emit;
 use vrl::value::Kind;
 
 use crate::{
     codecs::{Encoder, EncodingConfig, Transformer},
-    config::{AcknowledgementsConfig, DataType, GenerateConfig, Input, SinkConfig, SinkContext},
+    config::{
+        AcknowledgementsConfig, DataType, GenerateConfig, Input, SinkConfig, SinkContext,
+        ValidatedSink,
+    },
     event::Event,
     internal_events::TemplateRenderingError,
     schema,
-    sinks::util::{tcp::TcpSinkConfig, UriSerde},
+    sinks::util::{UriSerde, tcp::TcpSinkConfig},
     tcp::TcpKeepaliveConfig,
-    template::Template,
+    template::UnconfinedTemplate,
     tls::TlsEnableableConfig,
 };
 
@@ -24,13 +28,10 @@ pub struct PapertrailConfig {
     #[configurable(metadata(docs::examples = "logs.papertrailapp.com:12345"))]
     endpoint: UriSerde,
 
-    #[configurable(derived)]
     encoding: EncodingConfig,
 
-    #[configurable(derived)]
     keepalive: Option<TcpKeepaliveConfig>,
 
-    #[configurable(derived)]
     tls: Option<TlsEnableableConfig>,
 
     /// Configures the send buffer size using the `SO_SNDBUF` option on the socket.
@@ -39,27 +40,27 @@ pub struct PapertrailConfig {
     /// The value to use as the `process` in Papertrail.
     #[configurable(metadata(docs::examples = "{{ process }}", docs::examples = "my-process",))]
     #[serde(default = "default_process")]
-    process: Template,
+    process: UnconfinedTemplate,
 
-    #[configurable(derived)]
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     acknowledgements: AcknowledgementsConfig,
 }
 
-fn default_process() -> Template {
-    Template::try_from("vector").unwrap()
+fn default_process() -> UnconfinedTemplate {
+    UnconfinedTemplate::try_from("vector").unwrap()
 }
 
 impl GenerateConfig for PapertrailConfig {
-    fn generate_config() -> toml::Value {
-        toml::from_str(
-            r#"endpoint = "logs.papertrailapp.com:12345"
-            encoding.codec = "json""#,
-        )
+    fn generate_config() -> serde_json::Value {
+        serde_yaml::from_str(indoc::indoc! {
+            r#"endpoint: "logs.papertrailapp.com:12345"
+            encoding:
+              codec: json"#,
+        })
         .unwrap()
     }
 }
@@ -67,49 +68,6 @@ impl GenerateConfig for PapertrailConfig {
 #[async_trait::async_trait]
 #[typetag::serde(name = "papertrail")]
 impl SinkConfig for PapertrailConfig {
-    async fn build(
-        &self,
-        _cx: SinkContext,
-    ) -> crate::Result<(super::VectorSink, super::Healthcheck)> {
-        let host = self
-            .endpoint
-            .uri
-            .host()
-            .map(str::to_string)
-            .ok_or_else(|| "A host is required for endpoint".to_string())?;
-        let port = self
-            .endpoint
-            .uri
-            .port_u16()
-            .ok_or_else(|| "A port is required for endpoint".to_string())?;
-
-        let address = format!("{}:{}", host, port);
-        let tls = Some(
-            self.tls
-                .clone()
-                .unwrap_or_else(TlsEnableableConfig::enabled),
-        );
-
-        let pid = std::process::id();
-        let process = self.process.clone();
-
-        let sink_config = TcpSinkConfig::new(address, self.keepalive, tls, self.send_buffer_bytes);
-
-        let transformer = self.encoding.transformer();
-        let serializer = self.encoding.build()?;
-        let encoder = Encoder::<()>::new(serializer);
-
-        sink_config.build(
-            Transformer::default(),
-            PapertrailEncoder {
-                pid,
-                process,
-                transformer,
-                encoder,
-            },
-        )
-    }
-
     fn input(&self) -> Input {
         let requirement = schema::Requirement::empty().optional_meaning("host", Kind::bytes());
 
@@ -122,10 +80,83 @@ impl SinkConfig for PapertrailConfig {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct ValidatedPapertrail {
+    address: String,
+    tls: Option<TlsEnableableConfig>,
+    transformer: Transformer,
+}
+
+#[async_trait::async_trait]
+impl ValidatedSink for PapertrailConfig {
+    type Validated = ValidatedPapertrail;
+
+    fn validate(&self) -> crate::Result<ValidatedPapertrail> {
+        let host = self
+            .endpoint
+            .uri
+            .host()
+            .map(str::to_string)
+            .ok_or_else(|| "A host is required for endpoint".to_string())?;
+        let port = self
+            .endpoint
+            .uri
+            .port_u16()
+            .ok_or_else(|| "A port is required for endpoint".to_string())?;
+        self.encoding.validate()?;
+
+        let address = format!("{host}:{port}");
+        let tls = Some(
+            self.tls
+                .clone()
+                .unwrap_or_else(TlsEnableableConfig::enabled),
+        );
+
+        let transformer = self.encoding.transformer();
+
+        Ok(ValidatedPapertrail {
+            address,
+            tls,
+            transformer,
+        })
+    }
+
+    async fn build(
+        &self,
+        validated: &ValidatedPapertrail,
+        cx: SinkContext,
+    ) -> crate::Result<(super::VectorSink, super::Healthcheck)> {
+        let ValidatedPapertrail {
+            address,
+            tls,
+            transformer,
+        } = validated.clone();
+
+        let pid = std::process::id();
+        let process = self.process.clone();
+
+        let sink_config = TcpSinkConfig::new(address, self.keepalive, tls, self.send_buffer_bytes);
+
+        let serializer = self.encoding.build()?;
+        let encoder = Encoder::<()>::new(serializer);
+
+        sink_config.build(
+            Transformer::default(),
+            PapertrailEncoder {
+                pid,
+                process,
+                transformer,
+                encoder,
+            },
+            cx.input_detach,
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PapertrailEncoder {
     pid: u32,
-    process: Template,
+    process: UnconfinedTemplate,
     transformer: Transformer,
     encoder: Encoder<()>,
 }
@@ -147,11 +178,11 @@ impl tokio_util::codec::Encoder<Event> for PapertrailEncoder {
             .process
             .render_string(&event)
             .map_err(|error| {
-                emit!(TemplateRenderingError {
+                emit(TemplateRenderingError {
                     error,
                     field: Some("process"),
                     drop_event: false,
-                })
+                });
             })
             .ok()
             .unwrap_or_else(|| String::from("vector"));
@@ -172,7 +203,7 @@ impl tokio_util::codec::Encoder<Event> for PapertrailEncoder {
 
         formatter
             .format(&mut buffer.writer(), Severity::LOG_INFO, message)
-            .map_err(|error| Self::Error::SerializingError(format!("{}", error).into()))?;
+            .map_err(|error| Self::Error::SerializingError(format!("{error}").into()))?;
 
         buffer.put_u8(b'\n');
 
@@ -182,39 +213,47 @@ impl tokio_util::codec::Encoder<Event> for PapertrailEncoder {
 
 #[cfg(test)]
 mod tests {
-    use serde::Deserialize;
-    use std::convert::TryFrom;
-
     use bytes::BytesMut;
     use futures::{future::ready, stream};
     use tokio_util::codec::Encoder as _;
-    use vector_lib::codecs::JsonSerializerConfig;
-    use vector_lib::event::{Event, LogEvent};
-
-    use crate::test_util::{
-        components::{run_and_assert_sink_compliance, SINK_TAGS},
-        http::{always_200_response, spawn_blackhole_http_server},
+    use vector_lib::{
+        codecs::JsonSerializerConfig,
+        event::{Event, LogEvent},
     };
+    use vrl::event_path;
 
     use super::*;
+    use crate::test_util::{
+        components::{SINK_TAGS, run_and_assert_sink_compliance},
+        http::{always_200_response, spawn_blackhole_http_server},
+    };
 
     #[test]
     fn generate_config() {
         crate::test_util::test_generate_config::<PapertrailConfig>();
     }
 
+    #[test]
+    fn validate_produces_usable_state() {
+        let config: PapertrailConfig = serde_json::from_value(PapertrailConfig::generate_config())
+            .expect("config should be valid");
+        let validated = config.validate().expect("validation should succeed");
+        assert_eq!(validated.address, "logs.papertrailapp.com:12345");
+        assert!(validated.tls.is_some());
+    }
+
     #[tokio::test]
     async fn component_spec_compliance() {
         let mock_endpoint = spawn_blackhole_http_server(always_200_response).await;
 
-        let config = PapertrailConfig::generate_config().to_string();
-        let mut config = PapertrailConfig::deserialize(toml::de::ValueDeserializer::new(&config))
-            .expect("config should be valid");
-        config.endpoint = mock_endpoint.into();
+        let mut config: PapertrailConfig =
+            serde_json::from_value(PapertrailConfig::generate_config())
+                .expect("config should be valid");
+        config.endpoint = mock_endpoint.try_into().unwrap();
         config.tls = Some(TlsEnableableConfig::default());
 
         let context = SinkContext::default();
-        let (sink, _healthcheck) = config.build(context).await.unwrap();
+        let (sink, _healthcheck) = SinkConfig::build(&config, context).await.unwrap();
 
         let event = Event::Log(LogEvent::from("simple message"));
         run_and_assert_sink_compliance(sink, stream::once(ready(event)), &SINK_TAGS).await;
@@ -223,12 +262,12 @@ mod tests {
     #[test]
     fn encode_event_apply_rules() {
         let mut evt = Event::Log(LogEvent::from("vector"));
-        evt.as_mut_log().insert("magic", "key");
-        evt.as_mut_log().insert("process", "foo");
+        evt.as_mut_log().insert(event_path!("magic"), "key");
+        evt.as_mut_log().insert(event_path!("process"), "foo");
 
         let mut encoder = PapertrailEncoder {
             pid: 0,
-            process: Template::try_from("{{ process }}").unwrap(),
+            process: UnconfinedTemplate::try_from("{{ process }}").unwrap(),
             transformer: Transformer::new(None, Some(vec!["magic".into()]), None).unwrap(),
             encoder: Encoder::<()>::new(JsonSerializerConfig::default().build().into()),
         };

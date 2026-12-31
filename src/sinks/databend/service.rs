@@ -1,43 +1,42 @@
-use std::collections::BTreeMap;
-use std::io::Cursor;
-use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::{
+    collections::BTreeMap,
+    io::Cursor,
+    sync::Arc,
+    task::{Context, Poll},
+};
 
 use bytes::Bytes;
 use chrono::Utc;
-use databend_client::APIClient as DatabendAPIClient;
-use databend_client::Error as DatabendError;
+use databend_client::{APIClient as DatabendAPIClient, Error as DatabendError};
 use futures::future::BoxFuture;
-use rand::{rng, Rng};
+use rand::{RngExt, rng};
 use rand_distr::Alphanumeric;
 use snafu::Snafu;
 use tower::Service;
-use vector_lib::finalization::{EventFinalizers, EventStatus, Finalizable};
-use vector_lib::request_metadata::{GroupedCountByteSize, MetaDescriptive, RequestMetadata};
-use vector_lib::stream::DriverResponse;
+use vector_lib::{
+    finalization::{EventFinalizers, EventStatus, Finalizable},
+    internal_event::emit,
+    request_metadata::{GroupedCountByteSize, MetaDescriptive, RequestMetadata},
+    stream::DriverResponse,
+};
 
 use crate::{internal_events::EndpointBytesSent, sinks::util::retries::RetryLogic};
 
 #[derive(Clone)]
-pub struct DatabendRetryLogic;
+pub(super) struct DatabendRetryLogic;
 
 impl RetryLogic for DatabendRetryLogic {
     type Error = DatabendError;
+    type Request = DatabendRequest;
     type Response = DatabendResponse;
 
     fn is_retriable_error(&self, error: &Self::Error) -> bool {
         match error {
             DatabendError::Response { status, .. } => {
-                match status.as_u16() {
-                    429 => true,
-                    // general server error
-                    500 => true,
-                    // storage doesn't support presign operation
-                    3902 => false,
-                    // fail to parse stage attachment
-                    1046 => false,
-                    _ => false,
-                }
+                // Retry rate limiting and general server errors. Other responses,
+                // including unsupported presigning (3902) and invalid stage
+                // attachments (1046), are not retriable.
+                matches!(status.as_u16(), 429 | 500)
             }
             DatabendError::WithContext(boxed_error, ..) => self.is_retriable_error(boxed_error),
             DatabendError::IO(_) => true,
@@ -47,7 +46,7 @@ impl RetryLogic for DatabendRetryLogic {
 }
 
 #[derive(Clone)]
-pub struct DatabendService {
+pub(super) struct DatabendService {
     client: Arc<DatabendAPIClient>,
     table: String,
     file_format_options: BTreeMap<&'static str, &'static str>,
@@ -55,7 +54,7 @@ pub struct DatabendService {
 }
 
 #[derive(Clone)]
-pub struct DatabendRequest {
+pub(super) struct DatabendRequest {
     pub data: Bytes,
     pub finalizers: EventFinalizers,
     pub metadata: RequestMetadata,
@@ -78,7 +77,7 @@ impl MetaDescriptive for DatabendRequest {
 }
 
 #[derive(Debug, Snafu)]
-pub struct DatabendResponse {
+pub(super) struct DatabendResponse {
     metadata: RequestMetadata,
 }
 
@@ -114,7 +113,7 @@ impl DatabendService {
         })
     }
 
-    async fn new_stage_location(&self) -> String {
+    fn new_stage_location(&self) -> String {
         let now = Utc::now().timestamp();
         let database = self
             .client
@@ -125,11 +124,11 @@ impl DatabendService {
             .take(8)
             .map(char::from)
             .collect::<String>();
-        format!("@~/vector/{}/{}/{}-{}", database, self.table, now, suffix,)
+        format!("@~/vector/{database}/{}/{now}-{suffix}", self.table)
     }
 
     pub(crate) async fn insert_with_stage(&self, data: Bytes) -> Result<(), DatabendError> {
-        let stage = self.new_stage_location().await;
+        let stage = self.new_stage_location();
         let size = data.len() as u64;
         let reader = Box::new(Cursor::new(data));
         self.client.upload_to_stage(&stage, reader, size).await?;
@@ -166,7 +165,7 @@ impl Service<DatabendRequest> for DatabendService {
             let endpoint = host_port.as_str();
             let byte_size = request.data.len();
             service.insert_with_stage(request.data).await?;
-            emit!(EndpointBytesSent {
+            emit(EndpointBytesSent {
                 byte_size,
                 protocol,
                 endpoint,

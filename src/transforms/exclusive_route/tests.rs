@@ -1,16 +1,20 @@
-use crate::config::{DataType, TransformOutput};
-use crate::event::{Event, LogEvent};
 use std::collections::HashMap;
 
 use indoc::indoc;
 use vector_lib::transform::TransformOutputsBuf;
+use vrl::objectmap;
 
-use crate::transforms::exclusive_route::config::{ExclusiveRouteConfig, UNMATCHED_ROUTE};
-use crate::transforms::exclusive_route::transform::ExclusiveRoute;
-use crate::transforms::SyncTransform;
 use crate::{
-    config::{build_unit_tests, ConfigBuilder},
-    test_util::components::{init_test, COMPONENT_MULTIPLE_OUTPUTS_TESTS},
+    config::{ConfigBuilder, DataType, TransformContext, TransformOutput, build_unit_tests},
+    event::{Event, LogEvent},
+    test_util::components::{COMPONENT_MULTIPLE_OUTPUTS_TESTS, init_test},
+    transforms::{
+        SyncTransform,
+        exclusive_route::{
+            config::{ExclusiveRouteConfig, UNMATCHED_ROUTE},
+            transform::ExclusiveRoute,
+        },
+    },
 };
 
 fn get_outputs_buf() -> (Vec<&'static str>, TransformOutputsBuf) {
@@ -43,11 +47,11 @@ fn exclusive_routes() {
         "#})
     .unwrap();
 
-    let mut transform = ExclusiveRoute::new(&config, &Default::default()).unwrap();
+    let transform = ExclusiveRoute::new(&config, &TransformContext::default()).unwrap();
 
     let (output_names, mut outputs) = get_outputs_buf();
     for service in ["a", "b", "c"] {
-        let event = Event::Log(LogEvent::from(btreemap! {
+        let event = Event::Log(LogEvent::from(objectmap! {
             "service" => service
         }));
         transform.transform(event.clone(), &mut outputs);
@@ -57,7 +61,7 @@ fn exclusive_routes() {
                 assert_eq!(events.len(), 1);
                 assert_eq!(events.pop().unwrap(), event);
             } else {
-                assert!(events.is_empty());
+                assert_eq!(events, [] as [vector_lib::event::Event; 0]);
             }
         }
     }
@@ -91,7 +95,10 @@ async fn route_metrics_with_output_tag() {
     .unwrap();
 
     let mut tests = build_unit_tests(config).await.unwrap();
-    assert!(tests.remove(0).run().await.errors.is_empty());
+    assert_eq!(
+        tests.remove(0).run().await.errors,
+        [] as [std::string::String; 0]
+    );
     // Check that metrics were emitted with output tag
     COMPONENT_MULTIPLE_OUTPUTS_TESTS.assert(&["output"]);
 }

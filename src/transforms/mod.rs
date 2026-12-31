@@ -1,6 +1,4 @@
 #![allow(missing_docs)]
-#[allow(unused_imports)]
-use std::collections::HashSet;
 
 pub mod dedupe;
 pub mod reduce;
@@ -11,10 +9,14 @@ pub mod sample;
 pub mod aggregate;
 #[cfg(feature = "transforms-aws_ec2_metadata")]
 pub mod aws_ec2_metadata;
-#[cfg(feature = "transforms-exclusive-route")]
+#[cfg(feature = "transforms-delay")]
+pub mod delay;
+#[cfg(feature = "transforms-exclusive_route")]
 mod exclusive_route;
 #[cfg(feature = "transforms-filter")]
 pub mod filter;
+#[cfg(feature = "transforms-incremental_to_absolute")]
+pub mod incremental_to_absolute;
 #[cfg(feature = "transforms-log_to_metric")]
 pub mod log_to_metric;
 #[cfg(feature = "transforms-lua")]
@@ -29,12 +31,14 @@ pub mod route;
 pub mod tag_cardinality_limit;
 #[cfg(feature = "transforms-throttle")]
 pub mod throttle;
+#[cfg(feature = "transforms-trace_to_log")]
+pub mod trace_to_log;
 #[cfg(feature = "transforms-window")]
 pub mod window;
 
 pub use vector_lib::transform::{
-    FunctionTransform, OutputBuffer, SyncTransform, TaskTransform, Transform, TransformOutputs,
-    TransformOutputsBuf,
+    ErasedSyncTransform, FunctionTransform, OutputBuffer, StatefulTransform, SyncTransform,
+    TaskTransform, Transform, TransformOutputs, TransformOutputsBuf,
 };
 
 #[cfg(test)]
@@ -43,39 +47,20 @@ mod test {
     use futures_util::SinkExt;
     use tokio::sync::mpsc;
     use tokio_util::sync::PollSender;
-    use vector_lib::transform::FunctionTransform;
 
     use crate::{
         config::{
-            unit_test::{UnitTestStreamSinkConfig, UnitTestStreamSourceConfig},
             ConfigBuilder, TransformConfig,
+            unit_test::{UnitTestStreamSinkConfig, UnitTestStreamSourceConfig},
         },
         event::Event,
         test_util::start_topology,
         topology::RunningTopology,
-        transforms::OutputBuffer,
     };
 
-    /// Transform a single `Event` through the `FunctionTransform`
-    ///
-    /// # Panics
-    ///
-    /// If `ft` attempts to emit more than one `Event` on transform this
-    /// function will panic.
-    // We allow dead_code here to avoid unused warnings when we compile our
-    // benchmarks as tests. It's a valid warning -- the benchmarks don't use
-    // this function -- but flagging this function off for bench flags will
-    // issue a unused warnings about the import above.
+    // The transform tests that use this helper are gated by Cargo features.
     #[allow(dead_code)]
-    pub fn transform_one(ft: &mut dyn FunctionTransform, event: Event) -> Option<Event> {
-        let mut buf = OutputBuffer::with_capacity(1);
-        ft.transform(&mut buf, event);
-        assert!(buf.len() <= 1);
-        buf.into_events().next()
-    }
-
-    #[allow(dead_code)]
-    pub async fn create_topology<T: TransformConfig + 'static>(
+    pub(super) async fn create_topology<T: TransformConfig + 'static>(
         events: impl Stream<Item = Event> + Send + 'static,
         transform_config: T,
     ) -> (RunningTopology, mpsc::Receiver<Event>) {
@@ -90,7 +75,7 @@ mod test {
             "out",
             &["transform"],
             UnitTestStreamSinkConfig::new(
-                PollSender::new(tx).sink_map_err(|error| panic!("{}", error)),
+                PollSender::new(tx).sink_map_err(|error| panic!("{error}")),
             ),
         );
 

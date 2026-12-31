@@ -1,17 +1,17 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, hash::BuildHasher};
 
-use vector_lib::lookup::path;
 use vector_lib::{
     config::{LegacyKey, LogNamespace},
     event::Event,
+    lookup::path,
 };
 
 use crate::sources::http_server::HttpConfigParamKind;
 
-pub fn add_query_parameters(
+pub fn add_query_parameters<S: BuildHasher>(
     events: &mut [Event],
     query_parameters_config: &[HttpConfigParamKind],
-    query_parameters: &HashMap<String, String>,
+    query_parameters: &HashMap<String, String, S>,
     log_namespace: LogNamespace,
     source_name: &'static str,
 ) {
@@ -35,7 +35,7 @@ pub fn add_query_parameters(
                     }
                 }
             }
-            // Add all query_parameters that match against wildcard pattens specified
+            // Add all query_parameters that match against wildcard patterns specified
             // in the `query_parameters` config option to the event.
             HttpConfigParamKind::Glob(query_parameter_pattern) => {
                 for query_parameter_name in query_parameters.keys() {
@@ -58,17 +58,19 @@ pub fn add_query_parameters(
                     }
                 }
             }
-        };
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::event::LogEvent;
-    use crate::sources::{http_server::HttpConfigParamKind, util::add_query_parameters};
-
     use vector_lib::config::LogNamespace;
     use vrl::{path, value};
+
+    use crate::{
+        event::LogEvent,
+        sources::{http_server::HttpConfigParamKind, util::add_query_parameters},
+    };
 
     #[test]
     fn multiple_query_params() {

@@ -4,12 +4,11 @@ components: sources: stdin: {
 	title: "STDIN"
 
 	classes: {
-		commonly_used: false
-		delivery:      "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["sidecar"]
-		development:   "stable"
-		egress_method: "stream"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	features: {
@@ -32,8 +31,7 @@ components: sources: stdin: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
 	installation: {
@@ -59,10 +57,10 @@ components: sources: stdin: {
 			}
 		}
 		metrics: "": {
-			description: "The input `metric` event."
+			description: "Metric events that may be emitted by this source."
 		}
 		traces: "": {
-			description: "The input `trace` event."
+			description: "Trace events that may be emitted by this source."
 		}
 	}
 
@@ -71,9 +69,9 @@ components: sources: stdin: {
 			_line: """
 				2019-02-13T19:48:34+00:00 [info] Started GET "/" for 127.0.0.1
 				"""
-			title: "STDIN line"
+			title:         "STDIN line"
 			configuration: {}
-			input: _line
+			input:         _line
 			output: log: {
 				timestamp:   _values.current_timestamp
 				message:     _line
@@ -92,7 +90,5 @@ components: sources: stdin: {
 		}
 	}
 
-	telemetry: metrics: {
-		stdin_reads_failed_total: components.sources.internal_metrics.output.metrics.stdin_reads_failed_total
-	}
+	telemetry: metrics: {}
 }

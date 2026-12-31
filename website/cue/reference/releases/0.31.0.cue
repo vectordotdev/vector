@@ -1,8 +1,7 @@
 package metadata
 
 releases: "0.31.0": {
-	date:     "2023-07-05"
-	codename: ""
+	date: "2023-07-05"
 
 	description: """
 		The Vector team is pleased to announce version 0.31.0!
@@ -81,27 +80,27 @@ releases: "0.31.0": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["fluent source"]
 			description: """
 				The `fluent` source now correctly sends back message acknowledgements in msgpack
 				rather than JSON. Previously fluentbit would fail to process them.
 				"""
 			contributors: ["ChezBunch"]
-			pr_numbers: [17407]
+			pr_numbers:   [17407]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["aws_s3 source"]
 			description: """
 				The `aws_s3` source now support bucket notifications in SQS that originated as SNS
 				messages. It still does not support receiving SNS messages directly.
 				"""
 			contributors: ["sbalmos"]
-			pr_numbers: [17352]
+			pr_numbers:   [17352]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl"]
 			description: """
 				A `from_unix_timestamp` function was added to VRL to decode timestamp values from
@@ -111,7 +110,7 @@ releases: "0.31.0": {
 			pr_numbers: [17793]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl"]
 			description: """
 				The `parse_nginx_log` function now supports `ingress_upstreaminfo` as a format.
@@ -119,7 +118,7 @@ releases: "0.31.0": {
 			pr_numbers: [17793]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl"]
 			description: """
 				The `format_timestamp` function now supports an optional `timezone` argument to
@@ -128,7 +127,7 @@ releases: "0.31.0": {
 			pr_numbers: [17793]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vrl"]
 			description: """
 				VRL now supports the `\\0` null byte escape sequence in strings.
@@ -136,7 +135,7 @@ releases: "0.31.0": {
 			pr_numbers: [17793]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["statsd sink"]
 			description: """
 				The `statsd` sink now correctly encodes all counters as incremental, per the spec.
@@ -144,7 +143,7 @@ releases: "0.31.0": {
 			pr_numbers: [16199]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["observability"]
 			description: """
 				Several deprecated internal metrics were removed:
@@ -159,11 +158,11 @@ releases: "0.31.0": {
 
 				See [the upgrade guide](/highlights/2023-07-05-0-31-0-upgrade-guide#deprecated-internal-metrics) for more details.
 				"""
-			breaking: true
+			breaking:   true
 			pr_numbers: [17516, 17542]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["observability"]
 			description: """
 				The `component_received_event_bytes_total` and `component_sent_event_bytes_total`
@@ -173,11 +172,11 @@ releases: "0.31.0": {
 				guide](/highlights/2023-07-05-0-31-0-upgrade-guide#event_json_size) for more
 				details.
 				"""
-			breaking: true
+			breaking:   true
 			pr_numbers: [17516, 17542]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["shutdown"]
 			description: """
 				Vector's graceful shutdown time limit is now configurable (via
@@ -188,26 +187,26 @@ releases: "0.31.0": {
 			pr_numbers: [17479]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["sinks"]
 			description: """
 				Support for `zstd` compression was added to sinks support compression.
 				"""
 			contributors: ["akoshchiy"]
-			pr_numbers: [17371]
+			pr_numbers:   [17371]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["prometheus_remote_write sink"]
 			description: """
 				The `prometheus_remote_write` sink now supports `zstd` and `gzip` compression in
 				addition to `snappy` (the default).
 				"""
 			contributors: ["zamazan4ik"]
-			pr_numbers: [17334]
+			pr_numbers:   [17334]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["journald source"]
 			description: """
 				The `journald` source now supports a `journal_namespace` option to restrict the namespace of the units that the source consumes logs from.
@@ -215,7 +214,7 @@ releases: "0.31.0": {
 			pr_numbers: [17648]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["buffers"]
 			description: """
 				A disk buffer deadlock that occurred on start-up after certain crash conditions was
@@ -224,7 +223,7 @@ releases: "0.31.0": {
 			pr_numbers: [17657]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["codecs"]
 			description: """
 				The `gelf`, `native_json`, `syslog`, and `json` decoders (configurable as
@@ -235,7 +234,7 @@ releases: "0.31.0": {
 			pr_numbers: [17628, 17680]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["http_client source"]
 			description: """
 				The `http_client` no longer corrupts binary data by always trying to interpret as UTF-8 bytes. Instead options were added to encoders for lossy UTF-8 decoding (see above entry).
@@ -243,7 +242,7 @@ releases: "0.31.0": {
 			pr_numbers: [17655]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["aws_kinesis_firehose sink", "aws_kinesis_streams sink"]
 			description: """
 				The `aws_kinesis_firehose` and `aws_kinesis_streams` sinks are now able to retry requests
@@ -251,20 +250,20 @@ releases: "0.31.0": {
 				`false` to avoid writing duplicate data if proper event idempotency is not in place.
 				"""
 			contributors: ["dengmingtong"]
-			pr_numbers: [17535]
+			pr_numbers:   [17535]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["http provider"]
 			description: """
 				The `Proxy-Authorization` header is now added to HTTP requests from components
 				that support HTTP proxies when authentication is used.
 				"""
 			contributors: ["syedriko"]
-			pr_numbers: [17363]
+			pr_numbers:   [17363]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["shutdown"]
 			description: """
 				Vector now exits non-zero if the graceful shutdown time limit expires before Vector
@@ -273,7 +272,7 @@ releases: "0.31.0": {
 			pr_numbers: [17676]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["transforms", "sinks", "observability"]
 			description: """
 				The following components now log template render errors at the warning level rather
@@ -290,7 +289,7 @@ releases: "0.31.0": {
 			pr_numbers: [17746]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["observability"]
 			description: """
 				The `component_sent_event_bytes_total` and `component_sent_event_total` metrics can
@@ -302,7 +301,7 @@ releases: "0.31.0": {
 			pr_numbers: [17549]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["observability"]
 			description: """
 				The `internal_metrics` and `internal_logs` sources now shutdown last in order to
@@ -311,7 +310,7 @@ releases: "0.31.0": {
 			pr_numbers: [17741]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["datadog_metrics sink"]
 			description: """
 				The `datadog_metrics` sink now incrementally encodes sketches. This avoids issues
@@ -320,7 +319,7 @@ releases: "0.31.0": {
 			pr_numbers: [17764]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["datadog_agent source"]
 			description: """
 				The `datadog_agent` reporting of events and bytes received was fixed so it no longer
@@ -329,27 +328,27 @@ releases: "0.31.0": {
 			pr_numbers: [17720]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["config"]
 			description: """
 				`log_schema` global configuration fields can now appear in a different file than
 				defined sources.
 				"""
 			contributors: ["Hexta"]
-			pr_numbers: [17759]
+			pr_numbers:   [17759]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["file source"]
 			description: """
 				Vector now supports running greater than 512 sources. Previously it would lock up if
 				more than 512 `file` sources were defined.
 				"""
 			contributors: ["honganan"]
-			pr_numbers: [17717]
+			pr_numbers:   [17717]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["observability"]
 			description: """
 				Internal metrics for the Adaptive Concurrency Request module are now correctly
@@ -367,7 +366,7 @@ releases: "0.31.0": {
 		{sha: "c7d7cf8e36b9de6de7cd963e472d33b792c24413", date: "2023-05-19 14:51:58 UTC", description: "use get for page request", pr_number: 17373, scopes: ["databend sink"], type: "fix", breaking_change: false, author: "everpcpc", files_count: 1, insertions_count: 9, deletions_count: 14},
 		{sha: "d1949921a81181e2eeb1780d7e081d767f758f5e", date: "2023-05-19 09:55:39 UTC", description: "fix ack message format", pr_number: 17407, scopes: ["fluent source"], type: "fix", breaking_change: false, author: "Benoît GARNIER", files_count: 1, insertions_count: 16, deletions_count: 10},
 		{sha: "187f142ef5c28dec8e9b1ffbdfe0196acbe45804", date: "2023-05-19 02:00:47 UTC", description: "update fluentd link", pr_number: 17436, scopes: ["external docs"], type: "chore", breaking_change: false, author: "neuronull", files_count: 1, insertions_count: 1, deletions_count: 1},
-		{sha: "54d9c99492ec14924994a4857961aaafe3200f9b", date: "2023-05-20 08:46:28 UTC", description: "Add info about Vector Operator to Kubernetes instalation page", pr_number: 17432, scopes: ["docs"], type: "chore", breaking_change: false, author: "Vladimir", files_count: 1, insertions_count: 7, deletions_count: 1},
+		{sha: "54d9c99492ec14924994a4857961aaafe3200f9b", date: "2023-05-20 08:46:28 UTC", description: "Add info about Vector Operator to Kubernetes installation page", pr_number: 17432, scopes: ["docs"], type: "chore", breaking_change: false, author: "Vladimir", files_count: 1, insertions_count: 7, deletions_count: 1},
 		{sha: "a8b7899bea771e6f2ca2e7c78c5a1c578f03d78f", date: "2023-05-20 00:00:07 UTC", description: "bump lapin from 2.1.1 to 2.1.2", pr_number: 17439, scopes: ["deps"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 2, insertions_count: 3, deletions_count: 3},
 		{sha: "ac0c7e82fc5877a58a60da872c40ad9b63143953", date: "2023-05-20 00:03:07 UTC", description: "bump security-framework from 2.9.0 to 2.9.1", pr_number: 17441, scopes: ["deps"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 2, insertions_count: 3, deletions_count: 3},
 		{sha: "91ba052ba59d920761a02f7999c4b5d8b39d1766", date: "2023-05-20 08:27:29 UTC", description: "bump toml from 0.7.3 to 0.7.4", pr_number: 17440, scopes: ["deps"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 6, insertions_count: 21, deletions_count: 21},

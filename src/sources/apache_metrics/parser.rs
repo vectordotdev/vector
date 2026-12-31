@@ -22,7 +22,7 @@ static SCOREBOARD: LazyLock<HashMap<char, &'static str>> = LazyLock::new(|| {
     .collect()
 });
 
-/// enum of mod_status fields we care about
+/// enum of `mod_status` fields we care about
 enum StatusFieldStatistic<'a> {
     ServerUptimeSeconds(u64),
     TotalAccesses(u64),
@@ -96,23 +96,23 @@ impl<'a> StatusFieldStatistic<'a> {
     }
 }
 
-/// Parses the text output from Apache's mod_status and returns:
+/// Parses the text output from Apache's `mod_status` and returns:
 ///
 /// - A list of metrics generated from the output
 /// - A list of parse errors that were encountered
 ///
 /// # Arguments
 ///
-/// - `payload` - the mod_status output
+/// - `payload` - the `mod_status` output
 /// - `namespace` - the namespace to put the generated metrics in
 /// - `now` - the time the payload was fetched
 /// - `tags` - any base tags to apply to the metrics
-pub fn parse(
+pub(super) fn parse(
     payload: &str,
     namespace: Option<&str>,
     now: DateTime<Utc>,
     tags: Option<&MetricTags>,
-) -> impl Iterator<Item = Result<Metric, ParseError>> {
+) -> impl Iterator<Item = Result<Metric, ParseError>> + use<> {
     // We use a HashMap rather than a Vector as mod_status has
     // BusyWorkers/IdleWorkers repeated
     // https://bz.apache.org/bugzilla/show_bug.cgi?id=63300
@@ -136,12 +136,20 @@ pub fn parse(
             match v {
                 Ok(metrics) => metrics.for_each(|v| acc.push(Ok(v))),
                 Err(error) => acc.push(Err(error)),
-            };
+            }
             acc
         })
         .into_iter()
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "Splitting this source routine is deferred to keep the lint cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
+)]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Preserve the existing conversion of source counters to floating-point metrics. https://github.com/vectordotdev/vector/issues/23659"
+)]
 fn line_to_metrics<'a>(
     key: &str,
     value: &str,
@@ -478,14 +486,17 @@ impl error::Error for ParseError {
 mod test {
     use chrono::{DateTime, Utc};
     use similar_asserts::assert_eq;
-    use vector_lib::assert_event_data_eq;
-    use vector_lib::metric_tags;
+    use vector_lib::{assert_event_data_eq, metric_tags};
 
     use super::*;
     use crate::event::metric::{Metric, MetricKind, MetricValue};
 
     // Test ExtendedStatus: Off
     // https://httpd.apache.org/docs/2.4/mod/core.html#extendedstatus
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Splitting this fixture is deferred to keep the lint cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
+    )]
     #[test]
     fn test_not_extended() {
         let payload = r"
@@ -670,6 +681,10 @@ Scoreboard: ____S_____I______R____I_______KK___D__C__G_L____________W___________
 
     // Test ExtendedStatus: On
     // https://httpd.apache.org/docs/2.4/mod/core.html#extendedstatus
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Splitting this fixture is deferred to keep the lint cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
+    )]
     #[test]
     fn test_extended() {
         let payload = r"
@@ -759,7 +774,7 @@ Scoreboard: ____S_____I______R____I_______KK___D__C__G_L____________W___________
                 Metric::new(
                     "cpu_load",
                     MetricKind::Absolute,
-                    MetricValue::Gauge { value: 0.846154 },
+                    MetricValue::Gauge { value: 0.846_154 },
                 )
                 .with_namespace(Some("apache"))
                 .with_timestamp(Some(now)),
@@ -893,7 +908,7 @@ Scoreboard: ____S_____I______R____I_______KK___D__C__G_L____________W___________
                 Metric::new(
                     "sent_bytes_total",
                     MetricKind::Absolute,
-                    MetricValue::Counter { value: 222208.0 },
+                    MetricValue::Counter { value: 222_208.0 },
                 )
                 .with_namespace(Some("apache"))
                 .with_timestamp(Some(now)),
@@ -936,14 +951,16 @@ ConnsTotal: 1
 
         assert_event_data_eq!(
             metrics,
-            vec![Metric::new(
-                "connections",
-                MetricKind::Absolute,
-                MetricValue::Gauge { value: 1.0 },
-            )
-            .with_namespace(Some("apache"))
-            .with_tags(Some(metric_tags!("state" => "total")))
-            .with_timestamp(Some(now)),]
+            vec![
+                Metric::new(
+                    "connections",
+                    MetricKind::Absolute,
+                    MetricValue::Gauge { value: 1.0 },
+                )
+                .with_namespace(Some("apache"))
+                .with_tags(Some(metric_tags!("state" => "total")))
+                .with_timestamp(Some(now)),
+            ]
         );
         assert_eq!(errors.len(), 1);
     }

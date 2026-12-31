@@ -1,5 +1,3 @@
-use std::cmp::Ordering;
-
 use snafu::Snafu;
 
 use crate::event::metric::Sample;
@@ -23,6 +21,12 @@ pub struct DistributionStatistic {
 }
 
 impl DistributionStatistic {
+    /// Computes distribution statistics from weighted samples.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a quantile selects beyond the histogram.
+    #[must_use]
     pub fn from_samples(source: &[Sample], quantiles: &[f64]) -> Option<Self> {
         let mut bins = source
             .iter()
@@ -40,34 +44,41 @@ impl DistributionStatistic {
                     max: val,
                     median: val,
                     avg: val,
-                    sum: val * count as f64,
-                    count: count as u64,
+                    sum: val * f64::from(count),
+                    count: u64::from(count),
                     quantiles: quantiles.iter().map(|&p| (p, val)).collect(),
                 }
             }),
             _ => Some({
-                bins.sort_unstable_by(|a, b| {
-                    a.value.partial_cmp(&b.value).unwrap_or(Ordering::Equal)
-                });
+                bins.sort_unstable_by(|a, b| a.value.total_cmp(&b.value));
 
                 let min = bins.first().unwrap().value;
                 let max = bins.last().unwrap().value;
                 let sum = bins
                     .iter()
-                    .map(|sample| sample.value * sample.rate as f64)
+                    .map(|sample| sample.value * f64::from(sample.rate))
                     .sum::<f64>();
 
-                for i in 1..bins.len() {
-                    bins[i].rate += bins[i - 1].rate;
-                }
+                // The rates can add up past `u32::MAX`, so count them as a `u64`.
+                let counts = bins
+                    .iter()
+                    .scan(0, |count, sample| {
+                        *count += u64::from(sample.rate);
+                        Some(*count)
+                    })
+                    .collect::<Vec<_>>();
+                let count = *counts.last().unwrap();
 
-                let count = bins.last().unwrap().rate;
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "Rounding the count costs no more than the average's own float precision."
+                )]
                 let avg = sum / count as f64;
 
-                let median = find_quantile(&bins, 0.5);
+                let median = find_quantile(&bins, &counts, 0.5);
                 let quantiles = quantiles
                     .iter()
-                    .map(|&p| (p, find_quantile(&bins, p)))
+                    .map(|&p| (p, find_quantile(&bins, &counts, p)))
                     .collect();
 
                 Self {
@@ -76,7 +87,7 @@ impl DistributionStatistic {
                     median,
                     avg,
                     sum,
-                    count: count as u64,
+                    count,
                     quantiles,
                 }
             }),
@@ -84,29 +95,46 @@ impl DistributionStatistic {
     }
 }
 
-/// `bins` is a cumulative histogram
+/// `counts` is the cumulative histogram of `bins`.
 /// We are using R-3 (without choosing the even integer in the case of a tie),
 /// it might be preferable to use a more common function, such as R-7.
 ///
 /// List of quantile functions:
 /// <https://en.wikipedia.org/wiki/Quantile#Estimating_quantiles_from_a_sample>
-fn find_quantile(bins: &[Sample], p: f64) -> f64 {
-    let count = bins.last().expect("bins is empty").rate;
-    find_sample(bins, (p * count as f64).round() as u32)
+fn find_quantile(bins: &[Sample], counts: &[u64], p: f64) -> f64 {
+    let count = *counts.last().expect("bins is empty");
+    // https://github.com/vectordotdev/vector/issues/23659
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "Preserve rounded index conversion."
+    )]
+    // A count above 2^53 isn't exact as a float, so the top quantile takes the last rank directly.
+    let index = if p >= 1.0 {
+        count
+    } else {
+        (p * count as f64).round() as u64
+    };
+    find_sample(bins, counts, index)
 }
 
-/// `bins` is a cumulative histogram
+/// `counts` is the cumulative histogram of `bins`.
 /// Return the i-th smallest value,
 /// i starts from 1 (i == 1 mean the smallest value).
 /// i == 0 is equivalent to i == 1.
-fn find_sample(bins: &[Sample], i: u32) -> f64 {
-    let index = match bins.binary_search_by_key(&i, |sample| sample.rate) {
-        Ok(index) => index,
-        Err(index) => index,
+fn find_sample(bins: &[Sample], counts: &[u64], i: u64) -> f64 {
+    let index = match counts.binary_search(&i) {
+        Ok(index) | Err(index) => index,
     };
     bins[index].value
 }
 
+/// Validates that quantiles lie within the unit interval.
+///
+/// # Errors
+///
+/// Returns an error for quantiles outside `[0, 1]`, including NaN.
 pub fn validate_quantiles(quantiles: &[f64]) -> Result<(), ValidationError> {
     if quantiles
         .iter()
@@ -225,5 +253,54 @@ mod test {
                 ],
             }
         );
+
+        // the rates add up past u32::MAX
+        assert_eq!(
+            DistributionStatistic::from_samples(
+                &samples(&[(1.0, u32::MAX), (2.0, u32::MAX)]),
+                &[0.25, 0.75],
+            )
+            .unwrap(),
+            DistributionStatistic {
+                min: 1.0,
+                max: 2.0,
+                median: 1.0,
+                avg: 1.5,
+                sum: 3.0 * f64::from(u32::MAX),
+                count: 2 * u64::from(u32::MAX),
+                quantiles: vec![(0.25, 1.0), (0.75, 2.0)],
+            }
+        );
+    }
+
+    #[test]
+    fn last_quantile_of_a_large_count() {
+        let bins = samples(&[(1.0, 1), (2.0, 1)]);
+        // the count rounds up as a float
+        assert_eq!(find_quantile(&bins, &[1, (1 << 53) + 3], 1.0), 2.0);
+        // the count rounds down as a float
+        assert_eq!(find_quantile(&bins, &[1 << 53, (1 << 53) + 1], 1.0), 2.0);
+    }
+
+    #[test]
+    fn sort_unstable_doesnt_panic() {
+        let to_float = f64::from;
+
+        let v: Vec<f64> = (0..=15)
+            .map(to_float)
+            .chain(std::iter::once(f64::NAN))
+            .chain((16..=20).map(to_float))
+            .rev()
+            .collect();
+
+        // For <20 items the internal sort implementation is different and doesn't panic
+        assert!(v.len() > 20);
+
+        let rates: Vec<u32> = std::iter::repeat([1]).flatten().take(v.len()).collect();
+        let s: Vec<(f64, u32)> = v.into_iter().zip(rates).collect();
+        drop(DistributionStatistic::from_samples(
+            &samples(&s),
+            &[0.0, 1.0],
+        ));
     }
 }

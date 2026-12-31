@@ -1,29 +1,27 @@
 use std::{error::Error, time::Duration};
 
 use http::Response;
-use metrics::{counter, histogram};
-use vector_lib::internal_event::InternalEvent;
 use vector_lib::{
-    internal_event::{error_stage, error_type},
+    NamedInternalEvent, counter, histogram,
+    internal_event::{
+        CounterName, HistogramName, InternalEvent, LossyF64, error_stage, error_type,
+    },
     json_size::JsonSize,
 };
 
 const HTTP_STATUS_LABEL: &str = "status";
 
-#[derive(Debug)]
+#[derive(Debug, NamedInternalEvent)]
 pub struct HttpServerRequestReceived;
 
 impl InternalEvent for HttpServerRequestReceived {
     fn emit(self) {
-        debug!(
-            message = "Received HTTP request.",
-            internal_log_rate_limit = true
-        );
-        counter!("http_server_requests_received_total").increment(1);
+        debug!(message = "Received HTTP request.");
+        counter!(CounterName::HttpServerRequestsReceivedTotal).increment(1);
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, NamedInternalEvent)]
 pub struct HttpServerResponseSent<'a, B> {
     pub response: &'a Response<B>,
     pub latency: Duration,
@@ -35,12 +33,12 @@ impl<B> InternalEvent for HttpServerResponseSent<'_, B> {
             HTTP_STATUS_LABEL,
             self.response.status().as_u16().to_string(),
         )];
-        counter!("http_server_responses_sent_total", labels).increment(1);
-        histogram!("http_server_handler_duration_seconds", labels).record(self.latency);
+        counter!(CounterName::HttpServerResponsesSentTotal, labels).increment(1);
+        histogram!(HistogramName::HttpServerHandlerDurationSeconds, labels).record(self.latency);
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, NamedInternalEvent)]
 pub struct HttpBytesReceived<'a> {
     pub byte_size: usize,
     pub http_path: &'a str,
@@ -56,7 +54,7 @@ impl InternalEvent for HttpBytesReceived<'_> {
             protocol = %self.protocol
         );
         counter!(
-            "component_received_bytes_total",
+            CounterName::ComponentReceivedBytesTotal,
             "http_path" => self.http_path.to_string(),
             "protocol" => self.protocol,
         )
@@ -64,7 +62,7 @@ impl InternalEvent for HttpBytesReceived<'_> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, NamedInternalEvent)]
 pub struct HttpEventsReceived<'a> {
     pub count: usize,
     pub byte_size: JsonSize,
@@ -82,15 +80,15 @@ impl InternalEvent for HttpEventsReceived<'_> {
             protocol = %self.protocol,
         );
 
-        histogram!("component_received_events_count").record(self.count as f64);
+        histogram!(HistogramName::ComponentReceivedEventsCount).record(LossyF64(self.count));
         counter!(
-            "component_received_events_total",
+            CounterName::ComponentReceivedEventsTotal,
             "http_path" => self.http_path.to_string(),
             "protocol" => self.protocol,
         )
         .increment(self.count as u64);
         counter!(
-            "component_received_event_bytes_total",
+            CounterName::ComponentReceivedEventBytesTotal,
             "http_path" => self.http_path.to_string(),
             "protocol" => self.protocol,
         )
@@ -99,7 +97,7 @@ impl InternalEvent for HttpEventsReceived<'_> {
 }
 
 #[cfg(feature = "sources-utils-http")]
-#[derive(Debug)]
+#[derive(Debug, NamedInternalEvent)]
 pub struct HttpBadRequest<'a> {
     code: u16,
     error_code: String,
@@ -108,6 +106,7 @@ pub struct HttpBadRequest<'a> {
 
 #[cfg(feature = "sources-utils-http")]
 impl<'a> HttpBadRequest<'a> {
+    #[must_use]
     pub fn new(code: u16, message: &'a str) -> Self {
         Self {
             code,
@@ -127,10 +126,9 @@ impl InternalEvent for HttpBadRequest<'_> {
             error_type = error_type::REQUEST_FAILED,
             error_stage = error_stage::RECEIVING,
             http_code = %self.code,
-
         );
         counter!(
-            "component_errors_total",
+            CounterName::ComponentErrorsTotal,
             "error_code" => self.error_code,
             "error_type" => error_type::REQUEST_FAILED,
             "error_stage" => error_stage::RECEIVING,
@@ -139,7 +137,7 @@ impl InternalEvent for HttpBadRequest<'_> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, NamedInternalEvent)]
 pub struct HttpDecompressError<'a> {
     pub error: &'a dyn Error,
     pub encoding: &'a str,
@@ -153,11 +151,10 @@ impl InternalEvent for HttpDecompressError<'_> {
             error_code = "failed_decompressing_payload",
             error_type = error_type::PARSER_FAILED,
             stage = error_stage::RECEIVING,
-            encoding = %self.encoding,
-            internal_log_rate_limit = true
+            encoding = %self.encoding
         );
         counter!(
-            "component_errors_total",
+            CounterName::ComponentErrorsTotal,
             "error_code" => "failed_decompressing_payload",
             "error_type" => error_type::PARSER_FAILED,
             "stage" => error_stage::RECEIVING,
@@ -166,6 +163,7 @@ impl InternalEvent for HttpDecompressError<'_> {
     }
 }
 
+#[derive(NamedInternalEvent)]
 pub struct HttpInternalError<'a> {
     pub message: &'a str,
 }
@@ -175,11 +173,34 @@ impl InternalEvent for HttpInternalError<'_> {
         error!(
             message = %self.message,
             error_type = error_type::CONNECTION_FAILED,
-            stage = error_stage::RECEIVING,
-            internal_log_rate_limit = true
+            stage = error_stage::RECEIVING
         );
         counter!(
-            "component_errors_total",
+            CounterName::ComponentErrorsTotal,
+            "error_type" => error_type::CONNECTION_FAILED,
+            "stage" => error_stage::RECEIVING,
+        )
+        .increment(1);
+    }
+}
+
+#[derive(Debug, NamedInternalEvent)]
+pub struct HttpServerAcceptError<'a, E> {
+    pub error: &'a E,
+}
+
+impl<E: std::fmt::Display> InternalEvent for HttpServerAcceptError<'_, E> {
+    fn emit(self) {
+        error!(
+            message = "Failed to accept incoming connection.",
+            error = %self.error,
+            error_code = "connection_accept",
+            error_type = error_type::CONNECTION_FAILED,
+            stage = error_stage::RECEIVING,
+        );
+        counter!(
+            CounterName::ComponentErrorsTotal,
+            "error_code" => "connection_accept",
             "error_type" => error_type::CONNECTION_FAILED,
             "stage" => error_stage::RECEIVING,
         )

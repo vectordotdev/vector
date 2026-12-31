@@ -1,8 +1,7 @@
 package metadata
 
 releases: "0.21.2": {
-	date:     "2022-05-04"
-	codename: ""
+	date: "2022-05-04"
 
 	whats_next: []
 
@@ -15,7 +14,7 @@ releases: "0.21.2": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vrl"]
 			description: """
 				Vector's VRL REPL no longer loses variable assignments when the expression errors.
@@ -23,7 +22,7 @@ releases: "0.21.2": {
 			pr_numbers: [12405]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["docker platform"]
 			description: """
 				Vector's docker images no longer need a volume mounted at `/var/lib/docker` to run correctly with the
@@ -32,7 +31,7 @@ releases: "0.21.2": {
 			pr_numbers: [12414]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["aws provider"]
 			description: """
 				AWS components now allow configuration of the load timeout for credentials (`load_timeout_secs`). In
@@ -43,7 +42,7 @@ releases: "0.21.2": {
 			pr_numbers: [12422]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["config"]
 			description: """
 				`vector generate` now works correctly again when `datadog_agent` is used as a source rather than logging
@@ -52,7 +51,7 @@ releases: "0.21.2": {
 			pr_numbers: [12470]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["aws provider"]
 			description: """
 				AWS components now check for a region at Vector start-up time so that they return an error rather than

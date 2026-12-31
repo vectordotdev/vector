@@ -3,13 +3,14 @@ extern crate criterion;
 #[macro_use]
 extern crate tracing;
 
-use criterion::{BenchmarkId, Criterion};
-use std::hint::black_box;
 use std::{
     fmt,
+    hint::black_box,
     sync::{Mutex, MutexGuard},
 };
-use tracing::{field, span, subscriber::Interest, Event, Metadata, Subscriber};
+
+use criterion::{BenchmarkId, Criterion};
+use tracing::{Event, Metadata, Subscriber, field, span, subscriber::Interest};
 use tracing_limit::RateLimitedLayer;
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
@@ -23,7 +24,7 @@ fn bench(c: &mut Criterion) {
             input,
             |b, n| {
                 let sub = tracing_subscriber::registry::Registry::default().with(
-                    RateLimitedLayer::new(VisitingLayer::new(Mutex::new(String::from("")))),
+                    RateLimitedLayer::new(VisitingLayer::new(Mutex::new(String::new()))),
                 );
                 let n = black_box(n);
                 tracing::subscriber::with_default(sub, || {
@@ -35,9 +36,9 @@ fn bench(c: &mut Criterion) {
                                 bar = "bar",
                                 baz = 3,
                                 quuux = ?0.99,
-                            )
+                            );
                         }
-                    })
+                    });
                 });
             },
         );
@@ -46,7 +47,7 @@ fn bench(c: &mut Criterion) {
     for input in INPUTS {
         group.bench_with_input(BenchmarkId::new("5s", input.to_string()), input, |b, n| {
             let sub = tracing_subscriber::registry::Registry::default().with(
-                RateLimitedLayer::new(VisitingLayer::new(Mutex::new(String::from("")))),
+                RateLimitedLayer::new(VisitingLayer::new(Mutex::new(String::new()))),
             );
             let n = black_box(n);
             tracing::subscriber::with_default(sub, || {
@@ -57,10 +58,10 @@ fn bench(c: &mut Criterion) {
                             foo = "foo",
                             bar = "bar",
                             baz = 3,
-                            quuux = ?0.99,
-                        )
+                            quuux = ?0.99
+                        );
                     }
-                })
+                });
             });
         });
     }
@@ -95,7 +96,7 @@ struct Visitor<'a>(MutexGuard<'a, String>);
 impl field::Visit for Visitor<'_> {
     fn record_debug(&mut self, _field: &field::Field, value: &dyn fmt::Debug) {
         use std::fmt::Write;
-        _ = write!(&mut *self.0, "{:?}", value);
+        _ = write!(&mut *self.0, "{value:?}");
     }
 }
 
@@ -113,17 +114,17 @@ where
     }
 
     fn on_new_span(&self, span: &span::Attributes<'_>, _id: &span::Id, _ctx: Context<'_, S>) {
-        let mut visitor = Visitor(self.mutex.lock().unwrap());
+        let mut visitor = Visitor(self.mutex.lock().expect("mutex should not be poisoned"));
         span.record(&mut visitor);
     }
 
     fn on_record(&self, _id: &span::Id, values: &span::Record<'_>, _ctx: Context<'_, S>) {
-        let mut visitor = Visitor(self.mutex.lock().unwrap());
+        let mut visitor = Visitor(self.mutex.lock().expect("mutex should not be poisoned"));
         values.record(&mut visitor);
     }
 
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
-        let mut visitor = Visitor(self.mutex.lock().unwrap());
+        let mut visitor = Visitor(self.mutex.lock().expect("mutex should not be poisoned"));
         event.record(&mut visitor);
     }
 

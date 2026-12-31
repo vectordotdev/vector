@@ -1,12 +1,12 @@
 use std::task::{Context, Poll};
 
-use crate::sinks::prelude::*;
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use rumqttc::{AsyncClient, ClientError};
+use rumqttc::{AsyncClient, ClientError, PublishOptions};
 use snafu::Snafu;
 
 use super::config::MqttQoS;
+use crate::sinks::prelude::*;
 
 pub(super) struct MqttResponse {
     byte_size: usize,
@@ -80,7 +80,11 @@ impl Service<MqttRequest> for MqttService {
             let byte_size = req.body.len();
 
             let res = client
-                .publish(&req.topic, quality_of_service.into(), retain, req.body)
+                .publish(
+                    req.topic,
+                    req.body,
+                    PublishOptions::new(quality_of_service.into()).retain(retain),
+                )
                 .await;
             match res {
                 Ok(()) => Ok(MqttResponse {

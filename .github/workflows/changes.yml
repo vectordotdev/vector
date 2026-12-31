@@ -32,6 +32,10 @@ on:
         value: ${{ jobs.source.outputs.source }}
       dependencies:
         value: ${{ jobs.source.outputs.dependencies }}
+      deny:
+        value: ${{ jobs.source.outputs.deny }}
+      deprecations:
+        value: ${{ jobs.source.outputs.deprecations }}
       internal_events:
         value: ${{ jobs.source.outputs.internal_events }}
       cue:
@@ -40,10 +44,34 @@ on:
         value: ${{ jobs.source.outputs.component_docs }}
       markdown:
         value: ${{ jobs.source.outputs.markdown }}
+      scripts:
+        value: ${{ jobs.source.outputs.scripts }}
       website_only:
         value: ${{ jobs.source.outputs.website_only }}
+      website_tests:
+        value: ${{ jobs.source.outputs.website_tests }}
       install:
         value: ${{ jobs.source.outputs.install }}
+      package_repositories:
+        value: ${{ jobs.source.outputs.package_repositories }}
+      actionlint:
+        value: ${{ jobs.source.outputs.actionlint }}
+      prettier:
+        value: ${{ jobs.source.outputs.prettier }}
+      test-yml:
+        value: ${{ jobs.source.outputs.test-yml }}
+      integration-yml:
+        value: ${{ jobs.source.outputs.integration-yml }}
+      test-make-command-yml:
+        value: ${{ jobs.source.outputs.test-make-command-yml }}
+      msrv-yml:
+        value: ${{ jobs.source.outputs.msrv-yml }}
+      cross-yml:
+        value: ${{ jobs.source.outputs.cross-yml }}
+      unit_mac-yml:
+        value: ${{ jobs.source.outputs.unit_mac-yml }}
+      unit_windows-yml:
+        value: ${{ jobs.source.outputs.unit_windows-yml }}
       k8s:
         value: ${{ jobs.source.outputs.k8s }}
       amqp:
@@ -72,6 +100,8 @@ on:
         value: ${{ jobs.int_tests.outputs.dnstap }}
       docker-logs:
         value: ${{ jobs.int_tests.outputs.docker-logs }}
+      doris:
+        value: ${{ jobs.int_tests.outputs.doris }}
       elasticsearch:
         value: ${{ jobs.int_tests.outputs.elasticsearch }}
       eventstoredb:
@@ -102,6 +132,8 @@ on:
         value: ${{ jobs.int_tests.outputs.nats }}
       nginx:
         value: ${{ jobs.int_tests.outputs.nginx }}
+      opensearch:
+        value: ${{ jobs.int_tests.outputs.opensearch }}
       opentelemetry:
         value: ${{ jobs.int_tests.outputs.opentelemetry }}
       postgres:
@@ -116,16 +148,33 @@ on:
         value: ${{ jobs.int_tests.outputs.splunk }}
       webhdfs:
         value: ${{ jobs.int_tests.outputs.webhdfs }}
-      all-changes-json:
-        value: ${{ jobs.int_tests.outputs.all-changes-json }}
       # e2e tests
       e2e-datadog-logs:
         value: ${{ jobs.e2e_tests.outputs.datadog-logs }}
       e2e-datadog-metrics:
         value: ${{ jobs.e2e_tests.outputs.datadog-metrics }}
+      e2e-datadog-traces:
+        value: ${{ jobs.e2e_tests.outputs.datadog-traces }}
+      e2e-opentelemetry-logs:
+        value: ${{ jobs.e2e_tests.outputs.opentelemetry-logs }}
+      e2e-opentelemetry-metrics:
+        value: ${{ jobs.e2e_tests.outputs.opentelemetry-metrics }}
+      e2e-opentelemetry-traces:
+        value: ${{ jobs.e2e_tests.outputs.opentelemetry-traces }}
+      e2e-opentelemetry-traces-multiservice:
+        value: ${{ jobs.e2e_tests.outputs.opentelemetry-traces-multiservice }}
+      int-tests-any:
+        value: ${{ jobs.int_tests.outputs.any }}
+      e2e-tests-any:
+        value: ${{ jobs.e2e_tests.outputs.any }}
+
+# Workflow-level permissions - read access to repository contents
+permissions:
+  contents: read # Required to checkout code
+
 env:
-  BASE_REF: ${{ inputs.base_ref || (github.event_name == 'merge_group' && github.event.merge_group.base_ref) || github.event.pull_request.base.ref }}
-  HEAD_REF: ${{ inputs.head_ref  || (github.event_name == 'merge_group' && github.event.merge_group.head_ref)  || github.event.pull_request.head.ref }}
+  BASE_SHA: ${{ inputs.base_ref || (github.event_name == 'merge_group' && github.event.merge_group.base_sha) || github.event.pull_request.base.sha }}
+  HEAD_SHA: ${{ inputs.head_ref || (github.event_name == 'merge_group' && github.event.merge_group.head_sha) || github.event.pull_request.head.sha }}
 
 jobs:
   # Detects changes that are not specific to integration tests
@@ -136,77 +185,219 @@ jobs:
     outputs:
       source: ${{ steps.filter.outputs.source }}
       dependencies: ${{ steps.filter.outputs.dependencies }}
+      deny: ${{ steps.filter.outputs.deny }}
+      deprecations: ${{ steps.filter.outputs.deprecations }}
       internal_events: ${{ steps.filter.outputs.internal_events }}
       cue: ${{ steps.filter.outputs.cue }}
       component_docs: ${{ steps.filter.outputs.component_docs }}
       markdown: ${{ steps.filter.outputs.markdown }}
+      scripts: ${{ steps.filter.outputs.scripts }}
       install: ${{ steps.filter.outputs.install }}
+      package_repositories: ${{ steps.filter.outputs.package_repositories }}
       k8s: ${{ steps.filter.outputs.k8s }}
       website_only: ${{ steps.filter.outputs.website == 'true' && steps.filter.outputs.not_website == 'false' }}
+      website_tests: ${{ steps.website_filter.outputs.website_tests }}
+      actionlint: ${{ steps.filter.outputs.actionlint }}
+      prettier: ${{ steps.filter.outputs.prettier }}
+      test-yml: ${{ steps.filter.outputs.test-yml }}
+      integration-yml: ${{ steps.filter.outputs.integration-yml }}
+      test-make-command-yml: ${{ steps.filter.outputs.test-make-command-yml }}
+      msrv-yml: ${{ steps.filter.outputs.msrv-yml }}
+      cross-yml: ${{ steps.filter.outputs.cross-yml }}
+      unit_mac-yml: ${{ steps.filter.outputs.unit_mac-yml }}
+      unit_windows-yml: ${{ steps.filter.outputs.unit_windows-yml }}
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-    - uses: dorny/paths-filter@v3
-      id: filter
-      with:
-        base: ${{ env.BASE_REF }}
-        ref:  ${{ env.HEAD_REF }}
-        filters: |
-          source:
-            - ".github/workflows/test.yml"
-            - ".cargo/**"
-            - "benches/**"
-            - "lib/**"
-            - "proto/**"
-            - "scripts/**"
-            - "src/**"
-            - "tests/**"
-            - "build.rs"
-            - "Cargo.lock"
-            - "Cargo.toml"
-            - "Makefile"
-            - "rust-toolchain.toml"
-            - "vdev/**"
-          dependencies:
-            - ".cargo/**"
-            - 'Cargo.toml'
-            - 'Cargo.lock'
-            - 'rust-toolchain.toml'
-            - 'Makefile'
-            - 'scripts/cross/**'
-            - "vdev/**"
-          cue:
-            - 'website/cue/**'
-            - "vdev"
-          component_docs:
-            - 'scripts/generate-component-docs.rb'
-            - "vdev/**"
-            - 'website/cue/**/base/**.cue'
-          markdown:
-            - '**/**.md'
-            - "vdev/**"
-          internal_events:
-            - 'src/internal_events/**'
-            - "vdev/**"
-          docker:
-            - 'distribution/docker/**'
-            - "vdev/**"
-          install:
-            - ".github/workflows/install-sh.yml"
-            - "distribution/install.sh"
-          k8s:
-            - "src/sources/kubernetes_logs/**"
-          website:
-            - "website/**"
-          not_website:
-            - "**"
-            - "!website/**"
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        with:
+          base: ${{ env.BASE_SHA }}
+          ref: ${{ env.HEAD_SHA }}
+          filters: |
+            source:
+              - ".cargo/**"
+              - "benches/**"
+              - "lib/**"
+              - "proto/**"
+              - "scripts/**"
+              - "src/**"
+              - "tests/**"
+              - "build.rs"
+              - "Cargo.lock"
+              - "Cargo.toml"
+              - "Makefile"
+              - "rust-toolchain.toml"
+              - "vdev/**"
+              - ".github/workflows/changes.yml"
+            dependencies:
+              - ".cargo/**"
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - 'Makefile'
+              - 'scripts/cross/**'
+              - "vdev/Cargo.toml"
+              - ".github/workflows/changes.yml"
+            deny:
+              - '**/Cargo.toml'
+              - 'Cargo.lock'
+              - ".github/workflows/deny.yml"
+            deprecations:
+              - 'deprecation.d/**'
+              - 'website/content/en/deprecations/enacted/**'
+              - "vdev/Cargo.toml"
+              - ".github/workflows/deprecation.yaml"
+              - ".github/workflows/changes.yml"
+            cue:
+              - 'website/cue/**'
+              - "vdev/Cargo.toml"
+              - 'vdev/src/commands/build/docs_json.rs'
+              - ".github/workflows/changes.yml"
+            component_docs:
+              - 'Makefile'
+              - "vdev/Cargo.toml"
+              - 'website/Makefile'
+              - 'website/package.json'
+              - 'website/yarn.lock'
+              - 'website/generated/example-configs/**'
+              - 'vdev/src/commands/build/component_docs/**'
+              - 'vdev/src/commands/build/component_examples.rs'
+              - 'vdev/src/commands/build/docs_json.rs'
+              - 'vdev/src/commands/check/component_examples.rs'
+              - 'website/cue/**/*.cue'
+              - 'docs/generated/**'
+              # If changes to the VRL sha is made the combined generated cue file will change which
+              # may cause issues
+              - 'Cargo.lock'
+              - ".github/workflows/changes.yml"
+            markdown:
+              - '**/**.md'
+              - "scripts/environment/npm-tools/**"
+              - "vdev/Cargo.toml"
+              - ".github/workflows/changes.yml"
+            scripts:
+              - '**/**.sh'
+              - ".github/workflows/changes.yml"
+            internal_events:
+              - 'src/internal_events/**'
+              - "vdev/Cargo.toml"
+              - ".github/workflows/changes.yml"
+            docker:
+              - 'distribution/docker/**'
+              - "vdev/Cargo.toml"
+              - ".github/workflows/changes.yml"
+            install:
+              - ".github/workflows/install-sh.yml"
+              - "distribution/install.sh"
+              - ".github/workflows/changes.yml"
+            package_repositories:
+              - "distribution/repositories/**"
+              - "vdev/**"
+              - "Cargo.toml"
+              - "Cargo.lock"
+              - "rust-toolchain.toml"
+              - "scripts/environment/prepare.sh"
+              - ".github/workflows/package-repositories*.yml"
+              - ".github/workflows/vdev_publish.yml"
+              - ".github/workflows/changes.yml"
+            k8s:
+              - "src/sources/kubernetes_events/**"
+              - "src/sources/kubernetes_logs/**"
+              - "lib/k8s-e2e-tests/**"
+              - "lib/k8s-test-framework/**"
+              - "vdev/src/commands/e2e/kubernetes.rs"
+              - "scripts/build-docker.sh"
+              - "scripts/deploy-chart-test.sh"
+              - ".github/workflows/k8s_e2e.yml"
+              - ".github/workflows/changes.yml"
+            website:
+              - "website/**"
+            not_website:
+              - "!website/**"
+            actionlint:
+              - ".github/workflows/**"
+              - ".github/actions/**"
+              - ".github/actionlint.yaml"
+              - "scripts/environment/prepare.sh"
+              - "scripts/environment/npm-tools/**"
+              - "Makefile"
+            prettier:
+              - "**/*.yml"
+              - "**/*.yaml"
+              - "**/*.js"
+              - "**/*.ts"
+              - "**/*.tsx"
+              - "**/*.json"
+              - ".prettierrc.json"
+              - ".prettierignore"
+              - "scripts/environment/npm-tools/**"
+              - ".github/workflows/changes.yml"
+            test-yml:
+              - ".github/workflows/test.yml"
+              - ".github/workflows/unit-tests.yml"
+              - ".github/workflows/changes.yml"
+              - ".github/workflows/warm-cache.yml"
+              - ".github/actions/setup/**"
+            integration-yml:
+              - ".github/workflows/integration.yml"
+              - ".github/workflows/changes.yml"
+            test-make-command-yml:
+              - ".github/workflows/test-make-command.yml"
+              - ".github/workflows/changes.yml"
+              - ".github/workflows/warm-cache.yml"
+              - ".github/actions/setup/**"
+            msrv-yml:
+              - ".github/workflows/msrv.yml"
+              - ".github/workflows/changes.yml"
+              - ".github/workflows/warm-cache.yml"
+              - ".github/actions/setup/**"
+            cross-yml:
+              - ".github/workflows/cross.yml"
+              - "Cross.toml"
+              - "Makefile"
+              - "scripts/cross/**"
+              - "scripts/environment/Dockerfile.musl"
+              - "vdev/src/commands/build/linux.rs"
+              - "vdev/src/commands/build/mod.rs"
+              - "tests/data/native-release-smoke.yaml"
+              - "scripts/environment/download.sh"
+              - "scripts/environment/install-protoc.sh"
+              - ".github/workflows/changes.yml"
+            unit_mac-yml:
+              - ".github/workflows/unit_mac.yml"
+              - ".github/workflows/changes.yml"
+              - ".github/workflows/warm-cache.yml"
+              - ".github/actions/setup/**"
+            unit_windows-yml:
+              - ".github/workflows/unit_windows.yml"
+              - ".github/workflows/changes.yml"
+
+      # Separate step because `predicate-quantifier` applies to every filter, and
+      # `some-with-excludes` would make negation-only filters like `not_website` never match.
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: website_filter
+        with:
+          base: ${{ env.BASE_SHA }}
+          ref: ${{ env.HEAD_SHA }}
+          predicate-quantifier: some-with-excludes
+          filters: |
+            website_tests:
+              - "website/**"
+              - "!website/cue/**"
+              # Mounted into the website as content; see website/config.toml.
+              - "deprecation.d/**"
+              - ".github/workflows/website-tests.yml"
+              - ".github/actions/install-vrl-doc-builder/**"
+              - ".github/workflows/changes.yml"
 
   # Detects changes that are specific to integration tests
   int_tests:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     if: ${{ inputs.int_tests }}
+    permissions:
+      contents: read
     outputs:
       amqp: ${{ steps.filter.outputs.amqp }}
       appsignal: ${{ steps.filter.outputs.appsignal}}
@@ -221,6 +412,7 @@ jobs:
       datadog-traces: ${{ steps.filter.outputs.datadog-traces }}
       dnstap: ${{ steps.filter.outputs.dnstap }}
       docker-logs: ${{ steps.filter.outputs.docker-logs }}
+      doris: ${{ steps.filter.outputs.doris }}
       elasticsearch: ${{ steps.filter.outputs.elasticsearch }}
       eventstoredb: ${{ steps.filter.outputs.eventstoredb }}
       fluent: ${{ steps.filter.outputs.fluent }}
@@ -236,6 +428,7 @@ jobs:
       mqtt: ${{ steps.filter.outputs.mqtt }}
       nats: ${{ steps.filter.outputs.nats }}
       nginx: ${{ steps.filter.outputs.nginx }}
+      opensearch: ${{ steps.filter.outputs.opensearch }}
       opentelemetry: ${{ steps.filter.outputs.opentelemetry }}
       postgres: ${{ steps.filter.outputs.postgres }}
       prometheus: ${{ steps.filter.outputs.prometheus }}
@@ -243,27 +436,32 @@ jobs:
       redis: ${{ steps.filter.outputs.redis }}
       splunk: ${{ steps.filter.outputs.splunk }}
       webhdfs: ${{ steps.filter.outputs.webhdfs }}
-      all-changes-json: ${{ steps.aggregate.outputs.all-changes-json }}
+      any: ${{ steps.detect-changes.outputs.any }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/setup
+        with:
+          vdev: true
+          mold: false
 
       # creates a yaml file that contains the filters for each integration,
       # extracted from the output of the `vdev int ci-paths` command, which
-      # sources the paths from the scripts/integration/.../test.yaml files
+      # sources the paths from the tests/integration/.../config/test.yaml files
       - name: Create filter rules for integrations
-        run: cargo vdev int ci-paths > int_test_filters.yaml
+        run: vdev int ci-paths > int_test_filters.yaml
 
-      - uses: dorny/paths-filter@v3
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
-          base: ${{ env.BASE_REF }}
-          ref:  ${{ env.HEAD_REF }}
+          base: ${{ env.BASE_SHA }}
+          ref: ${{ env.HEAD_SHA }}
           filters: int_test_filters.yaml
 
       # This JSON hack was introduced because GitHub Actions does not support dynamic expressions in the
       # `if` section of a job or step. In return, we can reduce a lot of redundant job configuration in integration.yml.
-      - name: Generate JSON for all outputs
-        id: aggregate
+      - name: Detect changes and generate JSON
+        id: detect-changes
         run: |
           json=$(cat <<EOF
           {
@@ -280,6 +478,7 @@ jobs:
             "datadog-traces": ${{ steps.filter.outputs.datadog-traces }},
             "dnstap": ${{ steps.filter.outputs.dnstap }},
             "docker-logs": ${{ steps.filter.outputs.docker-logs }},
+            "doris": ${{ steps.filter.outputs.doris }},
             "elasticsearch": ${{ steps.filter.outputs.elasticsearch }},
             "eventstoredb": ${{ steps.filter.outputs.eventstoredb }},
             "fluent": ${{ steps.filter.outputs.fluent }},
@@ -295,6 +494,7 @@ jobs:
             "mqtt": ${{ steps.filter.outputs.mqtt }},
             "nats": ${{ steps.filter.outputs.nats }},
             "nginx": ${{ steps.filter.outputs.nginx }},
+            "opensearch": ${{ steps.filter.outputs.opensearch }},
             "opentelemetry": ${{ steps.filter.outputs.opentelemetry }},
             "postgres": ${{ steps.filter.outputs.postgres }},
             "prometheus": ${{ steps.filter.outputs.prometheus }},
@@ -308,8 +508,12 @@ jobs:
 
           echo "$json" > int_tests_changes.json
 
+          # Check if at least one integration test has changes
+          any_changed=$(jq -r 'to_entries | map(select(.value == true)) | length > 0' int_tests_changes.json)
+          echo "any=$any_changed" >> "$GITHUB_OUTPUT"
+
       - name: Upload JSON artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: int_tests_changes
           path: int_tests_changes.json
@@ -317,23 +521,68 @@ jobs:
   # Detects changes that are specific to e2e tests
   e2e_tests:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     if: ${{ inputs.e2e_tests }}
+    permissions:
+      contents: read
     outputs:
       datadog-logs: ${{ steps.filter.outputs.datadog-logs }}
       datadog-metrics: ${{ steps.filter.outputs.datadog-metrics }}
+      datadog-traces: ${{ steps.filter.outputs.datadog-traces }}
+      opentelemetry-logs: ${{ steps.filter.outputs.opentelemetry-logs }}
+      opentelemetry-metrics: ${{ steps.filter.outputs.opentelemetry-metrics }}
+      opentelemetry-traces: ${{ steps.filter.outputs.opentelemetry-traces }}
+      opentelemetry-traces-multiservice: ${{ steps.filter.outputs.opentelemetry-traces-multiservice }}
+      opentelemetry-metrics-native: ${{ steps.filter.outputs.opentelemetry-metrics-native }}
+      any: ${{ steps.detect-changes.outputs.any }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/setup
+        with:
+          vdev: true
+          mold: false
 
       # creates a yaml file that contains the filters for each test,
       # extracted from the output of the `vdev int ci-paths` command, which
-      # sources the paths from the scripts/integration/.../test.yaml files
+      # sources the paths from the tests/e2e/.../test.yaml files
       - name: Create filter rules for e2e tests
-        run: cargo vdev e2e ci-paths > int_test_filters.yaml
+        run: vdev e2e ci-paths > int_test_filters.yaml
 
-      - uses: dorny/paths-filter@v3
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
-          base: ${{ env.BASE_REF }}
-          ref:  ${{ env.HEAD_REF }}
+          base: ${{ env.BASE_SHA }}
+          ref: ${{ env.HEAD_SHA }}
           filters: int_test_filters.yaml
+
+      # This JSON hack was introduced because GitHub Actions does not support dynamic expressions in the
+      # `if` section of a job or step. In return, we can reduce a lot of redundant job configuration in integration.yml.
+      - name: Detect changes and generate JSON
+        id: detect-changes
+        run: |
+          json=$(cat <<EOF
+          {
+            "datadog-logs": ${{ steps.filter.outputs.datadog-logs }},
+            "datadog-metrics": ${{ steps.filter.outputs.datadog-metrics }},
+            "datadog-traces": ${{ steps.filter.outputs.datadog-traces }},
+            "opentelemetry-logs": ${{ steps.filter.outputs.opentelemetry-logs }},
+            "opentelemetry-metrics": ${{ steps.filter.outputs.opentelemetry-metrics }},
+            "opentelemetry-traces": ${{ steps.filter.outputs.opentelemetry-traces }},
+            "opentelemetry-traces-multiservice": ${{ steps.filter.outputs.opentelemetry-traces-multiservice }},
+            "opentelemetry-metrics-native": ${{ steps.filter.outputs.opentelemetry-metrics-native }}
+          }
+          EOF
+          )
+
+          echo "$json" > e2e_tests_changes.json
+
+          # Check if at least one e2e test has changes
+          any_changed=$(jq -r 'to_entries | map(select(.value == true)) | length > 0' e2e_tests_changes.json)
+          echo "any=$any_changed" >> "$GITHUB_OUTPUT"
+
+      - name: Upload JSON artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e_tests_changes
+          path: e2e_tests_changes.json

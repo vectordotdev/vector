@@ -1,8 +1,7 @@
 package metadata
 
 releases: "0.24.0": {
-	date:     "2022-08-29"
-	codename: ""
+	date: "2022-08-29"
 
 	whats_next: [
 		{
@@ -73,13 +72,13 @@ releases: "0.24.0": {
 
 	changelog: [
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl", "vrl: compiler"]
 			description: """
 				The VRL compiler now rejects assignments to fields on values known not to be
 				objects or arrays. For example, this now fails:
 
-				```coffeescript
+				```vrl
 				foo = 1
 				foo.bar = 2
 				```
@@ -96,17 +95,17 @@ releases: "0.24.0": {
 			pr_numbers: [13317]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["prometheus_exporter sink"]
 			description: """
 				The `prometheus_exporter` sink now has a `suppress_timestamp` option to avoid adding
 				the timestamp to exposed metrics.
 				"""
 			contributors: ["shenxn"]
-			pr_numbers: [13337]
+			pr_numbers:   [13337]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["prometheus_scrape source"]
 			description: """
 				The `prometheus_scrape` source now uses unsigned 64-bit integers for histogram
@@ -116,13 +115,13 @@ releases: "0.24.0": {
 			pr_numbers: [13318]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl", "vrl: stdlib"]
 			description: """
 				A `filter` function was added to VRL to allow easy removal of keys from objects or
 				elements from arrays. It can be used like:
 
-				```coffeescript
+				```vrl
 				.kubernetes.pod_annotations = filter(.kubernetes.pod_annotations) { |key, _value|
 					!starts_with(key, "checksum")
 				}
@@ -131,16 +130,16 @@ releases: "0.24.0": {
 			pr_numbers: [13411]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["sinks"]
 			description: """
 				A new `axiom` sink was added for sending data to [Axiom](https://www.axiom.co/).
 				"""
 			contributors: ["bahlo"]
-			pr_numbers: [13007]
+			pr_numbers:   [13007]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["codecs"]
 			description: """
 				A new `gelf` codec was added for decoding/encoding
@@ -151,11 +150,11 @@ releases: "0.24.0": {
 			pr_numbers: [13228, 13333]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["enrichment tables"]
 			description: """
 				A new enrichment table type was added,
-				[`geoip`](/docs/reference/configuration/global-options/#enrichment_tables.type).
+				[`geoip`](/docs/reference/configuration/pipeline-components/#enrichment_tables..type).
 				This can be used with [VRL's enrichment table
 				functions](/docs/reference/vrl/functions/#enrichment-functions) to enrich events
 				using a [GeoIP database](https://www.maxmind.com/en/geoip2-databases).
@@ -166,21 +165,21 @@ releases: "0.24.0": {
 				This takes the place of the `geoip`, which has been deprecated.
 				"""
 			contributors: ["ktff", "w4"]
-			pr_numbers: [13338, 13707]
+			pr_numbers:   [13338, 13707]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["reload"]
 			description: """
 				Vector no longer panics when reloading a config where a component is deleted
 				and then re-added.
 				"""
 			contributors: ["zhongzc"]
-			pr_numbers: [13375]
+			pr_numbers:   [13375]
 		},
 		{
-			type: "chore"
-			scopes: ["codecs"]
+			type:     "chore"
+			scopes:   ["codecs"]
 			breaking: true
 			description: """
 				The deprecated codec configuration for sinks was removed so that codecs must be
@@ -190,7 +189,7 @@ releases: "0.24.0": {
 			pr_numbers: [13518]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["sources"]
 			description: """
 				A new [`opentelemetry` source](/docs/reference/configuration/sources/opentelemetry/)
@@ -199,10 +198,10 @@ releases: "0.24.0": {
 				We will be following with support for ingesting metrics and traces.
 				"""
 			contributors: ["caibirdme"]
-			pr_numbers: [13320]
+			pr_numbers:   [13320]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["elasticsearch sink"]
 			description: """
 				The `elasticsearch` sink now sends any configured headers when making healthchecks.
@@ -210,7 +209,7 @@ releases: "0.24.0": {
 			pr_numbers: [13572]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["datadog_agent source", "datadog_metrics sink", "metrics"]
 			description: """
 				Vector now has a concept of "rate" metrics which are a counter with an additional
@@ -221,7 +220,7 @@ releases: "0.24.0": {
 			pr_numbers: [13394]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl", "vrl: stdlib"]
 			description: """
 				VRL's `flatten` function now takes an optional parameter, `separator`, to configure
@@ -229,10 +228,10 @@ releases: "0.24.0": {
 				current behavior.
 				"""
 			contributors: ["trennepohl"]
-			pr_numbers: [13618]
+			pr_numbers:   [13618]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vrl", "vrl: stdlib"]
 			description: """
 				VRL's `parse_apache_log` function now handles additional error log formats.
@@ -240,17 +239,17 @@ releases: "0.24.0": {
 			pr_numbers: [13581]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["mongodb_metrics source"]
 			description: """
 				The `mongodb_metrics` source now correctly decodes `bytes_written_from` values that
 				exceed 32-bit integers, up to 64-bit.
 				"""
 			contributors: ["KernelErr"]
-			pr_numbers: [13656]
+			pr_numbers:   [13656]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["sample transform"]
 			description: """
 				The `sample` transform can now sample trace events.
@@ -258,7 +257,7 @@ releases: "0.24.0": {
 			pr_numbers: [13610]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["sources"]
 			description: """
 				A new
@@ -270,8 +269,8 @@ releases: "0.24.0": {
 			pr_numbers: [13550]
 		},
 		{
-			type: "enhancement"
-			scopes: ["vrl", "vrl: compiler"]
+			type:     "enhancement"
+			scopes:   ["vrl", "vrl: compiler"]
 			breaking: true
 			description: """
 				A number of VRL type definition bugs have been resolved to allow VRL to more
@@ -285,7 +284,7 @@ releases: "0.24.0": {
 			pr_numbers: [13619]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["enrichment tables"]
 			description: """
 				Vector no longer panics after reloading an existing enrichment table that had index
@@ -294,16 +293,16 @@ releases: "0.24.0": {
 			pr_numbers: [13704]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["host_metrics source"]
 			description: """
 				The `host_metrics` source now emits `mode=iowait` for `host_cpu_seconds_total`.
 				"""
 			contributors: ["charmitro"]
-			pr_numbers: [13696]
+			pr_numbers:   [13696]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["host_metrics source"]
 			description: """
 				The `host_metrics` source has improved handling of fetching cgroups metrics from
@@ -312,7 +311,7 @@ releases: "0.24.0": {
 			pr_numbers: [13719]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["prometheus_remote_write sink", "papertrail sink", "prometheus_exporter sink", "socket sink", "pulsar sink"]
 			description: """
 				End-to-end acknowledgement support has been added to the following sinks:
@@ -326,17 +325,17 @@ releases: "0.24.0": {
 			pr_numbers: [13741, 13744, 13750, 13755]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["apex sink"]
 			description: """
 				A new `apex` sink was added to send logs to Apex.
 				This sink was removed in v0.28 as the Apex service moved to EOL.
 				"""
 			contributors: ["mcasper"]
-			pr_numbers: [13436]
+			pr_numbers:   [13436]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["aws provider"]
 			description: """
 				AWS components now allow specifying a region to use when assuming a role
@@ -344,20 +343,20 @@ releases: "0.24.0": {
 				configured to use via `region`.
 				"""
 			contributors: ["akutta"]
-			pr_numbers: [13838]
+			pr_numbers:   [13838]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["http sink"]
 			description: """
 				Certificate verification now correctly works for proxied connections (when `proxy`
 				is configured on a component).
 				"""
 			contributors: ["ntim"]
-			pr_numbers: [13759]
+			pr_numbers:   [13759]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl", "vrl: stdlib"]
 			description: """
 				Two new functions were added to the VRL standard library to ease detecting whether
@@ -366,7 +365,7 @@ releases: "0.24.0": {
 			pr_numbers: [13852]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["sources", "observability"]
 			description: """
 				A new internal metric, `source_lag_time_seconds`, was added for sources that is
@@ -376,7 +375,7 @@ releases: "0.24.0": {
 			pr_numbers: [13611]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["internal_metrics source"]
 			description: """
 				The `internal_metrics` source now emits an `internal_metrics_cardinality` gauge
@@ -390,17 +389,17 @@ releases: "0.24.0": {
 			pr_numbers: [13854]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["docker_logs source"]
 			description: """
 				The `docker_logs` source now correctly tags internal metrics that it emits with the
 				normal component tags (`component_id`, `component_kind`, and `component_type`).
 				"""
 			contributors: ["zhongzc"]
-			pr_numbers: [13868]
+			pr_numbers:   [13868]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["host_metrics source"]
 			description: """
 				The `host_metrics` source now emits two new gauges for the number of CPUs on the
@@ -410,17 +409,17 @@ releases: "0.24.0": {
 			pr_numbers: [13874]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["websocket sink"]
 			description: """
 				The `websocket` sink now allows configuration of the same authentication settings
 				the `http` sink does via the new `auth` configuration option.
 				"""
 			contributors: ["wez470"]
-			pr_numbers: [13632]
+			pr_numbers:   [13632]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["observability"]
 			description: """
 				Vector's internal metrics store, which is exposed via the `internal_metrics`
@@ -433,7 +432,7 @@ releases: "0.24.0": {
 			pr_numbers: [13872]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["exec source"]
 			description: """
 				The `exec` source now gracefully waits for the subprocess to exit when shutting down
@@ -443,7 +442,7 @@ releases: "0.24.0": {
 			pr_numbers: [11907]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["sources"]
 			description: """
 				A new [`file_descriptor`
@@ -451,10 +450,10 @@ releases: "0.24.0": {
 				read events from [file descriptors](https://en.wikipedia.org/wiki/File_descriptor).
 				"""
 			contributors: ["mcasper"]
-			pr_numbers: [13389]
+			pr_numbers:   [13389]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["sources"]
 			description: """
 				The `file`, `journald`, and `kafka` sources no longer halt when end-to-end
@@ -554,7 +553,7 @@ releases: "0.24.0": {
 		{sha: "61756a545fd9e2aad5044739789c6f1e111ddcfc", date: "2022-07-16 03:35:33 UTC", description: "add Accept-Encoding header for compression", pr_number: 13571, scopes: ["elasticsearch sink"], type: "fix", breaking_change: false, author: "Kyle Criddle", files_count: 1, insertions_count: 3, deletions_count: 1},
 		{sha: "d54f26edb3759e38a26756ecb5012a2ed17e4116", date: "2022-07-16 10:28:36 UTC", description: "bump axum from 0.5.12 to 0.5.13", pr_number: 13576, scopes: ["deps"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 2, insertions_count: 3, deletions_count: 3},
 		{sha: "7e431fb5f45c06ad2dc38029ab8d9e65180c1ad5", date: "2022-07-16 10:31:27 UTC", description: "bump dyn-clone from 1.0.6 to 1.0.8", pr_number: 13577, scopes: ["deps"], type: "chore", breaking_change: false, author: "dependabot[bot]", files_count: 6, insertions_count: 7, deletions_count: 7},
-		{sha: "b5906e3ebd409f4d208213a0abc8dafc62edc542", date: "2022-07-19 06:43:01 UTC", description: "typoes", pr_number: 13582, scopes: [], type: "docs", breaking_change: false, author: "Tshepang Mbambo", files_count: 3, insertions_count: 3, deletions_count: 3},
+		{sha: "b5906e3ebd409f4d208213a0abc8dafc62edc542", date: "2022-07-19 06:43:01 UTC", description: "typos", pr_number: 13582, scopes: [], type: "docs", breaking_change: false, author: "Tshepang Mbambo", files_count: 3, insertions_count: 3, deletions_count: 3},
 		{sha: "4e707f88534fc45288920f6810637385c3aa1303", date: "2022-07-19 03:22:46 UTC", description: "Add template for otel source, and correct cue docs", pr_number: 13599, scopes: [], type: "docs", breaking_change: false, author: "Spencer Gilbert", files_count: 2, insertions_count: 16, deletions_count: 11},
 		{sha: "000fe8bb918a5409b8b7df0d43c436648c611d32", date: "2022-07-19 01:29:44 UTC", description: "Handle negative acknowledgements by stopping readers", pr_number: 13563, scopes: ["buffers"], type: "enhancement", breaking_change: false, author: "Bruce Guenter", files_count: 12, insertions_count: 325, deletions_count: 81},
 		{sha: "c640add4fe223041534afb5931a10c4b2bfd7ce1", date: "2022-07-19 03:35:26 UTC", description: "pre-flight work for initial integration of configuration schema for sinks", pr_number: 13516, scopes: ["config"], type: "chore", breaking_change: false, author: "Toby Lawrence", files_count: 33, insertions_count: 1014, deletions_count: 541},
@@ -738,9 +737,18 @@ releases: "0.24.0": {
 		{sha: "8fafd17069894d415d907d2a3d5e4194466947bc", date: "2022-08-26 03:24:39 UTC", description: "revert `parse_grok` delegation to `parse_groks`", pr_number: 14109, scopes: ["vrl"], type: "chore", breaking_change: false, author: "Nathan Fox", files_count: 2, insertions_count: 205, deletions_count: 146},
 		{sha: "309e7186b9719b3c36ed855619371453b130d857", date: "2022-08-26 04:39:44 UTC", description: "add `mod` function, and deprecate the \"%\" operator", pr_number: 14081, scopes: ["vrl"], type: "chore", breaking_change: false, author: "Nathan Fox", files_count: 19, insertions_count: 302, deletions_count: 241},
 		{sha: "69fdc086d3557015452ba32e436970912ac194e4", date: "2022-08-18 06:53:30 UTC", description: "Update docker setup docs to include example config", pr_number: 14008, scopes: ["docker platform"], type: "docs", breaking_change: false, author: "Jesse Szwedko", files_count: 1, insertions_count: 24, deletions_count: 1},
-		{sha: "067177747480a16a99aff6dcf37aae53b3ceb791", date: "2022-08-19 00:09:30 UTC"
-			description: "Tweak docker docs for better UX", pr_number: 14016, scopes: [], type:
-					"docs", breaking_change:                      false, author: "Spencer Gilbert", files_count: 1, insertions_count: 2, deletions_count: 2
+		{sha:         "067177747480a16a99aff6dcf37aae53b3ceb791"
+			date:        "2022-08-19 00:09:30 UTC"
+			description: "Tweak docker docs for better UX"
+			pr_number:   14016
+			scopes:      []
+			type:
+				"docs"
+			breaking_change:  false
+			author:           "Spencer Gilbert"
+			files_count:      1
+			insertions_count: 2
+			deletions_count:  2
 		},
 		{sha: "4d43e318e39edaaa6f98ca9602e5c237a9be7d35", date: "2022-08-26 04:11:49 UTC", description: "Typo in VRL encryption function announcement", pr_number: 14112, scopes: [], type: "docs", breaking_change: false, author: "Jesse Szwedko", files_count: 1, insertions_count: 1, deletions_count: 1},
 		{sha: "51cb3ec1b43ff73001d8dc97952120ce1694f162", date: "2022-08-27 03:31:37 UTC", description: "Typo in component_received_events_total", pr_number: 14131, scopes: ["internal_metrics source"], type: "docs", breaking_change: false, author: "Jesse Szwedko", files_count: 1, insertions_count: 2, deletions_count: 1},

@@ -1,0 +1,16 @@
+services:
+  gcloud-pubsub:
+    image: gcr.io/google.com/cloudsdktool/google-cloud-cli:${CONFIG_VERSION}-emulators
+    command:
+      - gcloud
+      - beta
+      - emulators
+      - pubsub
+      - start
+      - --project=testproject
+      - --host-port=0.0.0.0:8681
+
+networks:
+  default:
+    name: ${VECTOR_NETWORK}
+    external: true

@@ -1,14 +1,15 @@
 use std::task::{Context, Poll};
 
-use redis::aio::ConnectionManager;
-
+use super::{
+    RedisRequest, RedisSinkError,
+    config::{ListMethod, SortedSetMethod},
+    sink::{ConnectionState, RedisConnection},
+};
 use crate::sinks::prelude::*;
 
-use super::{config::Method, RedisRequest, RedisSinkError};
-
 #[derive(Clone)]
-pub struct RedisService {
-    pub(super) conn: ConnectionManager,
+pub(super) struct RedisService {
+    pub(super) conn: RedisConnection,
     pub(super) data_type: super::DataType,
 }
 
@@ -26,24 +27,39 @@ impl Service<RedisRequest> for RedisService {
     fn call(&mut self, kvs: RedisRequest) -> Self::Future {
         let count = kvs.request.len();
 
-        let mut conn = self.conn.clone();
+        let mut redis_conn = self.conn.clone();
         let mut pipe = redis::pipe();
 
         for kv in kvs.request {
             match self.data_type {
                 super::DataType::List(method) => match method {
-                    Method::LPush => {
+                    ListMethod::LPush => {
                         if count > 1 {
                             pipe.atomic().lpush(kv.key, kv.value.as_ref());
                         } else {
                             pipe.lpush(kv.key, kv.value.as_ref());
                         }
                     }
-                    Method::RPush => {
+                    ListMethod::RPush => {
                         if count > 1 {
                             pipe.atomic().rpush(kv.key, kv.value.as_ref());
                         } else {
                             pipe.rpush(kv.key, kv.value.as_ref());
+                        }
+                    }
+                },
+                super::DataType::SortedSet(method) => match method {
+                    SortedSetMethod::ZAdd => {
+                        // https://github.com/vectordotdev/vector/issues/23659
+                        #[allow(
+                            clippy::cast_precision_loss,
+                            reason = "Preserve Redis score rounding."
+                        )]
+                        let score = kv.score.unwrap_or(0) as f64;
+                        if count > 1 {
+                            pipe.atomic().zadd(kv.key, kv.value.as_ref(), score);
+                        } else {
+                            pipe.zadd(kv.key, kv.value.as_ref(), score);
                         }
                     }
                 },
@@ -54,25 +70,40 @@ impl Service<RedisRequest> for RedisService {
                         pipe.publish(kv.key, kv.value.as_ref());
                     }
                 }
+                super::DataType::String => {
+                    if count > 1 {
+                        pipe.atomic().set(kv.key, kv.value.as_ref());
+                    } else {
+                        pipe.set(kv.key, kv.value.as_ref());
+                    }
+                }
             }
         }
 
         let byte_size = kvs.metadata.events_byte_size();
 
         Box::pin(async move {
+            let ConnectionState {
+                connection: mut conn,
+                generation,
+            } = redis_conn.get_connection_manager().await?;
+
             match pipe.query_async(&mut conn).await {
                 Ok(event_status) => Ok(RedisResponse {
                     event_status,
                     events_byte_size: kvs.metadata.into_events_estimated_json_encoded_byte_size(),
                     byte_size,
                 }),
-                Err(error) => Err(RedisSinkError::SendError { source: error }),
+                Err(error) => Err(RedisSinkError::SendError {
+                    source: error,
+                    generation,
+                }),
             }
         })
     }
 }
 
-pub struct RedisResponse {
+pub(super) struct RedisResponse {
     pub event_status: Vec<bool>,
     pub events_byte_size: GroupedCountByteSize,
     pub byte_size: usize,

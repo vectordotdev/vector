@@ -1,8 +1,7 @@
 package metadata
 
-releases: "0.11.0": {
-	date:     "2020-12-01"
-	codename: "Kubernetes Pipes"
+releases: "0.11.0": { // Kubernetes Pipes
+	date: "2020-12-01"
 	description: """
 		The Vector team is pleased to announce 0.11.0. This release
 		is focused on Kubernetes. In addition to the new,
@@ -22,7 +21,7 @@ releases: "0.11.0": {
 				"""
 		},
 		{
-			title:       "Kubernetes aggregator role"
+			title: "Kubernetes aggregator role"
 			description: """
 				In addition to Vector's observability, 0.12 will include support for
 				deploying Vector into the [aggregator role](\(urls.vector_aggregator_role))
@@ -34,7 +33,7 @@ releases: "0.11.0": {
 				"""
 		},
 		{
-			title:       "Vector Remap Language (VRL)"
+			title: "Vector Remap Language (VRL)"
 			description: """
 				Finally, 0.12 will introduce the new Vector Remap Language.	This is a
 				Rust-native syntax designed for safe and efficient data mapping. It's an

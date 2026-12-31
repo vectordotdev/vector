@@ -3,15 +3,17 @@
 
 mod docs;
 mod test_enrichment;
+mod test_vrl_metrics;
 
-use std::env;
-use std::path::PathBuf;
-use vrl::test::{get_tests_from_functions, run_tests, Test, TestConfig};
+use std::{collections::HashSet, env, path::PathBuf};
 
 use chrono_tz::Tz;
 use clap::Parser;
 use glob::glob;
-use vrl::compiler::{CompileConfig, TimeZone, VrlRuntime};
+use vrl::{
+    compiler::{CompileConfig, TimeZone, VrlRuntime},
+    test::{Test, TestConfig, get_tests_from_functions, run_tests},
+};
 
 #[cfg(not(target_env = "msvc"))]
 #[global_allocator]
@@ -19,6 +21,11 @@ static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 #[derive(Parser, Debug)]
 #[clap(name = "VRL Tests", about = "Vector Remap Language Tests")]
+// https://github.com/vectordotdev/vector/issues/23659
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Each boolean represents an independent command-line switch."
+)]
 pub struct Cmd {
     #[clap(short, long)]
     pattern: Option<String>,
@@ -56,22 +63,22 @@ pub struct Cmd {
 impl Cmd {
     fn timezone(&self) -> TimeZone {
         if let Some(ref tz) = self.timezone {
-            TimeZone::parse(tz).unwrap_or_else(|| panic!("couldn't parse timezone: {}", tz))
+            TimeZone::parse(tz).unwrap_or_else(|| panic!("couldn't parse timezone: {tz}"))
         } else {
             TimeZone::Named(Tz::UTC)
         }
     }
 }
 
-fn should_run(name: &str, pat: &Option<String>, _runtime: VrlRuntime) -> bool {
+fn should_run(name: &str, pat: Option<&str>, _runtime: VrlRuntime) -> bool {
     if name == "tests/example.vrl" {
         return false;
     }
 
-    if let Some(pat) = pat {
-        if !name.contains(pat) {
-            return false;
-        }
+    if let Some(pat) = pat
+        && !name.contains(pat)
+    {
+        return false;
     }
 
     true
@@ -93,27 +100,29 @@ fn main() {
         timings: cmd.timings,
         runtime: cmd.runtime,
         timezone: cmd.timezone(),
+        run_skipped: false,
     };
-
-    let mut functions = vrl::stdlib::all();
-    functions.extend(vector_vrl_functions::all());
-    functions.extend(dnstap_parser::vrl_functions());
-    functions.extend(enrichment::vrl_functions());
 
     run_tests(
         tests,
         &cfg,
-        &functions,
+        &vector_vrl_functions::all(),
         || {
             let mut config = CompileConfig::default();
             let enrichment_table = test_enrichment::test_enrichment_table();
             config.set_custom(enrichment_table.clone());
+            config.set_custom(test_vrl_metrics::test_vrl_metrics_storage());
             (config, enrichment_table)
         },
         |registry| registry.finish_load(),
     );
 }
 
+/// Returns the test crate directory.
+///
+/// # Panics
+/// Panics if `CARGO_MANIFEST_DIR` is not set.
+#[must_use]
 pub fn test_dir() -> PathBuf {
     PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap())
 }
@@ -121,7 +130,21 @@ pub fn test_dir() -> PathBuf {
 fn test_glob_pattern() -> String {
     test_dir().join("**/*.vrl").to_str().unwrap().to_string()
 }
+
+#[allow(clippy::disallowed_methods)]
 fn get_tests(cmd: &Cmd) -> Vec<Test> {
+    // Don't test vrl stdlib functions examples since they are already tested in VRL and some will
+    // fail to compile since they are missing required source files such as proto definitions.
+    let ignore_examples_from_functions: HashSet<String> = vrl::stdlib::all()
+        .into_iter()
+        .map(|f| format!("functions/{}", f.identifier()))
+        .collect();
+
+    let tests_from_functions = get_tests_from_functions(vector_vrl_functions::all());
+    let tests_from_functions = tests_from_functions
+        .into_iter()
+        .filter(|test| !ignore_examples_from_functions.contains(&test.category));
+
     glob(test_glob_pattern().as_str())
         .expect("valid pattern")
         .filter_map(|entry| {
@@ -129,17 +152,11 @@ fn get_tests(cmd: &Cmd) -> Vec<Test> {
             Some(Test::from_path(&path))
         })
         .chain(docs::tests(cmd.ignore_cue))
-        .chain(get_tests_from_functions(
-            vector_vrl_functions::all()
-                .into_iter()
-                .chain(enrichment::vrl_functions())
-                .chain(dnstap_parser::vrl_functions())
-                .collect(),
-        ))
+        .chain(tests_from_functions)
         .filter(|test| {
             should_run(
                 &format!("{}/{}", test.category, test.name),
-                &cmd.pattern,
+                cmd.pattern.as_deref(),
                 cmd.runtime,
             )
         })

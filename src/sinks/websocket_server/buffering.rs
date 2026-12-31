@@ -1,18 +1,18 @@
-use crate::serde::default_decoding;
 use std::{collections::VecDeque, net::SocketAddr, num::NonZeroUsize};
 
-use bytes::Bytes;
 use derivative::Derivative;
-use tokio_tungstenite::tungstenite::{handshake::server::Request, Message};
+use tokio_tungstenite::tungstenite::{Message, handshake::server::Request};
 use url::Url;
 use uuid::Uuid;
 use vector_config::configurable_component;
 use vector_lib::{
-    codecs::decoding::{format::Deserializer as _, DeserializerConfig},
+    codecs::decoding::{DeserializerConfig, format::Deserializer as _},
     event::{Event, MaybeAsLogMut},
     lookup::lookup_v2::ConfigValuePath,
 };
-use vrl::prelude::VrlValueConvert;
+use vrl::value::Value;
+
+use crate::{config::LogNamespace, serde::default_decoding};
 
 /// Configuration for message buffering which enables message replay for clients that connect later.
 #[configurable_component]
@@ -32,7 +32,6 @@ pub struct MessageBufferingConfig {
     #[serde(default, skip_serializing_if = "crate::serde::is_default")]
     pub message_id_path: Option<ConfigValuePath>,
 
-    #[configurable(derived)]
     pub client_ack_config: Option<BufferingAckConfig>,
 }
 
@@ -43,26 +42,24 @@ pub struct MessageBufferingConfig {
 #[configurable_component]
 #[derive(Clone, Debug, Derivative)]
 pub struct BufferingAckConfig {
-    #[configurable(derived)]
     #[derivative(Default(value = "default_decoding()"))]
     #[serde(default = "default_decoding")]
     pub ack_decoding: DeserializerConfig,
 
-    /// Name of the field that contains the ACKed message ID. Use "." if message ID is the root of
+    /// Name of the field that contains the acknowledged message ID. Use "." if message ID is the root of
     /// the message.
     pub message_id_path: ConfigValuePath,
 
-    #[configurable(derived)]
     #[serde(default = "default_client_key_config")]
     pub client_key: ClientKeyConfig,
 }
 
-/// Configuration for client key used for tracking ACKed message for message buffering.
+/// Configuration for client key used for tracking acknowledged message for message buffering.
 #[configurable_component]
 #[derive(Clone, Debug)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[configurable(metadata(
-    docs::enum_tag_description = "The type of client key to use, when tracking ACKed message for message buffering."
+    docs::enum_tag_description = "The type of client key to use, when tracking acknowledged message for message buffering."
 ))]
 pub enum ClientKeyConfig {
     /// Use client IP address as the unique key for that client
@@ -85,34 +82,34 @@ const fn default_client_key_config() -> ClientKeyConfig {
 }
 
 const fn default_max_events() -> NonZeroUsize {
-    unsafe { NonZeroUsize::new_unchecked(1000) }
+    NonZeroUsize::new(1000).expect("1000 is non-zero")
 }
 
 const LAST_RECEIVED_QUERY_PARAM_NAME: &str = "last_received";
 
-pub struct BufferReplayRequest {
+pub(super) struct BufferReplayRequest {
     should_replay: bool,
     replay_from: Option<Uuid>,
 }
 
 impl BufferReplayRequest {
-    pub const NO_REPLAY: Self = Self {
+    pub(super) const NO_REPLAY: Self = Self {
         should_replay: false,
         replay_from: None,
     };
-    pub const REPLAY_ALL: Self = Self {
+    pub(super) const REPLAY_ALL: Self = Self {
         should_replay: true,
         replay_from: None,
     };
 
-    pub const fn with_replay_from(replay_from: Uuid) -> Self {
+    const fn with_replay_from(replay_from: Uuid) -> Self {
         Self {
             should_replay: true,
             replay_from: Some(replay_from),
         }
     }
 
-    pub fn replay_messages(
+    pub(super) fn replay_messages(
         &self,
         buffer: &VecDeque<(Uuid, Message)>,
         replay: impl FnMut(&(Uuid, Message)),
@@ -126,11 +123,11 @@ impl BufferReplayRequest {
     }
 }
 
-pub trait WsMessageBufferConfig {
+pub(super) trait WsMessageBufferConfig {
     /// Returns true if this configuration enables buffering.
     fn should_buffer(&self) -> bool;
     /// Generates key for a client based on connection request and address.
-    /// This key should be used for storing client checkpoints (last ACKed message).
+    /// This key should be used for storing client checkpoints (last acknowledged message).
     fn client_key(&self, request: &Request, client_address: &SocketAddr) -> Option<String>;
     /// Returns configured size of the buffer.
     fn buffer_capacity(&self) -> usize;
@@ -183,11 +180,12 @@ impl WsMessageBufferConfig for Option<MessageBufferingConfig> {
             return BufferReplayRequest::NO_REPLAY;
         }
 
-        let default_request = client_checkpoint
-            .map(BufferReplayRequest::with_replay_from)
-            // If we don't have ACK support, or don't have an ACK stored for the client,
-            // default to no replay
-            .unwrap_or(BufferReplayRequest::NO_REPLAY);
+        // If we don't have ACK support, or don't have an ACK stored for the client,
+        // default to no replay.
+        let default_request = client_checkpoint.map_or(
+            BufferReplayRequest::NO_REPLAY,
+            BufferReplayRequest::with_replay_from,
+        );
 
         // Early return if query params are missing
         let Some(query_params) = request.uri().query() else {
@@ -212,16 +210,16 @@ impl WsMessageBufferConfig for Option<MessageBufferingConfig> {
                 {
                     match Uuid::parse_str(&last_received_param_value) {
                         Ok(last_received_val) => {
-                            return BufferReplayRequest::with_replay_from(last_received_val)
+                            return BufferReplayRequest::with_replay_from(last_received_val);
                         }
                         Err(err) => {
-                            warn!(message = "Parsing last received message UUID failed.", %err)
+                            warn!(message = "Parsing last received message UUID failed.", %err);
                         }
                     }
                 }
             }
             Err(err) => {
-                warn!(message = "Parsing request URL for websocket connection request failed.", %err)
+                warn!(message = "Parsing request URL for websocket connection request failed.", %err);
             }
         }
 
@@ -233,16 +231,15 @@ impl WsMessageBufferConfig for Option<MessageBufferingConfig> {
     fn add_replay_message_id_to_event(&self, event: &mut Event) -> Uuid {
         let message_id = Uuid::now_v7();
         if let Some(MessageBufferingConfig {
-            message_id_path: Some(ref message_id_path),
+            message_id_path: Some(message_id_path),
             ..
         }) = self
+            && let Some(log) = event.maybe_as_log_mut()
         {
-            if let Some(log) = event.maybe_as_log_mut() {
-                let mut buffer = [0; 36];
-                let uuid = message_id.hyphenated().encode_lower(&mut buffer);
-                log.value_mut()
-                    .insert(message_id_path, Bytes::copy_from_slice(uuid.as_bytes()));
-            }
+            let mut buffer = [0; 36];
+            let uuid = message_id.hyphenated().encode_lower(&mut buffer);
+            log.value_mut()
+                .insert(message_id_path, Value::from(uuid as &str));
         }
         message_id
     }
@@ -254,7 +251,7 @@ impl WsMessageBufferConfig for Option<MessageBufferingConfig> {
             .ack_decoding
             .build()
             .expect("Invalid `ack_decoding` config.")
-            .parse(request.into_data().into(), Default::default())
+            .parse(request.into_data(), LogNamespace::default())
             .inspect_err(|err| {
                 debug!(message = "Parsing ACK request failed.", %err);
             })

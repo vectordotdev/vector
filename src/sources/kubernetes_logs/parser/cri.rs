@@ -1,16 +1,17 @@
 use chrono::{DateTime, Utc};
-use derivative::Derivative;
-use vector_lib::config::{log_schema, LegacyKey, LogNamespace};
-use vector_lib::conversion;
-use vector_lib::lookup::path;
+use vector_lib::{
+    config::{LegacyKey, LogNamespace, log_schema},
+    conversion,
+    internal_event::emit,
+    lookup::path,
+};
 
-use crate::sources::kubernetes_logs::transform_utils::get_message_path;
 use crate::{
     event::{self, Event, Value},
     internal_events::{
-        ParserConversionError, ParserMatchError, ParserMissingFieldError, DROP_EVENT,
+        DROP_EVENT, ParserConversionError, ParserMatchError, ParserMissingFieldError,
     },
-    sources::kubernetes_logs::Config,
+    sources::kubernetes_logs::{Config, transform_utils::get_message_path},
     transforms::{FunctionTransform, OutputBuffer},
 };
 
@@ -27,20 +28,19 @@ const TIMESTAMP_KEY: &str = "timestamp";
 /// Normalizes parsed data for consistency.
 ///
 /// [cri_log_format]: https://github.com/kubernetes/community/blob/ee2abbf9dbfa4523b414f99a04ddc97bd38c74b2/contributors/design-proposals/node/kubelet-cri-logging.md
-#[derive(Clone, Derivative)]
-#[derivative(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Cri {
     log_namespace: LogNamespace,
 }
 
 impl Cri {
-    pub const fn new(log_namespace: LogNamespace) -> Self {
+    pub(super) const fn new(log_namespace: LogNamespace) -> Self {
         Self { log_namespace }
     }
 }
 
 impl FunctionTransform for Cri {
-    fn transform(&mut self, output: &mut OutputBuffer, mut event: Event) {
+    fn transform(&self, output: &mut OutputBuffer, mut event: Event) {
         let message_path = get_message_path(self.log_namespace);
 
         // Get the log field with the message, if it exists, and coerce it to bytes.
@@ -50,14 +50,14 @@ impl FunctionTransform for Cri {
             None => {
                 // The message field was missing, inexplicably. If we can't find the message field, there's nothing for
                 // us to actually decode, so there's no event we could emit, and so we just emit the error and return.
-                emit!(ParserMissingFieldError::<DROP_EVENT> {
-                    field: &message_path.to_string()
+                emit(ParserMissingFieldError::<DROP_EVENT> {
+                    field: &message_path.to_string(),
                 });
                 return;
             }
             Some(s) => match parse_log_line(&s) {
                 None => {
-                    emit!(ParserMatchError { value: &s[..] });
+                    emit(ParserMatchError { value: &s[..] });
                     return;
                 }
                 Some(parsed_log) => {
@@ -97,10 +97,10 @@ impl FunctionTransform for Cri {
                                 log_schema().timestamp_key().map(LegacyKey::Overwrite),
                                 path!(TIMESTAMP_KEY),
                                 Value::Timestamp(dt.with_timezone(&Utc)),
-                            )
+                            );
                         }
                         Err(e) => {
-                            emit!(ParserConversionError {
+                            emit(ParserConversionError {
                                 name: TIMESTAMP_KEY,
                                 error: conversion::Error::TimestampParse {
                                     s: ds.to_string(),
@@ -143,7 +143,7 @@ const fn is_delimiter(c: &u8) -> bool {
 ///
 /// Equivalent to regex: `(?-u)^(?P<timestamp>.*) (?P<stream>(stdout|stderr)) (?P<multiline_tag>(P|F)) (?P<message>.*)(?P<new_line_tag>\n?)$`
 #[inline]
-fn parse_log_line(line: &[u8]) -> Option<ParsedLog> {
+fn parse_log_line(line: &[u8]) -> Option<ParsedLog<'_>> {
     let rest = line;
 
     let after_timestamp_pos = rest.iter().position(is_delimiter)?;
@@ -182,19 +182,23 @@ fn parse_log_line(line: &[u8]) -> Option<ParsedLog> {
 }
 
 #[cfg(test)]
-pub mod tests {
+pub(super) mod tests {
     use bytes::Bytes;
+    use vector_lib::{
+        event::{Metric, MetricValue},
+        metrics::Controller,
+    };
+    use vrl::value;
 
     use super::{super::test_util, *};
     use crate::{event::LogEvent, test_util::trace_init};
-    use vrl::value;
 
     fn make_long_string(base: &str, len: usize) -> String {
         base.chars().cycle().take(len).collect()
     }
 
     /// Shared test cases.
-    pub fn valid_cases(log_namespace: LogNamespace) -> Vec<(Bytes, Vec<Event>)> {
+    pub(crate) fn valid_cases(log_namespace: LogNamespace) -> Vec<(Bytes, Vec<Event>)> {
         vec![
             (
                 Bytes::from(
@@ -280,23 +284,108 @@ pub mod tests {
         ]
     }
 
+    /// Lines that do not match the CRI log format.
+    fn invalid_cases() -> Vec<Bytes> {
+        vec![
+            // No delimiters.
+            Bytes::from("hello"),
+            // Unknown stream.
+            Bytes::from("2016-10-06T00:17:09.669794202Z unknown F message"),
+            // Unknown multiline tag.
+            Bytes::from("2016-10-06T00:17:09.669794202Z stdout X message"),
+        ]
+    }
+
+    /// Clears the metrics of the current test thread.
+    fn reset_metrics() {
+        Controller::get()
+            .expect("metrics controller initialized")
+            .reset();
+    }
+
+    /// Returns the counters with the given name that were incremented since the last reset.
+    fn counters(name: &str) -> Vec<Metric> {
+        Controller::get()
+            .expect("metrics controller initialized")
+            .capture_metrics()
+            .into_iter()
+            .filter(|metric| metric.name() == name)
+            .collect()
+    }
+
+    /// Asserts that one counter with the given name and tag exists, and that its value is one.
+    fn assert_counted_once(name: &str, tag_key: &str, tag_value: &str) {
+        let found = counters(name);
+        assert_eq!(found.len(), 1, "Expected one {name}: {found:?}");
+        assert_eq!(
+            found[0].tags().and_then(|tags| tags.get(tag_key)),
+            Some(tag_value)
+        );
+        assert_eq!(found[0].value(), &MetricValue::Counter { value: 1.0 });
+    }
+
+    /// Asserts that no counter with the given name was incremented.
+    fn assert_not_counted(name: &str) {
+        let found = counters(name);
+        assert!(found.is_empty(), "Expected no {name}: {found:?}");
+    }
+
+    /// Asserts that the parser discards each invalid line, with one error and one discarded event.
+    fn assert_invalid_lines_are_discarded(
+        log_namespace: LogNamespace,
+        loader: impl Fn(Bytes) -> Event,
+    ) {
+        trace_init();
+
+        for bytes in invalid_cases() {
+            reset_metrics();
+
+            let mut output = OutputBuffer::default();
+            Cri::new(log_namespace).transform(&mut output, loader(bytes));
+
+            assert!(output.is_empty(), "Expected no events: {output:?}");
+            assert_counted_once("component_errors_total", "error_code", "no_match_found");
+            assert_counted_once("component_discarded_events_total", "intentional", "false");
+        }
+    }
+
     #[test]
     fn test_parsing_valid_vector_namespace() {
         trace_init();
+        reset_metrics();
         test_util::test_parser(
-            || Cri::new(LogNamespace::Vector),
+            |output, event| Cri::new(LogNamespace::Vector).transform(output, event),
             |bytes| Event::Log(LogEvent::from(value!(bytes))),
             valid_cases(LogNamespace::Vector),
         );
+        assert_not_counted("component_errors_total");
+        assert_not_counted("component_discarded_events_total");
     }
 
     #[test]
     fn test_parsing_valid_legacy_namespace() {
         trace_init();
+        reset_metrics();
         test_util::test_parser(
-            || Cri::new(LogNamespace::Legacy),
+            |output, event| Cri::new(LogNamespace::Legacy).transform(output, event),
             |bytes| Event::Log(LogEvent::from(bytes)),
             valid_cases(LogNamespace::Legacy),
         );
+        assert_not_counted("component_errors_total");
+        assert_not_counted("component_discarded_events_total");
+    }
+
+    #[test]
+    fn test_parsing_invalid_vector_namespace() {
+        assert_invalid_lines_are_discarded(LogNamespace::Vector, |bytes| {
+            Event::Log(LogEvent::from(value!(bytes)))
+        });
+    }
+
+    #[test]
+    fn test_parsing_invalid_legacy_namespace() {
+        assert_invalid_lines_are_discarded(LogNamespace::Legacy, |bytes| {
+            Event::Log(LogEvent::from(bytes))
+        });
     }
 }

@@ -1,26 +1,29 @@
-use crate::test_util::integration::postgres::pg_url;
-use crate::{
-    config::{SinkConfig, SinkContext},
-    event::{ObjectMap, TraceEvent, Value},
-    sinks::{postgres::PostgresConfig, util::test::load_sink},
-    test_util::{
-        components::{
-            run_and_assert_sink_compliance, run_and_assert_sink_error, COMPONENT_ERROR_TAGS,
-        },
-        random_table_name, trace_init,
-    },
-};
+use std::future::ready;
+
 use chrono::{DateTime, Utc};
 use futures::stream;
 use ordered_float::NotNan;
 use serde::{Deserialize, Serialize};
 use sqlx::{Connection, FromRow, PgConnection};
-use std::future::ready;
 use vector_lib::event::{
     BatchNotifier, BatchStatus, BatchStatusReceiver, Event, LogEvent, Metric, MetricKind,
     MetricValue,
 };
 use vrl::event_path;
+
+use crate::{
+    config::{SinkConfig, SinkContext},
+    event::{ObjectMap, TraceEvent, Value},
+    sinks::{postgres::PostgresConfig, util::test::load_sink},
+    test_util::{
+        addr::next_addr,
+        components::{
+            COMPONENT_ERROR_TAGS, run_and_assert_sink_compliance, run_and_assert_sink_error,
+        },
+        integration::postgres::pg_url,
+        random_table_name, trace_init,
+    },
+};
 
 const POSTGRES_SINK_TAGS: [&str; 2] = ["endpoint", "protocol"];
 
@@ -33,11 +36,11 @@ fn timestamp() -> DateTime<Utc> {
 
 fn create_event(id: i64) -> Event {
     let mut event = LogEvent::from("raw log line");
-    event.insert("id", id);
-    event.insert("host", "example.com");
+    event.insert(event_path!("id"), id);
+    event.insert(event_path!("host"), "example.com");
     let event_payload = event.clone().into_parts().0;
-    event.insert("payload", event_payload);
-    event.insert("timestamp", timestamp());
+    event.insert(event_path!("payload"), event_payload);
+    event.insert(event_path!("timestamp"), timestamp());
     event.into()
 }
 
@@ -48,7 +51,8 @@ fn create_event_with_notifier(id: i64) -> (Event, BatchStatusReceiver) {
 }
 
 fn create_events(count: usize) -> (Vec<Event>, BatchStatusReceiver) {
-    let mut events = (0..count as i64).map(create_event).collect::<Vec<_>>();
+    let count = i64::try_from(count).expect("test event count fits in i64");
+    let mut events = (0..count).map(create_event).collect::<Vec<_>>();
     let receiver = BatchNotifier::apply_to(&mut events);
     (events, receiver)
 }
@@ -93,7 +97,7 @@ fn create_span(resource: &str) -> ObjectMap {
     ])
 }
 
-pub fn create_trace(resource: &str) -> TraceEvent {
+fn create_trace(resource: &str) -> TraceEvent {
     let mut t = TraceEvent::default();
     t.insert(event_path!("trace_id"), Value::Integer(123));
     t.insert(
@@ -168,27 +172,54 @@ async fn prepare_config() -> (PostgresConfig, String, PgConnection) {
 async fn healthcheck_passes() {
     trace_init();
     let (config, _table, _connection) = prepare_config().await;
-    let (_sink, healthcheck) = config.build(SinkContext::default()).await.unwrap();
-    healthcheck.await.unwrap();
+    let (_sink, healthcheck) = config
+        .build(SinkContext::default())
+        .await
+        .expect("sink should build successfully");
+    assert!(healthcheck.await.is_ok());
 }
 
-// This test does not actually fail in the healthcheck query, but in the connection pool creation at
-// `PostgresConfig::build`
 #[tokio::test]
-async fn healthcheck_fails() {
+async fn healthcheck_fails_unknown_host() {
     trace_init();
 
     let table = random_table_name();
-    let endpoint = "postgres://user:pass?host=/unknown_socket_path".to_string();
+    let endpoint = "postgres://unknown_host".to_string();
     let config_str = format!(
         r#"
             endpoint = "{endpoint}"
             table = "{table}"
         "#,
     );
-    let (config, _) = load_sink::<PostgresConfig>(&config_str).unwrap();
+    let (config, cx) = load_sink::<PostgresConfig>(&config_str).unwrap();
 
-    assert!(config.build(SinkContext::default()).await.is_err());
+    let (_sink, healthcheck) = config
+        .build(cx)
+        .await
+        .expect("sink should build successfully");
+    assert!(healthcheck.await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn healthcheck_fails_timed_out() {
+    trace_init();
+
+    let (_guard, free_addr) = next_addr();
+    let endpoint = format!("postgres://{free_addr}");
+    let table = random_table_name();
+    let config_str = format!(
+        r#"
+            endpoint = "{endpoint}"
+            table = "{table}"
+        "#,
+    );
+    let (config, cx) = load_sink::<PostgresConfig>(&config_str).unwrap();
+
+    let (_sink, healthcheck) = config
+        .build(cx)
+        .await
+        .expect("sink should build successfully");
+    assert!(healthcheck.await.is_err());
 }
 
 #[tokio::test]
@@ -197,8 +228,9 @@ async fn insert_single_event() {
 
     let (config, table, mut connection) = prepare_config().await;
     let (sink, _hc) = config.build(SinkContext::default()).await.unwrap();
-    let create_table_sql =
-        format!("CREATE TABLE {table} (id BIGINT, host TEXT, timestamp TIMESTAMPTZ, message TEXT, payload JSONB)");
+    let create_table_sql = format!(
+        "CREATE TABLE {table} (id BIGINT, host TEXT, timestamp TIMESTAMPTZ, message TEXT, payload JSONB)"
+    );
     sqlx::query(&create_table_sql)
         .execute(&mut connection)
         .await
@@ -388,7 +420,7 @@ async fn extra_fields_are_ignored() {
     let expected_value = input_log_event
         .get_message()
         .unwrap()
-        .as_str()
+        .to_str_lossy()
         .unwrap()
         .into_owned();
 
@@ -466,8 +498,9 @@ async fn insertion_fails_primary_key_violation() {
 
     let (config, table, mut connection) = prepare_config().await;
     let (sink, _hc) = config.build(SinkContext::default()).await.unwrap();
-    let create_table_sql =
-        format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY, host TEXT, timestamp TIMESTAMPTZ, message TEXT, payload JSONB)");
+    let create_table_sql = format!(
+        "CREATE TABLE {table} (id BIGINT PRIMARY KEY, host TEXT, timestamp TIMESTAMPTZ, message TEXT, payload JSONB)"
+    );
     sqlx::query(&create_table_sql)
         .execute(&mut connection)
         .await
@@ -481,4 +514,56 @@ async fn insertion_fails_primary_key_violation() {
         &COMPONENT_ERROR_TAGS,
     )
     .await;
+}
+
+#[tokio::test]
+async fn insertion_skips_conflicting_rows_with_on_conflict_do_nothing() {
+    trace_init();
+
+    let table = random_table_name();
+    let endpoint = pg_url();
+    let config_str = format!(
+        r#"
+            endpoint = "{endpoint}"
+            table = "{table}"
+            on_conflict = "do_nothing"
+        "#,
+    );
+    let (config, _) = load_sink::<PostgresConfig>(&config_str).unwrap();
+    let mut connection = PgConnection::connect(endpoint.as_str())
+        .await
+        .expect("Failed to connect to Postgres");
+    let (sink, _hc) = config.build(SinkContext::default()).await.unwrap();
+    let create_table_sql = format!(
+        "CREATE TABLE {table} (id BIGINT PRIMARY KEY, host TEXT, timestamp TIMESTAMPTZ, message TEXT, payload JSONB)"
+    );
+    sqlx::query(&create_table_sql)
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    let insert_existing_sql = format!("INSERT INTO {table} (id, host) VALUES (1, 'existing')");
+    sqlx::query(&insert_existing_sql)
+        .execute(&mut connection)
+        .await
+        .unwrap();
+
+    let mut events = [0, 1, 2, 2].map(create_event).to_vec();
+    let mut receiver = BatchNotifier::apply_to(&mut events);
+
+    run_and_assert_sink_compliance(sink, stream::iter(events), &POSTGRES_SINK_TAGS).await;
+    assert_eq!(receiver.try_recv(), Ok(BatchStatus::Delivered));
+
+    let select_sql = format!("SELECT id, host FROM {table} ORDER BY id");
+    let rows: Vec<(i64, Option<String>)> = sqlx::query_as(&select_sql)
+        .fetch_all(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (0, Some("example.com".to_owned())),
+            (1, Some("existing".to_owned())),
+            (2, Some("example.com".to_owned())),
+        ]
+    );
 }

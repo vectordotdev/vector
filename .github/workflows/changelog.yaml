@@ -9,33 +9,32 @@
 name: Changelog
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
 
   # Required by GitHub merge queue due to branch protection rules. Should always be successful
   merge_group:
     types: [checks_requested]
 
+permissions:
+  contents: read
+
 jobs:
   validate-changelog:
+    if: ${{ github.repository == 'vectordotdev/vector' }}
+    permissions:
+      contents: read
+      pull-requests: none
+
     runs-on: ubuntu-24.04
 
     env:
-      PR_HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'no-changelog') }}
+      NO_CHANGELOG: ${{ contains(github.event.pull_request.labels.*.name, 'no-changelog') }}
+      SHOULD_RUN: ${{ !contains(github.event.pull_request.labels.*.name, 'no-changelog') && github.event_name != 'merge_group' }}
 
     steps:
-      # Checkout full depth because in the check_changelog_fragments script, we need to specify a
-      # merge base. If we only shallow clone the repo, git may not have enough history to determine
-      # the base.
-      - uses: actions/checkout@v4
-        if: ${{ github.event_name != 'merge_group' }}
-        with:
-          fetch-depth: 0
-          repository: ${{ github.event.pull_request.head.repo.full_name }}
-          ref: ${{ github.event.pull_request.head.sha }}
-
       - name: Bypass when no‑changelog label is present
-        if: env.PR_HAS_LABEL == 'true'
+        if: env.NO_CHANGELOG == 'true'
         run: |
           echo "'no-changelog' label detected – skipping changelog validation."
           exit 0
@@ -46,6 +45,19 @@ jobs:
           echo "merge_group event – passing without running changelog validation."
           exit 0
 
+      # Checkout PR branch (includes changelog.d/ and vdev sources)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.SHOULD_RUN == 'true'
+        with:
+          fetch-depth: 0
+
+      - uses: ./.github/actions/setup
+        if: env.SHOULD_RUN == 'true'
+        with:
+          vdev: true
+          mold: false
+          cargo-cache: false
+
       - name: Run changelog fragment checker
-        if: ${{ env.PR_HAS_LABEL == 'false' && github.event_name != 'merge_group' }}
-        run: ./scripts/check_changelog_fragments.sh
+        if: env.SHOULD_RUN == 'true'
+        run: vdev check changelog-fragments

@@ -1,8 +1,7 @@
 package metadata
 
 releases: "0.18.0": {
-	date:     "2021-11-18"
-	codename: ""
+	date: "2021-11-18"
 
 	description: """
 		The Vector team is pleased to announce version 0.18.0!
@@ -21,7 +20,7 @@ releases: "0.18.0": {
 		"A change to internal telemetry causes aggregated histograms emitted by the `prometheus_exporter` and `prometheus_remote_write` sinks to be incorrectly tallied. Fixed in v0.18.1.",
 		"The new automatic namespacing feature broke running Vector from the published RPM due to it trying to load directories from `/etc/vector` that are not valid. Fixed in v0.18.1.",
 		"The new `reroute_dropped` feature of `remap` always creates the `dropped` output even if `reroute_dropped = false`. Fixed in v0.18.1.",
-		"The `headers_key` option for the `kafka` sink was inadvertantly changed to `headers_field`. Fixed in v0.19.0.",
+		"The `headers_key` option for the `kafka` sink was inadvertently changed to `headers_field`. Fixed in v0.19.0.",
 		"If `--config-dir` is used, Vector incorrectly tries to load files with unknown extensions. Fixed in v0.19.0.",
 		"""
 			`encoding.only_fields` failed to deserialize correctly for sinks that used fixed encodings (i.e. those that don't have `encoding.codec`). Fixed in v0.19.2. As a workaround, you can split the paths up in your configuration like:
@@ -42,7 +41,7 @@ releases: "0.18.0": {
 
 	changelog: [
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["remap transform", "config"]
 			description: """
 				Initial support for routing failed events from transforms has
@@ -52,7 +51,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["enrichment"]
 			description: """
 				Initial support for enriching events from external data sources has been
@@ -62,7 +61,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["new transform"]
 			description: """
 				A new `throttle` transform has been added for controlling costs. See [the
@@ -70,7 +69,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["config"]
 			description: """
 				Better support for breaking up Vector configuration into multiple files
@@ -79,7 +78,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["new source"]
 			description: """
 				A new `aws_sqs` source was added for consuming messages from AWS SQS as log
@@ -87,7 +86,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["buffers", "observability"]
 			description: """
 				Instrumentation has been added to sink buffers to help give more visibility into
@@ -109,7 +108,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["config"]
 			description: """
 				The `$LOG` environment variable for configuring the Vector log level has
@@ -120,7 +119,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl"]
 			description: """
 				VRL diagnostic error messages have been improved to suggest `null`, `true`, or
@@ -129,7 +128,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["log_to_metric transform"]
 			description: """
 				The `log_to_metric` transform now also allows emitting absolute counters
@@ -137,8 +136,8 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "enhancement"
-			scopes: ["observability"]
+			type:     "enhancement"
+			scopes:   ["observability"]
 			breaking: true
 			description: """
 				The `status` tag for the `http_client_responses_total` internal
@@ -148,7 +147,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["kubernetes_logs source"]
 			description: """
 				The `kubernetes_logs` source now annotates logs with the `pod_owner` when
@@ -156,7 +155,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["papertrail sink"]
 			description: """
 				The `papertrail` sink now allows `process` field to be set to a event field
@@ -164,7 +163,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["aws_s3 sink"]
 			description: """
 				The `aws_s3` sink now has less connections terminated prematurely as it
@@ -172,7 +171,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["prometheus_exporter sink"]
 			description: """
 				The `prometheus_exporter` now expires metrics that haven't been seen since the
@@ -181,7 +180,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["aws_kinesis_firehose source", "journald source", "file sink"]
 			description: """
 				Added support for end-to-end acknowledgements to the `aws_kinesis_firehose`
@@ -189,7 +188,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["observability"]
 			description: """
 				The `utilization` metric for most transforms no longer count time spent
@@ -199,7 +198,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["datadog_metrics sink"]
 			description: """
 				The `datadog_metrics` sink now supports sending distribution data to Datadog
@@ -207,7 +206,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["kubernetes_logs source"]
 			description: """
 				The `kubernetes_logs` source has been updated to be less demanding on the
@@ -217,7 +216,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["generator source"]
 			description: """
 				The `generator` source has been renamed to `demo_logs`. We feel this name
@@ -226,7 +225,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["codecs", "heroku_logs source"]
 			description: """
 				The `framing` and `decoding` options are now available on `heroku_logs`
@@ -236,8 +235,8 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "enhancement"
-			scopes: ["metric_to_log transform"]
+			type:     "enhancement"
+			scopes:   ["metric_to_log transform"]
 			breaking: true
 			description: """
 				 The `upper_limit` field for aggregated summaries from the
@@ -246,7 +245,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["observability"]
 			description: """
 				We have continued to add additional instrumentation to
@@ -257,7 +256,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["performance"]
 			description: """
 				Configuring the number of threads (via `--threads`) for Vector now actually
@@ -266,7 +265,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["config", "reload"]
 			description: """
 				Vector no longer crashes when configuration was reloaded that include changes
@@ -275,8 +274,8 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "fix"
-			scopes: ["exec source"]
+			type:     "fix"
+			scopes:   ["exec source"]
 			breaking: true
 			description: """
 				The obsolete `event_per_line` configuration option was removed from
@@ -287,7 +286,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["aws_s3 sink"]
 			description: """
 				Fix regression in `v0.17.0` for `aws_s3` sink where it would add
@@ -296,21 +295,21 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["windows platform"]
 			description: """
 				Fix memory leak that occurred when using Vector as a Windows service.
 				"""
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["aws_s3 sink", "loki sink", "datadog_logs sink"]
 			description: """
 				Fix lock-ups with the `aws_s3`, `loki`, and `datadog_logs` sinks.
 				"""
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["vrl"]
 			description: """
 				Fix naming of the VRL `compact` function's `object` argument to match the
@@ -318,7 +317,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["observability"]
 			description: """
 				The `component_sent_bytes_total` internal metric is now reported _after_
@@ -327,7 +326,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["influxdb_logs sink", "influxdb_metrics sink"]
 			description: """
 				The `influxdb_metrics` and `influxdb_logs` sinks now use `/ping` for
@@ -335,9 +334,9 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type:     "deprecation"
+			type:     "chore"
 			breaking: true
-			scopes: ["sinks"]
+			scopes:   ["sinks"]
 			description: """
 				The deprecated `batch.max_size` parameter has been removed in
 				this release.  See the [upgrade
@@ -345,9 +344,9 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type:     "deprecation"
+			type:     "chore"
 			breaking: true
-			scopes: ["sinks"]
+			scopes:   ["sinks"]
 			description: """
 				The deprecated `request.in_flight_limit` has been removed in
 				this release.  See the [upgrade
@@ -355,9 +354,9 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			type:     "deprecation"
+			type:     "chore"
 			breaking: true
-			scopes: ["datadog_metrics sink"]
+			scopes:   ["datadog_metrics sink"]
 			description: """
 				The deprecated `host` and `namespace` field on the `datadog_metrics`
 				sink has been removed. See the [upgrade
@@ -368,7 +367,7 @@ releases: "0.18.0": {
 
 	whats_next: [
 		{
-			title:       "Component metric standardization"
+			title: "Component metric standardization"
 			description: """
 				We are in the process of ensuring that all Vector components report a consistent set of metrics to make
 				it easier to monitor the performance of Vector.  These metrics are outlined in this new [instrumentation
@@ -376,7 +375,7 @@ releases: "0.18.0": {
 				"""
 		},
 		{
-			title:       "VRL iteration support"
+			title: "VRL iteration support"
 			description: """
 				A common request from users when the incoming log event shape is unknown, to be able to iterate over the
 				keys and values in those log events. We recently published an [RFC](\(urls.vector_rfc_8381)) for this and

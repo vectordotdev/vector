@@ -22,12 +22,11 @@ components: sources: aws_s3: components._aws & {
 	}
 
 	classes: {
-		commonly_used: true
 		deployment_roles: ["aggregator"]
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "stream"
-		stateful:      false
+		delivery:         "at_least_once"
+		development:      "stable"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	support: {
@@ -38,7 +37,6 @@ components: sources: aws_s3: components._aws & {
 				""",
 		]
 		warnings: []
-		notices: []
 	}
 
 	installation: {
@@ -94,17 +92,17 @@ components: sources: aws_s3: components._aws & {
 			}
 		}
 		metrics: "": {
-			description: "The input `metric` event."
+			description: "Metric events that may be emitted by this source."
 		}
 		traces: "": {
-			description: "The input `trace` event."
+			description: "Trace events that may be emitted by this source."
 		}
 	}
 
 	how_it_works: {
 		events: {
 			title: "Handling events from the `aws_s3` source"
-			body:  """
+			body: """
 				This source behaves very similarly to the `file` source in that
 				it will output one event per line (unless the `multiline`
 				configuration option is used).

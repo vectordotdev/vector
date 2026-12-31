@@ -1,27 +1,6 @@
 package metadata
 
 generated: components: sources: journald: configuration: {
-	acknowledgements: {
-		deprecated: true
-		description: """
-			Controls how acknowledgements are handled by this source.
-
-			This setting is **deprecated** in favor of enabling `acknowledgements` at the [global][global_acks] or sink level.
-
-			Enabling or disabling acknowledgements at the source level has **no effect** on acknowledgement behavior.
-
-			See [End-to-end Acknowledgements][e2e_acks] for more information on how event acknowledgement is handled.
-
-			[global_acks]: https://vector.dev/docs/reference/configuration/global-options/#acknowledgements
-			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
-			"""
-		required: false
-		type: object: options: enabled: {
-			description: "Whether or not end-to-end acknowledgements are enabled for this source."
-			required:    false
-			type: bool: {}
-		}
-	}
 	batch_size: {
 		description: """
 			The systemd journal is read in batches, and a checkpoint is set at the end of each batch.
@@ -35,11 +14,19 @@ generated: components: sources: journald: configuration: {
 		}
 	}
 	current_boot_only: {
-		description: "Only include entries that occurred after the current boot of the system."
-		required:    false
+		description: """
+			Only include entries that occurred after the current boot of the system.
+
+			Setting this to `false` requires systemd 258 or later, or a version older than 250.
+			Versions 250 through 257 are not supported. For container deployments, this
+			requirement applies to the `journalctl` inside the container image.
+			"""
+		required: false
 		type: bool: default: true
 	}
 	data_dir: {
+		deprecated:         true
+		deprecated_message: "Use the global `data_dir` and [migrate existing checkpoints](https://vector.dev/deprecations/#source-data-dir)."
 		description: """
 			The directory used to persist file checkpoint positions.
 
@@ -74,7 +61,7 @@ generated: components: sources: journald: configuration: {
 		type: object: {
 			examples: [{
 				"_SYSTEMD_UNIT": ["sshd.service", "ntpd.service"]
-				"_TRANSPORT": ["kernel"]
+				"_TRANSPORT":    ["kernel"]
 			}]
 			options: "*": {
 				description: "The set of field values to match in journal entries that are to be excluded."
@@ -120,7 +107,7 @@ generated: components: sources: journald: configuration: {
 		type: object: {
 			examples: [{
 				"_SYSTEMD_UNIT": ["sshd.service", "ntpd.service"]
-				"_TRANSPORT": ["kernel"]
+				"_TRANSPORT":    ["kernel"]
 			}]
 			options: "*": {
 				description: "The set of field values to match in journal entries that are to be included."
@@ -136,6 +123,10 @@ generated: components: sources: journald: configuration: {
 			If empty or not present, all units are accepted.
 
 			Unit names lacking a `.` have `.service` appended to make them a valid service unit name.
+
+			**Note:** This option matches only the `_SYSTEMD_UNIT` field, which is narrower than `journalctl --unit`.
+			Messages from systemd about unit lifecycle (start/stop) have `_SYSTEMD_UNIT=init.scope` and will not match.
+			To capture these, explicitly include `init.scope` or use `include_matches` for finer control.
 			"""
 		required: false
 		type: array: {

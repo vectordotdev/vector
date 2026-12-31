@@ -1,21 +1,24 @@
-use crate::conditions::{AnyCondition, ConditionConfig, VrlConfig};
-use crate::config::{
-    DataType, GenerateConfig, Input, LogNamespace, OutputId, TransformConfig, TransformContext,
-    TransformOutput,
-};
-use crate::schema;
-use crate::sinks::prelude::configurable_component;
-use crate::transforms::exclusive_route::transform::ExclusiveRoute;
-use crate::transforms::Transform;
 use std::hash::{Hash, Hasher};
+
 use vector_lib::config::clone_input_definitions;
+
+use crate::{
+    conditions::{AnyCondition, ConditionConfig, VrlConfig},
+    config::{
+        DataType, GenerateConfig, Input, OutputId, TransformConfig, TransformContext,
+        TransformOutput,
+    },
+    schema,
+    sinks::prelude::configurable_component,
+    transforms::{Transform, exclusive_route::transform::ExclusiveRoute},
+};
 
 pub(super) const UNMATCHED_ROUTE: &str = "_unmatched";
 
 /// Individual route configuration.
 #[configurable_component]
 #[derive(Clone, Debug)]
-pub struct Route {
+pub(crate) struct Route {
     /// The name of the route is also the name of the transform port.
     ///
     ///  The `_unmatched` name is reserved and thus cannot be used as route ID.
@@ -50,8 +53,10 @@ impl Eq for Route {}
 ))]
 #[derive(Clone, Debug)]
 #[serde(deny_unknown_fields)]
-pub struct ExclusiveRouteConfig {
+pub(crate) struct ExclusiveRouteConfig {
     /// An array of named routes. The route names are expected to be unique.
+    /// Routes are evaluated in order from first to last, and only the first matching route receives each event
+    /// (first-match-wins).
     #[configurable(metadata(docs::examples = "routes_example()"))]
     pub routes: Vec<Route>,
 }
@@ -76,8 +81,8 @@ fn routes_example() -> Vec<Route> {
 }
 
 impl GenerateConfig for ExclusiveRouteConfig {
-    fn generate_config() -> toml::Value {
-        toml::Value::try_from(Self {
+    fn generate_config() -> serde_json::Value {
+        serde_json::to_value(Self {
             routes: routes_example(),
         })
         .unwrap()
@@ -89,14 +94,14 @@ impl GenerateConfig for ExclusiveRouteConfig {
 impl TransformConfig for ExclusiveRouteConfig {
     async fn build(&self, context: &TransformContext) -> crate::Result<Transform> {
         let route = ExclusiveRoute::new(self, context)?;
-        Ok(Transform::synchronous(route))
+        Ok(Transform::stateless(route))
     }
 
     fn input(&self) -> Input {
         Input::all()
     }
 
-    fn validate(&self, _: &schema::Definition) -> Result<(), Vec<String>> {
+    fn validate_structure(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
 
         let mut counts = std::collections::HashMap::new();
@@ -111,10 +116,7 @@ impl TransformConfig for ExclusiveRouteConfig {
             .collect();
 
         if !duplicates.is_empty() {
-            errors.push(format!(
-                "Found routes with duplicate names: {:?}",
-                duplicates
-            ));
+            errors.push(format!("Found routes with duplicate names: {duplicates:?}"));
         }
 
         if self
@@ -132,11 +134,30 @@ impl TransformConfig for ExclusiveRouteConfig {
         }
     }
 
+    fn validate_with_context(&self, context: &TransformContext) -> Result<(), Vec<String>> {
+        let errors: Vec<String> = self
+            .routes
+            .iter()
+            .filter_map(|route| {
+                route
+                    .condition
+                    .validate(&context.enrichment_tables, &context.metrics_storage)
+                    .err()
+                    .map(|e| format!("route \"{}\": {e}", route.name))
+            })
+            .collect();
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
     fn outputs(
         &self,
-        _: vector_lib::enrichment::TableRegistry,
+        _: &TransformContext,
         input_definitions: &[(OutputId, schema::Definition)],
-        _: LogNamespace,
     ) -> Vec<TransformOutput> {
         let mut outputs: Vec<_> = self
             .routes
@@ -166,8 +187,9 @@ impl TransformConfig for ExclusiveRouteConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::ExclusiveRouteConfig;
     use indoc::indoc;
+
+    use super::ExclusiveRouteConfig;
 
     #[test]
     fn generate_config() {

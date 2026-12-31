@@ -1,15 +1,15 @@
 use futures::StreamExt;
-#[cfg(target_os = "linux")]
-use heim::net::os::linux::IoCountersExt;
-#[cfg(windows)]
-use heim::net::os::windows::IoCountersExt;
 use heim::units::information::byte;
-use vector_lib::configurable::configurable_component;
-use vector_lib::metric_tags;
+use vector_lib::{
+    configurable::configurable_component, internal_event::CounterName, internal_event::emit,
+    metric_tags,
+};
 
+use super::{FilterList, HostMetrics, default_all_devices, example_devices, filter_result};
 use crate::internal_events::HostMetricsScrapeDetailError;
 
-use super::{default_all_devices, example_devices, filter_result, FilterList, HostMetrics};
+#[cfg(any(target_os = "linux", windows))]
+mod transmit;
 
 /// Options for the network metrics collector.
 #[configurable_component]
@@ -23,6 +23,10 @@ pub struct NetworkConfig {
 }
 
 impl HostMetrics {
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "Preserve the existing conversion of source counters to floating-point metrics. https://github.com/vectordotdev/vector/issues/23659"
+    )]
     pub async fn network_metrics(&self, output: &mut super::MetricsBuffer) {
         output.name = "network";
         match heim::net::io_counters().await {
@@ -48,46 +52,36 @@ impl HostMetrics {
                     let interface = counter.interface();
                     let tags = metric_tags!("device" => interface);
                     output.counter(
-                        "network_receive_bytes_total",
+                        CounterName::NetworkReceiveBytesTotal,
                         counter.bytes_recv().get::<byte>() as f64,
                         tags.clone(),
                     );
                     output.counter(
-                        "network_receive_errs_total",
+                        CounterName::NetworkReceiveErrsTotal,
                         counter.errors_recv() as f64,
                         tags.clone(),
                     );
                     output.counter(
-                        "network_receive_packets_total",
+                        CounterName::NetworkReceivePacketsTotal,
                         counter.packets_recv() as f64,
                         tags.clone(),
                     );
                     output.counter(
-                        "network_transmit_bytes_total",
+                        CounterName::NetworkTransmitBytesTotal,
                         counter.bytes_sent().get::<byte>() as f64,
                         tags.clone(),
                     );
                     #[cfg(any(target_os = "linux", windows))]
+                    transmit::record_transmit_counters(output, &counter, &tags);
                     output.counter(
-                        "network_transmit_packets_drop_total",
-                        counter.drop_sent() as f64,
-                        tags.clone(),
-                    );
-                    #[cfg(any(target_os = "linux", windows))]
-                    output.counter(
-                        "network_transmit_packets_total",
-                        counter.packets_sent() as f64,
-                        tags.clone(),
-                    );
-                    output.counter(
-                        "network_transmit_errs_total",
+                        CounterName::NetworkTransmitErrsTotal,
                         counter.errors_sent() as f64,
                         tags,
                     );
                 }
             }
             Err(error) => {
-                emit!(HostMetricsScrapeDetailError {
+                emit(HostMetricsScrapeDetailError {
                     message: "Failed to load network I/O counters.",
                     error,
                 });
@@ -102,8 +96,8 @@ impl HostMetrics {
 mod tests {
     use super::{
         super::{
-            tests::{all_counters, assert_filtered_metrics, count_tag},
             HostMetrics, HostMetricsConfig, MetricsBuffer,
+            tests::{all_counters, assert_filtered_metrics, count_tag},
         },
         NetworkConfig,
     };
@@ -114,14 +108,16 @@ mod tests {
         HostMetrics::new(HostMetricsConfig::default())
             .network_metrics(&mut buffer)
             .await;
-        let metrics = buffer.metrics;
-        assert!(!metrics.is_empty());
+        let metrics = buffer.into_metrics();
+        assert_ne!(metrics, [] as [vector_lib::event::Metric; 0]);
         assert!(all_counters(&metrics));
 
         // All metrics are named network_*
-        assert!(!metrics
-            .iter()
-            .any(|metric| !metric.name().starts_with("network_")));
+        assert!(
+            !metrics
+                .iter()
+                .any(|metric| !metric.name().starts_with("network_"))
+        );
 
         // They should all have a "device" tag
         assert_eq!(count_tag(&metrics, "device"), metrics.len());
@@ -137,7 +133,7 @@ mod tests {
             })
             .network_metrics(&mut buffer)
             .await;
-            buffer.metrics
+            buffer.into_metrics()
         })
         .await;
     }

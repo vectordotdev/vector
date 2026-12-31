@@ -6,12 +6,11 @@ components: sources: aws_kinesis_firehose: {
 	title: "AWS Kinesis Firehose"
 
 	classes: {
-		commonly_used: false
-		delivery:      "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["aggregator"]
-		development:   "stable"
-		egress_method: "batch"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "batch"
+		stateful:         false
 	}
 
 	features: {
@@ -30,7 +29,7 @@ components: sources: aws_kinesis_firehose: {
 					direction: "incoming"
 					port:      _port
 					protocols: ["http"]
-					ssl: "required"
+					ssl:       "required"
 				}
 			}
 
@@ -38,7 +37,8 @@ components: sources: aws_kinesis_firehose: {
 				enabled:                true
 				can_verify_certificate: true
 				enabled_default:        false
-			}}
+			}
+		}
 	}
 
 	support: {
@@ -51,7 +51,6 @@ components: sources: aws_kinesis_firehose: {
 		]
 
 		warnings: []
-		notices: []
 	}
 
 	installation: {
@@ -98,10 +97,10 @@ components: sources: aws_kinesis_firehose: {
 			}
 		}
 		metrics: "": {
-			description: "The input `metric` event."
+			description: "Metric events that may be emitted by this source."
 		}
 		traces: "": {
-			description: "The input `trace` event."
+			description: "Trace events that may be emitted by this source."
 		}
 	}
 
@@ -140,7 +139,7 @@ components: sources: aws_kinesis_firehose: {
 	how_it_works: {
 		structured_events: {
 			title: "Forwarding CloudWatch Log events"
-			body:  """
+			body: """
 				This source is the recommended way to ingest logs from AWS
 				CloudWatch logs via [AWS CloudWatch Log
 				subscriptions](\(urls.aws_cloudwatch_logs_subscriptions)). To

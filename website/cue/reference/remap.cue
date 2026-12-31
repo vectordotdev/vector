@@ -9,39 +9,48 @@ package metadata
 		description: string
 	}
 
-	#Characteristics: [Name=string]: #Characteristic & {
+	#Characteristics: [string]~(Name,_): #Characteristic & {
 		name: Name
 	}
 
-	#Example: {
+	#BaseExample: {
 		title:   string
-		input?:  #Event
 		source:  string
 		diff?:   string
 		return?: _
-		output?: #Event | [#Event, ...#Event]
 		raises?: _
 
-		notes?: [string, ...string]
+		notes?:    [string, ...string]
 		warnings?: [string, ...string]
 
 		// whether to skip in doc tests
 		skip_test?: bool
 	}
 
+	#Example: {
+		#BaseExample...
+		input?:  #Event
+		output?: #Event | [#Event, ...#Event]
+	}
+
+	#FunctionExample: {
+		#BaseExample...
+		input?: {...}
+	}
+
 	#Type: "any" | "array" | "boolean" | "float" | "integer" | "object" | "null" | "path" | "string" | "regex" | "timestamp"
 
-	concepts: _
-	errors:   _
-	examples: [#Example, ...#Example]
-	expressions: _
-	functions:   _
+	concepts:            _
+	errors:              _
+	examples:            [#Example, ...#Example]
+	expressions:         _
+	functions:           _
 	function_categories: [string, ...string]
-	how_it_works: #HowItWorks
-	literals:     _
-	principles:   _
-	syntax:       _
-	features:     _
+	how_it_works:        #HowItWorks
+	literals:            _
+	principles:          _
+	syntax:              _
+	features:            _
 }
 
 remap: #Remap & {

@@ -2,22 +2,20 @@ package metadata
 
 components: sources: docker_logs: {
 	title: "Docker"
-	alias: "docker"
 
 	classes: {
-		commonly_used: false
-		delivery:      "best_effort"
+		delivery:         "best_effort"
 		deployment_roles: ["daemon"]
-		development:   "stable"
-		egress_method: "stream"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	env_vars: {
 		DOCKER_HOST: {
 			description: "The Docker host to connect to when `docker_host` configuration is absent."
 			type: string: {
-				default: null
+				default:  null
 				examples: ["unix:///var/run/docker.sock"]
 			}
 		}
@@ -31,7 +29,7 @@ components: sources: docker_logs: {
 				- `$DOCKER_CERT_PATH/key.pem`: TLS key.
 				"""
 			type: string: {
-				default: null
+				default:  null
 				examples: ["certs/"]
 			}
 		}
@@ -39,7 +37,7 @@ components: sources: docker_logs: {
 		DOCKER_CONFIG: {
 			description: "Path to look for TLS certificates when both `tls` configuration and `DOCKER_CERT_PATH` are absent."
 			type: string: {
-				default: null
+				default:  null
 				examples: ["certs/"]
 			}
 		}
@@ -61,8 +59,8 @@ components: sources: docker_logs: {
 					direction: "outgoing"
 					permissions: unix: group: "docker"
 					protocols: ["http"]
-					socket: "/var/run/docker.sock"
-					ssl:    "disabled"
+					socket:    "/var/run/docker.sock"
+					ssl:       "disabled"
 				}
 			}
 		}
@@ -70,7 +68,11 @@ components: sources: docker_logs: {
 	}
 
 	support: {
-		requirements: []
+		requirements: [
+			"""
+				This source requires permissions to run `docker`.  Please ensure the running user is part of the `docker` group.
+				""",
+		]
 		warnings: [
 			"""
 				To avoid collecting logs from itself when deployed as a container,
@@ -81,7 +83,6 @@ components: sources: docker_logs: {
 				container using [`exclude_containers`](#exclude_containers).
 				""",
 		]
-		notices: []
 	}
 
 	installation: {

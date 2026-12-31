@@ -5,8 +5,8 @@ use std::{hash::Hash, sync::Arc, time::Duration};
 use futures::StreamExt;
 use futures_util::Stream;
 use kube::{
-    runtime::{reflector::store, watcher},
     Resource,
+    runtime::{reflector::store, watcher},
 };
 use tokio::pin;
 use tokio_util::time::DelayQueue;
@@ -43,7 +43,7 @@ pub async fn custom_reflector<K, W>(
                             // Delay reconciling any `Delete` events
                             watcher::Event::Delete(ref obj) => {
                                 trace!(message = "Delaying processing Delete event.", event_type = std::any::type_name::<K>(), event = ?event);
-                                delay_queue.insert(event.to_owned(), delay_deletion);
+                                delay_queue.insert(event.clone(), delay_deletion);
                                 let meta_descr = MetaDescribe::from_meta(obj.meta());
                                 meta_cache.delete(&meta_descr);
                             }
@@ -61,7 +61,7 @@ pub async fn custom_reflector<K, W>(
                                 store.apply_watcher_event(&event);
                                 let meta_descr = MetaDescribe::from_meta(obj.meta());
                                 meta_cache.store(meta_descr.clone());
-                                init_buffer_meta.push(meta_descr.clone());
+                                init_buffer_meta.push(meta_descr);
                             }
                             // Reconcile `InitApply` events and implied deletions
                             watcher::Event::InitDone => {
@@ -132,12 +132,11 @@ mod tests {
     use futures_util::SinkExt;
     use k8s_openapi::{api::core::v1::ConfigMap, apimachinery::pkg::apis::meta::v1::ObjectMeta};
     use kube::runtime::{
-        reflector::{store, ObjectRef},
+        reflector::{ObjectRef, store},
         watcher,
     };
 
-    use super::custom_reflector;
-    use super::MetaCache;
+    use super::{MetaCache, custom_reflector};
 
     #[tokio::test]
     async fn applied_should_add_object() {

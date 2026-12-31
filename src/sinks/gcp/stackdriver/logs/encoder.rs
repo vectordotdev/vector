@@ -1,26 +1,35 @@
 //! Encoding for the `gcp_stackdriver_logs` sink.
 
 use std::{collections::HashMap, io};
+use vector_lib::internal_event::emit;
 
 use bytes::BytesMut;
-use serde_json::{json, to_vec, Map};
+use serde_json::{Map, json, to_vec};
 use vector_lib::lookup::lookup_v2::ConfigValuePath;
-use vrl::event_path;
-use vrl::path::PathPrefix;
+use vrl::{event_path, path::PathPrefix};
 
+use super::config::{StackdriverLogName, default_labels_key};
 use crate::{
     sinks::{prelude::*, util::encoding::Encoder as SinkEncoder},
     template::TemplateRenderingError,
 };
 
-use super::config::{
-    default_labels_key, StackdriverLabelConfig, StackdriverLogName, StackdriverResource,
-};
+#[derive(Clone, Debug)]
+pub(super) struct StackdriverLabelConfig {
+    pub(super) labels_key: Option<String>,
+    pub(super) labels: HashMap<String, UnconfinedTemplate>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct StackdriverResource {
+    pub(super) type_: String,
+    pub(super) labels: HashMap<String, UnconfinedTemplate>,
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct StackdriverLogsEncoder {
     transformer: Transformer,
-    log_id: Template,
+    log_id: ConfinedTemplate,
     log_name: StackdriverLogName,
     label_config: StackdriverLabelConfig,
     resource: StackdriverResource,
@@ -31,7 +40,7 @@ impl StackdriverLogsEncoder {
     /// Creates a new `StackdriverLogsEncoder`.
     pub(super) const fn new(
         transformer: Transformer,
-        log_id: Template,
+        log_id: ConfinedTemplate,
         log_name: StackdriverLogName,
         label_config: StackdriverLabelConfig,
         resource: StackdriverResource,
@@ -53,7 +62,7 @@ impl StackdriverLogsEncoder {
             let value = template
                 .render_string(&event)
                 .map_err(|error| {
-                    emit!(crate::internal_events::TemplateRenderingError {
+                    emit(crate::internal_events::TemplateRenderingError {
                         error,
                         field: Some("labels"),
                         drop_event: true,
@@ -67,7 +76,7 @@ impl StackdriverLogsEncoder {
             let value = template
                 .render_string(&event)
                 .map_err(|error| {
-                    emit!(crate::internal_events::TemplateRenderingError {
+                    emit(crate::internal_events::TemplateRenderingError {
                         error,
                         field: Some("resource.labels"),
                         drop_event: true,
@@ -79,7 +88,7 @@ impl StackdriverLogsEncoder {
         let log_name = self
             .log_name(&event)
             .map_err(|error| {
-                emit!(crate::internal_events::TemplateRenderingError {
+                emit(crate::internal_events::TemplateRenderingError {
                     error,
                     field: Some("log_id"),
                     drop_event: true,
@@ -92,8 +101,7 @@ impl StackdriverLogsEncoder {
             .severity_key
             .as_ref()
             .and_then(|key| log.remove((PathPrefix::Event, &key.0)))
-            .map(remap_severity)
-            .unwrap_or_else(|| 0.into());
+            .map_or_else(|| 0.into(), remap_severity);
 
         let default_labels_key = default_labels_key();
         let labels_key = self
@@ -139,24 +147,29 @@ impl StackdriverLogsEncoder {
     }
 
     fn log_name(&self, event: &Event) -> Result<String, TemplateRenderingError> {
-        use StackdriverLogName::*;
+        use StackdriverLogName::{BillingAccount, Folder, Organization, Project};
 
         let log_id = self.log_id.render_string(event)?;
 
         Ok(match &self.log_name {
-            BillingAccount(acct) => format!("billingAccounts/{}/logs/{}", acct, log_id),
-            Folder(folder) => format!("folders/{}/logs/{}", folder, log_id),
-            Organization(org) => format!("organizations/{}/logs/{}", org, log_id),
-            Project(project) => format!("projects/{}/logs/{}", project, log_id),
+            BillingAccount(acct) => format!("billingAccounts/{acct}/logs/{log_id}"),
+            Folder(folder) => format!("folders/{folder}/logs/{log_id}"),
+            Organization(org) => format!("organizations/{org}/logs/{log_id}"),
+            Project(project) => format!("projects/{project}/logs/{log_id}"),
         })
     }
 }
 
+// https://github.com/vectordotdev/vector/issues/23659
+#[allow(
+    clippy::cast_possible_wrap,
+    reason = "Preserve severity conversion for out-of-range input."
+)]
 pub(super) fn remap_severity(severity: Value) -> Value {
     let n = match severity {
         Value::Integer(n) => n - n % 100,
-        Value::Bytes(s) => {
-            let s = String::from_utf8_lossy(&s);
+        value @ (Value::Bytes(_) | Value::String(_)) => {
+            let s = value.to_string_lossy();
             match s.parse::<usize>() {
                 Ok(n) => (n - n % 100) as i64,
                 Err(_) => match s.to_uppercase() {
@@ -172,7 +185,7 @@ pub(super) fn remap_severity(severity: Value) -> Value {
                     _ => {
                         warn!(
                             message = "Unknown severity value string, using DEFAULT.",
-                            value = %s,
+                            value = %s
                         );
                         0
                     }
@@ -182,8 +195,7 @@ pub(super) fn remap_severity(severity: Value) -> Value {
         value => {
             warn!(
                 message = "Unknown severity value type, using DEFAULT.",
-                ?value,
-                internal_log_rate_limit = true
+                ?value
             );
             0
         }
@@ -206,7 +218,7 @@ impl SinkEncoder<Vec<Event>> for StackdriverLogsEncoder {
             let size = event.estimated_json_encoded_size_of();
             if let Some(data) = self.encode_event(event.clone()) {
                 byte_size.add_event(event, size);
-                entries.push(data)
+                entries.push(data);
             } else {
                 // encode_event() emits the `TemplateRenderingError` internal event,
                 // which emits an `EventsDropped`, so no need to here.

@@ -1,69 +1,58 @@
 name: Call Build Preview
 on:
   pull_request:
-    types: [opened, reopened, synchronize]
+    types: [opened, reopened, synchronize, labeled, unlabeled]
+
+# Restrictive default permissions
+permissions:
+  contents: read # Required for repository context
+
 jobs:
   approval_check:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    # Only run for PRs with 'website' in the branch name
-    if: ${{ contains(github.head_ref, 'website') && contains(github.head_ref, '-') }}
+    permissions:
+      contents: read # Required for repository context
+      actions: write # Required to upload artifacts that trigger the preview build workflow
+    # Only run when at least one "preview:<app>" label is present
+    if: >-
+      ${{
+        contains(github.event.pull_request.labels.*.name, 'preview:website') ||
+        contains(github.event.pull_request.labels.*.name, 'preview:playground')
+      }}
     steps:
-      - name: Echo approval
-        run: |
-          echo "Workflow has been allowed to run for PR ${{ github.event.number }}. Setting artifacts and then continuing workflow runs"
-
-      # Use GitHub Action to safely validate and store PR information
-      - name: Validate and save PR information
-        uses: actions/github-script@v7.0.1
+      # Save PR information. The raw branch name is only ever written as file data, hashed for
+      # the integrity check, or sanitized (see create_preview_sites.yml) before it reaches a URL,
+      # so there's nothing here to reject it against.
+      - name: Save PR information
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const fs = require('fs').promises;
             const path = require('path');
             const crypto = require('crypto');
+            const prNumber = context.payload.number;
+            const branchName = context.payload.pull_request.head.ref;
+            const labelNames = context.payload.pull_request.labels.map(l => l.name);
+            const apps = {
+              website: labelNames.includes('preview:website'),
+              playground: labelNames.includes('preview:playground'),
+            };
 
-            async function createAndValidateArtifact() {
-              try {
-                // Create directory for artifact
-                await fs.mkdir('./pr', { recursive: true });
+            await fs.mkdir('./pr', { recursive: true });
+            await fs.writeFile('./pr/number', prNumber.toString());
+            await fs.writeFile('./pr/branch', branchName);
+            await fs.writeFile('./pr/apps', JSON.stringify(apps));
 
-                // Get PR number and validate
-                const prNumber = context.payload.number;
-                if (typeof prNumber !== 'number' || !Number.isInteger(prNumber) || prNumber <= 0) {
-                  core.setFailed(`Invalid PR number: ${prNumber}`);
-                  return;
-                }
+            const numberHash = crypto.createHash('sha256').update(prNumber.toString()).digest('hex');
+            const branchHash = crypto.createHash('sha256').update(branchName).digest('hex');
+            await fs.writeFile('./pr/integrity', `${numberHash}:${branchHash}`);
 
-                // Get branch name and validate
-                const branchName = context.payload.pull_request.head.ref;
-                // Validate branch name (only allow alphanumeric, dash, and underscore)
-                const branchNameRegex = /^[a-zA-Z0-9_\-]+$/;
-                if (!branchNameRegex.test(branchName)) {
-                  core.setFailed(`Invalid branch name detected: ${branchName}`);
-                  return;
-                }
-
-                // Write validated information to files
-                await fs.writeFile('./pr/number', prNumber.toString());
-                await fs.writeFile('./pr/branch', branchName);
-
-                // Log success
-                core.info(`Successfully validated and saved PR #${prNumber} with branch ${branchName}`);
-
-                // Create hash signature of the data
-                const numberHash = crypto.createHash('sha256').update(prNumber.toString()).digest('hex');
-                const branchHash = crypto.createHash('sha256').update(branchName).digest('hex');
-                await fs.writeFile('./pr/integrity', `${numberHash}:${branchHash}`);
-              } catch (error) {
-                core.setFailed(`An error occurred: ${error.message}`);
-              }
-            }
-
-            createAndValidateArtifact();
+            core.info(`Saved PR #${prNumber}, branch ${branchName}, apps ${JSON.stringify(apps)}`);
 
       # Upload the artifact using latest version
       - name: Upload PR information artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pr
           path: pr/

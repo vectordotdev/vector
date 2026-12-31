@@ -1,8 +1,7 @@
 package metadata
 
-releases: "0.12.0": {
-	date:        "2021-03-10"
-	codename:    "Vector Remap Language"
+releases: "0.12.0": { // Vector Remap Language
+	date: "2021-03-10"
 	description: """
 		The Vector team is pleased to announce 0.12.0. This release	introduces the [**Vector Remap Language**](\(urls.vrl_reference)),
 		an expression-oriented language designed for transforming observability data (logs and metrics) in a
@@ -31,7 +30,7 @@ releases: "0.12.0": {
 				"""
 		},
 		{
-			title:       "Schema support"
+			title: "Schema support"
 			description: """
 				With the inclusion of [type-safety in VRL](\(urls.vrl_type_safety)) we will be working to officially
 				support common and custom schemas within Vector. This will be an opt-in feature that will provide
@@ -48,7 +47,7 @@ releases: "0.12.0": {
 		{sha: "e9371ac1de252bb667a8c6d833dbd0ecfdb882b3", date: "2020-12-03 22:48:07 UTC", description: "accept array of arguments for function parameters", pr_number: 5283, scopes: ["remap"], type: "enhancement", breaking_change: false, author: "Jean Mertz", files_count: 12, insertions_count: 303, deletions_count: 40},
 		{sha: "c920bc7c95745e4d369e0c25fe38cb1ca071ee2a", date: "2020-12-04 19:14:56 UTC", description: "add `redact` function", pr_number: 5297, scopes: ["remap"], type: "feat", breaking_change: false, author: "Jean Mertz", files_count: 4, insertions_count: 235, deletions_count: 0},
 		{sha: "687456cc3a067905e8349df4c0ab557795105406", date: "2020-12-05 00:39:56 UTC", description: "Helm chart for deploying Vector with an aggregator role", pr_number: 4404, scopes: ["administration"], type: "feat", breaking_change: false, author: "MOZGIII", files_count: 32, insertions_count: 1262, deletions_count: 48},
-		{sha: "a5d67b3038b7d90aee13284bccad4d8db8e6f411", date: "2020-12-05 04:34:40 UTC", description: "Support exposing internal mertics out of the box in our Helm charts", pr_number: 4854, scopes: ["kubernetes platform"], type: "enhancement", breaking_change: false, author: "MOZGIII", files_count: 24, insertions_count: 767, deletions_count: 8},
+		{sha: "a5d67b3038b7d90aee13284bccad4d8db8e6f411", date: "2020-12-05 04:34:40 UTC", description: "Support exposing internal metrics out of the box in our Helm charts", pr_number: 4854, scopes: ["kubernetes platform"], type: "enhancement", breaking_change: false, author: "MOZGIII", files_count: 24, insertions_count: 767, deletions_count: 8},
 		{sha: "d4b7b306fe0af1354891920ff039917b61851849", date: "2020-12-05 09:17:05 UTC", description: "Add exclusion label at vector-aggregator", pr_number: 5388, scopes: ["kubernetes platform"], type: "fix", breaking_change: false, author: "MOZGIII", files_count: 3, insertions_count: 3, deletions_count: 0},
 		{sha: "2593d91b729e014abc4c8d2a79f6d4128e82baf6", date: "2020-12-05 07:34:25 UTC", description: "Implement TCP keepalive `time` configuration", pr_number: 5157, scopes: ["networking"], type: "enhancement", breaking_change: false, author: "Pablo Sichert", files_count: 32, insertions_count: 313, deletions_count: 82},
 		{sha: "f25d0420afb7e6c5321d62d75bc6c3ca28930145", date: "2020-12-08 21:18:37 UTC", description: "fixing Compression parsing with tests", pr_number: 5429, scopes: ["config"], type: "fix", breaking_change: false, author: "Kirill Fomichev", files_count: 1, insertions_count: 101, deletions_count: 29},
@@ -214,7 +213,7 @@ releases: "0.12.0": {
 		{sha: "c82bb6a5e74e89a59dcf853384e2acba970fc6d3", date: "2021-02-09 08:00:35 UTC", description: "Fix parse_json Wasm function", pr_number: 6398, scopes: ["wasm transform"], type: "fix", breaking_change: false, author: "Luc Perkins", files_count: 1, insertions_count: 13, deletions_count: 5},
 		{sha: "48af0ac6757f88241c708ad2063dffb637b5146e", date: "2021-02-09 22:12:38 UTC", description: "Log IO errors when globbing", pr_number: 6384, scopes: ["file source"], type: "enhancement", breaking_change: false, author: "Kruno Tomola Fabro", files_count: 7, insertions_count: 78, deletions_count: 19},
 		{sha: "a6d8ef583ebe7009af91418caf1ae584cfb75db1", date: "2021-02-09 20:51:09 UTC", description: "Add support for metrics in templates", pr_number: 6351, scopes: ["templating"], type: "enhancement", breaking_change: false, author: "Bruce Guenter", files_count: 2, insertions_count: 97, deletions_count: 18},
-		{sha: "f5574b5b53f9ac39f1008ffe29d69eafcaec5c9f", date: "2021-02-10 07:05:30 UTC", description: "change release profile", pr_number: 6202, scopes: ["releasing"], type: "enhancement", breaking_change: false, author: "Kirill Fomichev", files_count: 4, insertions_count: 14, deletions_count: 28},
+		{sha: "f5574b5b53f9ac39f1008ffe29d69eafcaec5c9f", date: "2021-02-10 07:05:30 UTC", description: "change release profile", pr_number: 6202, scopes: ["releasing"], type: "perf", breaking_change: false, author: "Kirill Fomichev", files_count: 4, insertions_count: 14, deletions_count: 28},
 		{sha: "879c5f55a1cc1c96bcb00234118c33a616acc543", date: "2021-02-09 22:31:35 UTC", description: "Fix merge error with test cases", pr_number: 6405, scopes: ["templating"], type: "fix", breaking_change: false, author: "Bruce Guenter", files_count: 1, insertions_count: 2, deletions_count: 2},
 		{sha: "ce108f3c03a9da7c8e07ecca735843c8ca6bfa6b", date: "2021-02-10 23:45:06 UTC", description: "Expose node-port for vector-aggregator", pr_number: 6020, scopes: ["kubernetes platform"], type: "feat", breaking_change: false, author: "Thor Anker Kvisgård Lange", files_count: 9, insertions_count: 95, deletions_count: 53},
 		{sha: "066c22e6b1eab5bbc4e9dfe4ee6a24f3e491c421", date: "2021-02-10 22:24:26 UTC", description: "Handle OK response from api_watcher with embedded desync elegantly", pr_number: 6053, scopes: ["kubernetes_logs source"], type: "fix", breaking_change: false, author: "Ian Henry", files_count: 13, insertions_count: 1365, deletions_count: 187},
@@ -226,7 +225,7 @@ releases: "0.12.0": {
 		{sha: "61db5c65a63c4e1db43f2aa64db5214b55b794c8", date: "2021-02-17 20:23:09 UTC", description: "Split fake data into separate module", pr_number: 6464, scopes: ["deps"], type: "enhancement", breaking_change: false, author: "Luc Perkins", files_count: 7, insertions_count: 29, deletions_count: 12},
 		{sha: "8de7955738170eea8cf27b6c78cdd76022e46ddf", date: "2021-02-18 01:48:16 UTC", description: "Enable opening docs for VRL error codes", pr_number: 6465, scopes: ["cli"], type: "enhancement", breaking_change: false, author: "Luc Perkins", files_count: 3, insertions_count: 34, deletions_count: 8},
 		{sha: "08718330fa229f8a04c5b9886309957216200a8f", date: "2021-02-19 09:53:46 UTC", description: "add merge and merge equals operations", pr_number: 6482, scopes: ["remap"], type: "enhancement", breaking_change: false, author: "FungusHumungus", files_count: 21, insertions_count: 326, deletions_count: 55},
-		{sha: "750e383ad1226111e131a25ecdb202fc84f5bc8d", date: "2021-02-19 02:25:02 UTC", description: "Adjust the strength of `gauge_add` atomics", pr_number: 6480, scopes: ["performance"], type: "enhancement", breaking_change: false, author: "Brian L. Troutwine", files_count: 1, insertions_count: 29, deletions_count: 15},
+		{sha: "750e383ad1226111e131a25ecdb202fc84f5bc8d", date: "2021-02-19 02:25:02 UTC", description: "Adjust the strength of `gauge_add` atomics", pr_number: 6480, scopes: ["performance"], type: "perf", breaking_change: false, author: "Brian L. Troutwine", files_count: 1, insertions_count: 29, deletions_count: 15},
 		{sha: "1137fbe3598e604f0806a21e91b47fa2f2a165f6", date: "2021-02-19 13:21:10 UTC", description: "Add function name hinting to VRL REPL", pr_number: 6205, scopes: ["remap"], type: "enhancement", breaking_change: false, author: "Luc Perkins", files_count: 1, insertions_count: 51, deletions_count: 6},
 		{sha: "420c911925540a23f2d88a6ef4f9f4b4a93245d9", date: "2021-02-20 23:02:30 UTC", description: "Add `events_in_total` & `events_out_total` metrics", pr_number: 6433, scopes: ["observability"], type: "enhancement", breaking_change: false, author: "Kruno Tomola Fabro", files_count: 9, insertions_count: 82, deletions_count: 12},
 		{sha: "ebab8b21fef4b819ba3274b1d0783b9ea4b76b84", date: "2021-02-21 19:40:52 UTC", description: "Extract version in parse_syslog function", pr_number: 6499, scopes: ["remap"], type: "enhancement", breaking_change: false, author: "Jesse Szwedko", files_count: 1, insertions_count: 9, deletions_count: 3},

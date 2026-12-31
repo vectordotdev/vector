@@ -10,10 +10,15 @@
 
 set -u
 
-# If PACKAGE_ROOT is unset or empty, default it.
-PACKAGE_ROOT="${PACKAGE_ROOT:-"https://packages.timber.io/vector"}"
 # If VECTOR_VERSION is unset or empty, default it.
-VECTOR_VERSION="${VECTOR_VERSION:-"0.48.0"}"
+VECTOR_VERSION="${VECTOR_VERSION:-"0.64.0"}"
+# Accept either a bare release number or a Git tag name.
+VECTOR_VERSION="${VECTOR_VERSION#v}"
+
+# If PACKAGE_ROOT is unset or empty, use the public COSE release bucket.
+# PACKAGE_ROOT remains an override for package mirrors.
+PACKAGE_ROOT="${PACKAGE_ROOT:-"https://install.datadoghq.com/vector"}"
+PACKAGE_URL="${PACKAGE_ROOT}/${VECTOR_VERSION}"
 _divider="--------------------------------------------------------------------------------"
 _prompt=">>>"
 _indent="   "
@@ -91,7 +96,7 @@ main() {
     # Confirm with the user before proceeding to install Vector through a
     # package manager. Otherwise, we install from an archive.
     if [ "$prompt" = "yes" ]; then
-        echo "$_prompt We'll be installing Vector via a pre-built archive at https://packages.timber.io/vector/${VECTOR_VERSION}/"
+        echo "$_prompt We'll be installing Vector via a pre-built archive at ${PACKAGE_URL}/"
         echo "$_prompt Ready to proceed? (y/n)"
         echo ""
 
@@ -144,9 +149,6 @@ install_from_archive() {
     local _archive_arch=""
 
     case "$_arch" in
-        x86_64-apple-darwin)
-            _archive_arch=$_arch
-            ;;
         aarch64-apple-darwin)
             _archive_arch="arm64-apple-darwin"
             ;;
@@ -170,7 +172,7 @@ install_from_archive() {
             ;;
     esac
 
-    local _url="${PACKAGE_ROOT}/${VECTOR_VERSION}/vector-${VECTOR_VERSION}-${_archive_arch}.tar.gz"
+    local _url="${PACKAGE_URL}/vector-${VECTOR_VERSION}-${_archive_arch}.tar.gz"
 
     local _dir
     _dir="$(mktemp -d 2>/dev/null || ensure mktemp -d -t vector-install)"
@@ -218,7 +220,7 @@ install_from_archive() {
     fi
 
     printf "%s Install succeeded! 🚀\n" "$_prompt"
-    printf "%s To start Vector:\n" "$_prompt"
+    printf "%s To try a demo pipeline (prints sample logs, press Ctrl+C to stop):\n" "$_prompt"
     printf "\n"
     printf "%s vector --config $prefix/config/vector.yaml\n" "$_indent"
     printf "\n"
@@ -456,19 +458,6 @@ get_architecture() {
                 _cputype=$(get_endianness mips64 '' el)
             fi
             ;;
-
-        ppc)
-            _cputype=powerpc
-            ;;
-
-        ppc64)
-            _cputype=powerpc64
-            ;;
-
-        ppc64le)
-            _cputype=powerpc64le
-            ;;
-
         s390x)
             _cputype=s390x
             ;;
@@ -505,9 +494,6 @@ get_architecture() {
                 ;;
             mips64)
                 _cputype=$(get_endianness mips '' el)
-                ;;
-            powerpc64)
-                _cputype=powerpc
                 ;;
             aarch64)
                 _cputype=armv7

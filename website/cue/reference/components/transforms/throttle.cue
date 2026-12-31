@@ -8,7 +8,6 @@ components: transforms: throttle: {
 		"""
 
 	classes: {
-		commonly_used: false
 		development:   "stable"
 		egress_method: "stream"
 		stateful:      true
@@ -20,11 +19,13 @@ components: transforms: throttle: {
 
 	support: {
 		requirements: []
-		warnings: []
-		notices: []
+		warnings:     []
 	}
 
-	configuration: generated.components.transforms.throttle.configuration
+	configuration: generated.components.transforms.throttle.configuration & {
+		threshold: type: uint: examples:    [100]
+		window_secs: type: float: examples: [1.0]
+	}
 
 	input: {
 		logs:    true
@@ -82,7 +83,7 @@ components: transforms: throttle: {
 	how_it_works: {
 		rate_limiting: {
 			title: "Rate Limiting"
-			body:  """
+			body: """
 				The `throttle` transform will spread load across the configured `window_secs`, ensuring that each bucket's
 				throughput averages out to the `threshold` per `window_secs`. It utilizes a [Generic Cell Rate Algorithm](\(urls.gcra)) to
 				rate limit the event stream.

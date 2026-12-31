@@ -1,23 +1,23 @@
 //! `RequestBuilder` implementation for the `http` sink.
 
-use bytes::Bytes;
 use std::io;
 
-use crate::sinks::{prelude::*, util::http::HttpRequest};
+use bytes::Bytes;
 
 use super::encoder::HttpEncoder;
+use crate::sinks::{http::sink::PartitionKey, prelude::*, util::http::HttpRequest};
 
 pub(super) struct HttpRequestBuilder {
     pub(super) encoder: HttpEncoder,
     pub(super) compression: Compression,
 }
 
-impl RequestBuilder<Vec<Event>> for HttpRequestBuilder {
-    type Metadata = EventFinalizers;
+impl RequestBuilder<(PartitionKey, Vec<Event>)> for HttpRequestBuilder {
+    type Metadata = PartitionKey;
     type Events = Vec<Event>;
     type Encoder = HttpEncoder;
     type Payload = Bytes;
-    type Request = HttpRequest<()>;
+    type Request = HttpRequest<PartitionKey>;
     type Error = io::Error;
 
     fn compression(&self) -> Compression {
@@ -30,19 +30,32 @@ impl RequestBuilder<Vec<Event>> for HttpRequestBuilder {
 
     fn split_input(
         &self,
-        mut events: Vec<Event>,
-    ) -> (Self::Metadata, RequestMetadataBuilder, Self::Events) {
+        input: (PartitionKey, Vec<Event>),
+    ) -> RequestParts<Self::Metadata, Self::Events> {
+        let (partition_key, mut events) = input;
+
         let finalizers = events.take_finalizers();
         let builder = RequestMetadataBuilder::from_events(&events);
-        (finalizers, builder, events)
+        RequestParts {
+            metadata: partition_key,
+            request_metadata_builder: builder,
+            events,
+            finalizers,
+        }
     }
 
     fn build_request(
         &self,
-        metadata: Self::Metadata,
+        partition_key: Self::Metadata,
+        finalizers: EventFinalizers,
         request_metadata: RequestMetadata,
         payload: EncodeResult<Self::Payload>,
     ) -> Self::Request {
-        HttpRequest::new(payload.into_payload(), metadata, request_metadata, ())
+        HttpRequest::new(
+            payload.into_payload(),
+            finalizers,
+            request_metadata,
+            partition_key,
+        )
     }
 }

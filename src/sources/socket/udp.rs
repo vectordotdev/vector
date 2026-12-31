@@ -1,24 +1,25 @@
 use std::net::{Ipv4Addr, SocketAddr};
+use vector_lib::internal_event::{emit, register};
 
-use super::default_host_key;
 use bytes::BytesMut;
 use chrono::Utc;
-use futures::StreamExt;
+use futures::{StreamExt, stream::poll_fn};
 use listenfd::ListenFd;
-use tokio_util::codec::FramedRead;
-use vector_lib::codecs::{
-    decoding::{DeserializerConfig, FramingConfig},
-    StreamDecodingError,
-};
-use vector_lib::configurable::configurable_component;
-use vector_lib::internal_event::{ByteSize, BytesReceived, InternalEventHandle as _, Protocol};
-use vector_lib::lookup::{lookup_v2::OptionalValuePath, owned_value_path, path};
 use vector_lib::{
-    config::{LegacyKey, LogNamespace},
     EstimatedJsonEncodedSizeOf,
+    codecs::{
+        DecoderFramedRead, StreamDecodingError,
+        decoding::{DeserializerConfig, FramingConfig},
+    },
+    config::{LegacyKey, LogNamespace},
+    configurable::configurable_component,
+    internal_event::{ByteSize, BytesReceived, InternalEventHandle as _, Protocol},
+    lookup::{lookup_v2::OptionalValuePath, owned_value_path, path},
 };
 
+use super::{HOST, PORT, default_host_key};
 use crate::{
+    SourceSender,
     codecs::Decoder,
     event::Event,
     internal_events::{
@@ -28,12 +29,13 @@ use crate::{
     net,
     serde::default_decoding,
     shutdown::ShutdownSignal,
+    sources::SourceError,
     sources::{
-        socket::SocketConfig,
-        util::net::{try_bind_udp_socket, SocketListenAddr},
         Source,
+        socket::SocketConfig,
+        util::net::{SocketListenAddr, try_bind_udp_socket},
     },
-    SourceSender,
+    trace::UDP_DATAGRAM_PEER_ADDR,
 };
 
 /// UDP configuration for the `socket` source.
@@ -41,7 +43,6 @@ use crate::{
 #[serde(deny_unknown_fields)]
 #[derive(Clone, Debug)]
 pub struct UdpConfig {
-    #[configurable(derived)]
     address: SocketListenAddr,
 
     /// List of IPv4 multicast groups to join on socket's binding process.
@@ -58,6 +59,22 @@ pub struct UdpConfig {
     #[serde(default)]
     #[configurable(metadata(docs::examples = "['224.0.0.2', '224.0.0.4']"))]
     pub(super) multicast_groups: Vec<Ipv4Addr>,
+
+    /// The IPv4 interface address used when joining multicast groups.
+    ///
+    /// Specifies which local network interface to use for receiving multicast traffic.
+    /// When not set, defaults to the socket's binding address.
+    ///
+    /// Set this explicitly when the host has multiple interfaces and you need to control
+    /// which one receives multicast traffic. For example, `127.0.0.1` restricts multicast
+    /// reception to the loopback interface.
+    ///
+    /// On macOS, specifying `0.0.0.0` only joins on the default network interface (typically
+    /// the primary Ethernet or Wi-Fi interface), unlike Linux, which joins on all interfaces.
+    /// If multicast traffic is expected on a specific interface (including loopback), set this
+    /// field explicitly.
+    #[serde(default)]
+    pub(super) multicast_interface: Option<Ipv4Addr>,
 
     /// The maximum buffer size of incoming messages.
     ///
@@ -91,10 +108,8 @@ pub struct UdpConfig {
     #[configurable(metadata(docs::type_unit = "bytes"))]
     receive_buffer_bytes: Option<usize>,
 
-    #[configurable(derived)]
     pub(super) framing: Option<FramingConfig>,
 
-    #[configurable(derived)]
     #[serde(default = "default_decoding")]
     pub(super) decoding: DeserializerConfig,
 
@@ -105,10 +120,10 @@ pub struct UdpConfig {
 }
 
 fn default_port_key() -> OptionalValuePath {
-    OptionalValuePath::from(owned_value_path!("port"))
+    OptionalValuePath::from(owned_value_path!(PORT))
 }
 
-fn default_max_length() -> usize {
+const fn default_max_length() -> usize {
     crate::serde::default_max_length()
 }
 
@@ -117,12 +132,13 @@ impl UdpConfig {
         self.host_key.clone().unwrap_or(default_host_key())
     }
 
+    #[must_use]
     pub const fn port_key(&self) -> &OptionalValuePath {
         &self.port_key
     }
 
-    pub(super) const fn framing(&self) -> &Option<FramingConfig> {
-        &self.framing
+    pub(super) const fn framing(&self) -> Option<&FramingConfig> {
+        self.framing.as_ref()
     }
 
     pub(super) const fn decoding(&self) -> &DeserializerConfig {
@@ -133,10 +149,12 @@ impl UdpConfig {
         self.address
     }
 
+    #[must_use]
     pub fn from_address(address: SocketListenAddr) -> Self {
         Self {
             address,
             multicast_groups: Vec::new(),
+            multicast_interface: None,
             max_length: default_max_length(),
             host_key: None,
             port_key: default_port_key(),
@@ -153,6 +171,10 @@ impl UdpConfig {
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "Splitting this source routine is deferred to keep the lint cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
+)]
 pub(super) fn udp(
     config: UdpConfig,
     decoder: Decoder,
@@ -165,10 +187,11 @@ pub(super) fn udp(
         let socket = try_bind_udp_socket(config.address, listenfd)
             .await
             .map_err(|error| {
-                emit!(SocketBindError {
+                emit(SocketBindError {
                     mode: SocketMode::Udp,
-                    error,
-                })
+                    error: &error,
+                });
+                SourceError::from(error)
             })?;
 
         if !config.multicast_groups.is_empty() {
@@ -186,24 +209,25 @@ pub(super) fn udp(
                 }
             };
             for group_addr in config.multicast_groups {
-                let interface = *listen_addr.ip();
+                let interface = config.multicast_interface.unwrap_or(*listen_addr.ip());
                 socket
                     .join_multicast_v4(group_addr, interface)
                     .map_err(|error| {
-                        emit!(SocketMulticastGroupJoinError {
-                            error,
+                        emit(SocketMulticastGroupJoinError {
+                            error: &error,
                             group_addr,
                             interface,
-                        })
+                        });
+                        SourceError::from(error)
                     })?;
                 info!(message = "Joined multicast group.", group = %group_addr);
             }
         }
 
-        if let Some(receive_buffer_bytes) = config.receive_buffer_bytes {
-            if let Err(error) = net::set_receive_buffer_size(&socket, receive_buffer_bytes) {
-                warn!(message = "Failed configuring receive buffer size on UDP socket.", %error);
-            }
+        if let Some(receive_buffer_bytes) = config.receive_buffer_bytes
+            && let Err(error) = net::set_receive_buffer_size(&socket, receive_buffer_bytes)
+        {
+            warn!(message = "Failed configuring receive buffer size on UDP socket.", %error);
         }
 
         let mut max_length = config.max_length;
@@ -212,7 +236,7 @@ pub(super) fn udp(
             max_length = std::cmp::min(max_length, receive_buffer_bytes);
         }
 
-        let bytes_received = register!(BytesReceived::from(Protocol::UDP));
+        let bytes_received = register(BytesReceived::from(Protocol::UDP));
 
         info!(message = "Listening.", address = %config.address);
         // We add 1 to the max_length in order to determine if the received data has been truncated.
@@ -230,23 +254,29 @@ pub(super) fn udp(
                                     // 10040 is the Windows error that the Udp message has exceeded max_length
                                     warn!(
                                         message = "Discarding frame larger than max_length.",
-                                        max_length = max_length,
+                                        max_length = max_length
                                     );
                                     continue;
                                 }
                             }
 
-                            return Err(emit!(SocketReceiveError {
+                            emit(SocketReceiveError {
                                 mode: SocketMode::Udp,
-                                error
-                            }));
+                                error: &error
+                            });
+                            return Err(SourceError::from(error));
                        }
                     };
 
                     bytes_received.emit(ByteSize(byte_size));
                     let payload = buf.split_to(byte_size);
                     let truncated = byte_size == max_length + 1;
-                    let mut stream = FramedRead::new(payload.as_ref(), decoder.clone()).peekable();
+                    let mut frames = DecoderFramedRead::new(payload.as_ref(), decoder.clone());
+                    // Codec logs are emitted during polling, including when peeking ahead.
+                    let mut stream = poll_fn(|cx| {
+                        UDP_DATAGRAM_PEER_ADDR.sync_scope(address, || frames.poll_next_unpin(cx))
+                    })
+                    .peekable();
 
                     while let Some(result) = stream.next().await {
                         let last = Pin::new(&mut stream).peek().await.is_none();
@@ -258,6 +288,7 @@ pub(super) fn udp(
                                     warn!(
                                         message = "Discarding frame larger than max_length.",
                                         max_length = max_length,
+                                        peer_addr = %address,
                                     );
                                 }
 
@@ -266,7 +297,7 @@ pub(super) fn udp(
                                 }
 
                                 let count = events.len();
-                                emit!(SocketEventsReceived {
+                                emit(SocketEventsReceived {
                                     mode: SocketMode::Udp,
                                     byte_size: events.estimated_json_encoded_size_of(),
                                     count,
@@ -275,7 +306,7 @@ pub(super) fn udp(
                                 let now = Utc::now();
 
                                 for event in &mut events {
-                                    if let Event::Log(ref mut log) = event {
+                                    if let Event::Log(log) = event {
                                         log_namespace.insert_standard_vector_source_metadata(
                                             log,
                                             SocketConfig::NAME,
@@ -292,7 +323,7 @@ pub(super) fn udp(
                                             SocketConfig::NAME,
                                             log,
                                             legacy_host_key.as_ref().map(LegacyKey::InsertIfEmpty),
-                                            path!("host"),
+                                            path!(HOST),
                                             address.ip().to_string()
                                         );
 
@@ -302,7 +333,7 @@ pub(super) fn udp(
                                             SocketConfig::NAME,
                                             log,
                                             legacy_port_key.as_ref().map(LegacyKey::InsertIfEmpty),
-                                            path!("port"),
+                                            path!(PORT),
                                             address.port()
                                         );
                                     }
@@ -311,7 +342,7 @@ pub(super) fn udp(
                                 tokio::select!{
                                     result = out.send_batch(events) => {
                                         if result.is_err() {
-                                            emit!(StreamClosedError { count });
+                                            emit(StreamClosedError { count });
                                             return Ok(())
                                         }
                                     }
@@ -319,7 +350,7 @@ pub(super) fn udp(
                                 }
                             }
                             Err(error) => {
-                                // Error is logged by `crate::codecs::Decoder`, no
+                                // Error is logged by `vector_lib::codecs::Decoder`, no
                                 // further handling is needed here.
                                 if !error.can_continue() {
                                     break;

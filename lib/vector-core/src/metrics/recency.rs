@@ -47,20 +47,25 @@
 //! observed, to build a complete picture that allows deciding if a given metric has gone "idle" or
 //! not, and thus whether it should actually be deleted.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
-use metrics::{atomics::AtomicU64, Counter, CounterFn, Gauge, GaugeFn, HistogramFn};
+use metrics::{Counter, CounterFn, Gauge, GaugeFn, HistogramFn, atomics::AtomicU64};
 use metrics_util::{
-    registry::{Registry, Storage},
     Hashable, MetricKind, MetricKindMask,
+    registry::{Registry, Storage},
 };
 use parking_lot::Mutex;
 use quanta::{Clock, Instant};
+use vector_common::atomic::AtomicF64;
 
-use super::storage::{AtomicF64, Histogram};
+use super::storage::Histogram;
 
 /// The generation of a metric.
 ///
@@ -82,7 +87,7 @@ pub(super) struct Generation(usize);
 #[derive(Clone)]
 pub(super) struct Generational<T> {
     inner: T,
-    gen: Arc<AtomicUsize>,
+    generation: Arc<AtomicUsize>,
 }
 
 impl<T> Generational<T> {
@@ -90,7 +95,7 @@ impl<T> Generational<T> {
     fn new(inner: T) -> Generational<T> {
         Generational {
             inner,
-            gen: Arc::new(AtomicUsize::new(0)),
+            generation: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -101,7 +106,7 @@ impl<T> Generational<T> {
 
     /// Gets the current generation.
     pub(super) fn get_generation(&self) -> Generation {
-        Generation(self.gen.load(Ordering::Acquire))
+        Generation(self.generation.load(Ordering::Acquire))
     }
 
     /// Acquires a reference to the inner value, and increments the generation.
@@ -110,7 +115,7 @@ impl<T> Generational<T> {
         F: Fn(&T) -> V,
     {
         let result = f(&self.inner);
-        _ = self.gen.fetch_add(1, Ordering::AcqRel);
+        _ = self.generation.fetch_add(1, Ordering::AcqRel);
         result
     }
 }
@@ -249,6 +254,9 @@ where
     }
 }
 
+/// The last-seen generation and update time of each tracked metric.
+type GenerationMap<K> = HashMap<K, (Generation, Instant)>;
+
 /// Tracks recency of metric updates by their registry generation and time.
 ///
 /// In many cases, a user may have a long-running process where metrics are stored over time using
@@ -264,7 +272,7 @@ where
 /// tracking recency does not matter, despite their otherwise tight coupling.
 pub(super) struct Recency<K, M: KeyMatcher<K>> {
     mask: MetricKindMask,
-    inner: Mutex<(Clock, HashMap<K, (Generation, Instant)>)>,
+    inner: Mutex<(Clock, GenerationMap<K>)>,
     global_idle_timeout: Option<Duration>,
     per_set_timeouts: Mutex<PerSetTimeout<K, M>>,
 }
@@ -389,48 +397,104 @@ where
             .lock()
             .get_timeout_for_key(key, self.global_idle_timeout);
 
-        let gen = value.get_generation();
-        if let Some(timeout) = key_timeout {
-            if self.mask.matches(kind) {
-                let mut guard = self.inner.lock();
-                let (clock, entries) = &mut *guard;
+        let generation = value.get_generation();
+        if let Some(timeout) = key_timeout
+            && self.mask.matches(kind)
+        {
+            let mut guard = self.inner.lock();
+            let (clock, entries) = &mut *guard;
 
-                let now = clock.now();
-                let deleted = if let Some((last_gen, last_update)) = entries.get_mut(key) {
-                    // If the value is the same as the latest value we have internally, and
-                    // we're over the idle timeout period, then remove it and continue.
-                    if *last_gen == gen {
-                        // We don't want to delete the metric if there is an outstanding handle that
-                        // could later update the shared value. So, here we look up the count of
-                        // references to the inner value to see if there are more than expected.
-                        //
-                        // The magic value for `strong_count` below comes from:
-                        // 1. The reference in the registry
-                        // 2. The reference held by the value passed in here
-                        // If there is another reference, then there is handle elsewhere.
-                        let referenced = Arc::strong_count(&value.inner) > 2;
-                        // If the delete returns false, that means that our generation counter is
-                        // out-of-date, and that the metric has been updated since, so we don't
-                        // actually want to delete it yet.
-                        !referenced && (now - *last_update) > timeout && delete_op(registry, key)
-                    } else {
-                        // Value has changed, so mark it such.
-                        *last_update = now;
-                        *last_gen = gen;
-                        false
-                    }
+            let now = clock.now();
+            let deleted = if let Some((last_gen, last_update)) = entries.get_mut(key) {
+                // If the value is the same as the latest value we have internally, and
+                // we're over the idle timeout period, then remove it and continue.
+                if *last_gen == generation {
+                    // We don't want to delete the metric if there is an outstanding handle that
+                    // could later update the shared value. So, here we look up the count of
+                    // references to the inner value to see if there are more than expected.
+                    //
+                    // The magic value for `strong_count` below comes from:
+                    // 1. The reference in the registry
+                    // 2. The reference held by the value passed in here
+                    // If there is another reference, then there is handle elsewhere.
+                    let referenced = Arc::strong_count(&value.inner) > 2;
+                    // If the delete returns false, that means that our generation counter is
+                    // out-of-date, and that the metric has been updated since, so we don't
+                    // actually want to delete it yet.
+                    !referenced && (now - *last_update) > timeout && delete_op(registry, key)
                 } else {
-                    entries.insert(key.clone(), (gen, now));
+                    // Value has changed, so mark it such.
+                    *last_update = now;
+                    *last_gen = generation;
                     false
-                };
-
-                if deleted {
-                    entries.remove(key);
-                    return false;
                 }
+            } else {
+                entries.insert(key.clone(), (generation, now));
+                false
+            };
+
+            if deleted {
+                entries.remove(key);
+                drop(guard);
+                self.per_set_timeouts.lock().per_key_timeouts.remove(key);
+                return false;
             }
         }
 
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use metrics::{Key, Label};
+    use metrics_util::registry::Registry;
+
+    use super::*;
+    use crate::metrics::{metric_matcher::MetricKeyMatcher, storage::VectorStorage};
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn pod_key(pod: usize) -> Key {
+        Key::from_parts(
+            "component_received_events_total",
+            vec![Label::new("pod_name", format!("pod-{pod}"))],
+        )
+    }
+
+    fn visit_counters(
+        recency: &Recency<Key, MetricKeyMatcher>,
+        registry: &Registry<Key, GenerationalStorage<VectorStorage>>,
+    ) {
+        for (key, counter) in registry.get_counter_handles() {
+            recency.should_store_counter(&key, &counter, registry);
+        }
+    }
+
+    #[test]
+    fn expired_keys_do_not_accumulate_in_per_key_timeouts() {
+        let (clock, mock) = Clock::mock();
+        let recency = Recency::new(clock, MetricKindMask::ALL, Some(TIMEOUT), Vec::new());
+        let registry = Registry::new(GenerationalStorage::new(VectorStorage));
+        let pods_per_round = 100;
+        let rounds = 10;
+        let mut cached_keys_per_round = Vec::new();
+
+        for round in 0..rounds {
+            for pod in 0..pods_per_round {
+                registry.get_or_create_counter(&pod_key(round * pods_per_round + pod), |c| {
+                    CounterFn::increment(c, 1);
+                });
+            }
+            visit_counters(&recency, &registry);
+            mock.increment(TIMEOUT * 2);
+            visit_counters(&recency, &registry);
+
+            assert!(registry.get_counter_handles().is_empty());
+            assert!(recency.inner.lock().1.is_empty());
+            cached_keys_per_round.push(recency.per_set_timeouts.lock().per_key_timeouts.len());
+        }
+
+        assert_eq!(cached_keys_per_round, vec![0; rounds]);
     }
 }

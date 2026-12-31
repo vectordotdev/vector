@@ -1,8 +1,7 @@
 package metadata
 
 releases: "0.22.2": {
-	date:     "2022-06-14"
-	codename: ""
+	date: "2022-06-14"
 
 	whats_next: []
 
@@ -29,7 +28,7 @@ releases: "0.22.2": {
 
 	changelog: [
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["buffers"]
 			description: """
 				The `disk` buffer max record size was increased to match the max data file size of 128 MB. This makes it
@@ -39,7 +38,7 @@ releases: "0.22.2": {
 			pr_numbers: [13121]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["internal_logs", "observability"]
 			description: """
 				The `internal_logs` source now correctly applies the same log rate limiting that is applied to logs

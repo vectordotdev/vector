@@ -2,11 +2,9 @@
 
 #![deny(missing_docs, missing_debug_implementations)]
 
-use std::fmt;
-use std::path::Path;
-use std::str::FromStr;
+use std::{fmt, path::Path, str::FromStr};
 
-use serde::{de, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de};
 use vector_config_macros::Configurable;
 
 /// A type alias to better capture the semantics.
@@ -46,7 +44,7 @@ impl FromStr for Format {
             "toml" => Ok(Format::Toml),
             "yaml" => Ok(Format::Yaml),
             "json" => Ok(Format::Json),
-            _ => Err(format!("Invalid format: {}", s)),
+            _ => Err(format!("Invalid format: {s}")),
         }
     }
 }
@@ -58,16 +56,21 @@ impl fmt::Display for Format {
             Format::Json => "json",
             Format::Yaml => "yaml",
         };
-        write!(f, "{}", format)
+        write!(f, "{format}")
     }
 }
 
 impl Format {
     /// Obtain the format from the file path using extension as a hint.
+    ///
+    /// # Errors
+    ///
+    /// Returns `path` unchanged if its extension is missing or is not `toml`, `yaml`, `yml`, or
+    /// `json`.
     pub fn from_path<T: AsRef<Path>>(path: T) -> Result<Self, T> {
         match path.as_ref().extension().and_then(|ext| ext.to_str()) {
             Some("toml") => Ok(Format::Toml),
-            Some("yaml") | Some("yml") => Ok(Format::Yaml),
+            Some("yaml" | "yml") => Ok(Format::Yaml),
             Some("json") => Ok(Format::Json),
             _ => Err(path),
         }
@@ -75,6 +78,11 @@ impl Format {
 }
 
 /// Parse the string represented in the specified format.
+///
+/// # Errors
+///
+/// Returns a single parser error message if `content` is not valid `format` syntax, YAML merge
+/// keys cannot be applied, or the parsed value cannot be deserialized into `T`.
 pub fn deserialize<T>(content: &str, format: Format) -> Result<T, Vec<String>>
 where
     T: de::DeserializeOwned,
@@ -92,6 +100,11 @@ where
 }
 
 /// Serialize the specified `value` into a string.
+///
+/// # Errors
+///
+/// Returns the serializer's error message if `value` cannot be represented in `format`, such
+/// as a TOML document whose root is not a table.
 pub fn serialize<T>(value: &T, format: Format) -> Result<String, String>
 where
     T: serde::ser::Serialize,
@@ -163,7 +176,7 @@ mod tests {
 
         for (input, expected) in cases {
             let output = Format::from_path(std::path::PathBuf::from(input));
-            assert_eq!(expected, output.ok(), "{}", input)
+            assert_eq!(expected, output.ok(), "{input}");
         }
     }
 
@@ -175,11 +188,13 @@ mod tests {
         feature = "sinks-socket"
     ))]
     #[test]
+    // https://github.com/vectordotdev/vector/issues/23659
+    #[allow(clippy::too_many_lines, reason = "Preserve existing control flow")]
     fn test_deserialize_matches_toml() {
         use crate::config::ConfigBuilder;
 
         macro_rules! concat_with_newlines {
-            ($($e:expr,)*) => { concat!( $($e, "\n"),+ ) };
+            ($($e:expr_2021,)*) => { concat!( $($e, "\n"),+ ) };
         }
 
         const SAMPLE_TOML: &str = r#"
@@ -314,25 +329,21 @@ mod tests {
             let output = deserialize(input, format);
             match expected {
                 Ok(expected) => {
-                    #[allow(clippy::expect_fun_call)] // false positive
-                    let output: ConfigBuilder = output.expect(&format!(
-                        "expected Ok, got Err with format {:?} and input {:?}",
-                        format, input
-                    ));
+                    let output: ConfigBuilder = output.unwrap_or_else(|_| {
+                        panic!("expected Ok, got Err with format {format:?} and input {input:?}")
+                    });
                     let output_json = serde_json::to_value(output).unwrap();
                     let expected_output: ConfigBuilder = deserialize(expected, Format::Toml)
                         .expect("Invalid TOML passed as an expectation");
                     let expected_json = serde_json::to_value(expected_output).unwrap();
-                    assert_eq!(expected_json, output_json, "{}", input)
+                    assert_eq!(expected_json, output_json, "{input}");
                 }
                 Err(expected) => assert_eq!(
                     expected,
                     output.expect_err(&format!(
-                        "expected Err, got Ok with format {:?} and input {:?}",
-                        format, input
+                        "expected Err, got Ok with format {format:?} and input {input:?}"
                     )),
-                    "{}",
-                    input
+                    "{input}"
                 ),
             }
         }

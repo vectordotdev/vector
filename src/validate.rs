@@ -1,25 +1,97 @@
 #![allow(missing_docs)]
 
-use std::{collections::HashMap, fmt, fs::remove_dir_all, path::PathBuf};
+use std::{
+    collections::HashMap,
+    fmt,
+    fs::remove_dir_all,
+    path::{Path, PathBuf},
+};
 
 use clap::Parser;
-use colored::*;
+use colored::Colorize;
 use exitcode::ExitCode;
+use vector_lib::enrichment::{Case, IndexHandle, TableRegistry};
+use vector_vrl_metrics::MetricsStorage;
+use vrl::value::ObjectMap;
 
+use crate::cli::LogFormat;
 use crate::{
-    config::{self, Config, ConfigDiff},
-    extra_context::ExtraContext,
-    topology::{self, builder::TopologyPieces},
+    config::{
+        self, Config, ConfigDiff, DynValidatedSink, SinkContext, TransformContext,
+        loading::ConfigBuilderLoader,
+    },
+    schema::Definition,
+    topology::{
+        self,
+        builder::{TopologyPieces, TopologyPiecesBuilder},
+    },
 };
+
+/// Stub enrichment table used during config validation so VRL can resolve
+/// table name references without loading actual table data.
+#[derive(Clone)]
+pub(crate) struct StubEnrichmentTable;
+
+impl vector_lib::enrichment::Table for StubEnrichmentTable {
+    fn find_table_row<'a>(
+        &self,
+        _: Case,
+        _: &'a [vector_lib::enrichment::Condition<'a>],
+        _: Option<&[String]>,
+        _: Option<&vrl::value::Value>,
+        _: Option<IndexHandle>,
+    ) -> Result<ObjectMap, vector_lib::enrichment::Error> {
+        unreachable!("stub table is compile-time only")
+    }
+
+    fn find_table_rows<'a>(
+        &self,
+        _: Case,
+        _: &'a [vector_lib::enrichment::Condition<'a>],
+        _: Option<&[String]>,
+        _: Option<&vrl::value::Value>,
+        _: Option<IndexHandle>,
+    ) -> Result<Vec<ObjectMap>, vector_lib::enrichment::Error> {
+        unreachable!("stub table is compile-time only")
+    }
+
+    fn add_index(
+        &mut self,
+        _: Case,
+        _: &[&str],
+    ) -> Result<IndexHandle, vector_lib::enrichment::Error> {
+        Ok(IndexHandle(0))
+    }
+
+    fn index_fields(&self) -> Vec<(Case, Vec<String>)> {
+        vec![]
+    }
+
+    fn needs_reload(&self) -> bool {
+        false
+    }
+}
 
 const TEMPORARY_DIRECTORY: &str = "validate_tmp";
 
 #[derive(Parser, Debug)]
 #[command(rename_all = "kebab-case")]
+// https://github.com/vectordotdev/vector/issues/23659
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Independent validation flags"
+)]
 pub struct Opts {
     /// Disables environment checks. That includes component checks and health checks.
+    /// Secret placeholders are not resolved unless `--resolve-secrets` is also given.
     #[arg(long)]
     pub no_environment: bool,
+
+    /// Resolves `SECRET[...]` placeholders from the configured secret backends
+    /// before validating. Only applies together with `--no-environment`;
+    /// without it, secrets are always resolved.
+    #[arg(long, requires = "no_environment")]
+    pub resolve_secrets: bool,
 
     /// Disables health checks during validation.
     #[arg(long)]
@@ -76,6 +148,15 @@ pub struct Opts {
         value_delimiter(',')
     )]
     pub config_dirs: Vec<PathBuf>,
+
+    /// Allow interpolation of environment variables in configuration files. Enabling this may
+    /// expose environment secrets into your Vector configuration.
+    #[arg(
+        long,
+        env = "VECTOR_DANGEROUSLY_ALLOW_ENV_VAR_INTERPOLATION",
+        default_value = "false"
+    )]
+    pub dangerously_allow_env_var_interpolation: bool,
 }
 
 impl Opts {
@@ -90,27 +171,34 @@ impl Opts {
         .chain(
             self.config_dirs
                 .iter()
-                .map(|dir| config::ConfigPath::Dir(dir.to_path_buf())),
+                .map(|dir| config::ConfigPath::Dir(dir.clone())),
         )
         .collect()
     }
 }
 
 /// Performs topology, component, and health checks.
-pub async fn validate(opts: &Opts, color: bool) -> ExitCode {
-    let mut fmt = Formatter::new(color);
+pub async fn validate(
+    opts: &Opts,
+    signal_handler: &mut crate::signal::SignalHandler,
+    color: bool,
+    log_format: LogFormat,
+) -> ExitCode {
+    let mut fmt = Formatter::new(color, log_format);
 
     let mut validated = true;
 
-    let mut config = match validate_config(opts, &mut fmt) {
-        Some(config) => config,
-        None => return exitcode::CONFIG,
+    let Some(mut config) = Box::pin(validate_config(opts, signal_handler, &mut fmt)).await else {
+        return exitcode::CONFIG;
     };
+
+    validated &= validate_transforms(&config, &mut fmt);
+    validated &= validate_sinks_with_context(&config, &mut fmt);
 
     if !opts.no_environment {
         if let Some(tmp_directory) = create_tmp_directory(&mut config, &mut fmt) {
             validated &= validate_environment(opts, &config, &mut fmt).await;
-            remove_tmp_directory(tmp_directory);
+            remove_tmp_directory(&tmp_directory);
         } else {
             validated = false;
         }
@@ -124,12 +212,14 @@ pub async fn validate(opts: &Opts, color: bool) -> ExitCode {
     }
 }
 
-pub fn validate_config(opts: &Opts, fmt: &mut Formatter) -> Option<Config> {
+pub async fn validate_config(
+    opts: &Opts,
+    signal_handler: &mut crate::signal::SignalHandler,
+    fmt: &mut Formatter,
+) -> Option<Config> {
     // Prepare paths
     let paths = opts.paths_with_formats();
-    let paths = if let Some(paths) = config::process_paths(&paths) {
-        paths
-    } else {
+    let Some(paths) = config::process_paths(&paths) else {
         fmt.error("No config file paths");
         return None;
     };
@@ -138,12 +228,27 @@ pub fn validate_config(opts: &Opts, fmt: &mut Formatter) -> Option<Config> {
     let paths_list: Vec<_> = paths.iter().map(<&PathBuf>::from).collect();
 
     let mut report_error = |errors| {
-        fmt.title(format!("Failed to load {:?}", &paths_list));
+        fmt.title(format!("Failed to load {paths_list:?}"));
         fmt.sub_error(errors);
     };
-    let builder = config::load_builder_from_paths(&paths)
-        .map_err(&mut report_error)
-        .ok()?;
+
+    // `--no-environment` keeps the config textually unmodified unless
+    // `--resolve-secrets` is also given: no secret backends are contacted and
+    // `SECRET[...]` placeholders stay in place. Otherwise resolve them like
+    // the run path, so validation checks the config that would actually run.
+    let builder = if opts.no_environment && !opts.resolve_secrets {
+        ConfigBuilderLoader::default().load_from_paths(&paths)
+    } else {
+        Box::pin(config::loading::load_builder_from_paths_with_secrets(
+            &paths,
+            signal_handler,
+            false,
+        ))
+        .await
+    }
+    .map_err(&mut report_error)
+    .ok()?;
+
     config::init_log_schema(builder.global.log_schema.clone(), true);
 
     // Build
@@ -153,27 +258,126 @@ pub fn validate_config(opts: &Opts, fmt: &mut Formatter) -> Option<Config> {
         .ok()?;
 
     // Warnings
-    if !warnings.is_empty() {
+    if warnings.is_empty() {
+        fmt.success(format!("Loaded {paths_list:?}"));
+    } else {
         if opts.deny_warnings {
             report_error(warnings);
             return None;
         }
 
-        fmt.title(format!("Loaded with warnings {:?}", &paths_list));
+        fmt.title(format!("Loaded with warnings {paths_list:?}"));
         fmt.sub_warning(warnings);
-    } else {
-        fmt.success(format!("Loaded {:?}", &paths_list));
     }
 
     Some(config)
 }
 
+/// Builds a `TableRegistry` with stub tables for the configured enrichment tables,
+/// so VRL can resolve table names without loading actual data. This lets config
+/// validation catch real VRL errors (syntax, type, wrong table name) while
+/// deferring data-loading to the environment phase.
+fn stub_enrichment_tables(config: &Config) -> TableRegistry {
+    let enrichment_tables = TableRegistry::default();
+    let stubs: HashMap<String, Box<dyn vector_lib::enrichment::Table + Send + Sync>> = config
+        .enrichment_tables
+        .keys()
+        .map(|key| {
+            (
+                key.to_string(),
+                Box::new(StubEnrichmentTable)
+                    as Box<dyn vector_lib::enrichment::Table + Send + Sync>,
+            )
+        })
+        .collect();
+    if !stubs.is_empty() {
+        enrichment_tables.load(stubs);
+        // Do not call finish_load(): table_ids() and add_index() (used during
+        // VRL compilation) both operate on the loading stage. finish_load()
+        // would move tables to the ArcSwap and make table_ids() return nothing.
+    }
+    enrichment_tables
+}
+
+fn validate_transforms(config: &Config, fmt: &mut Formatter) -> bool {
+    let enrichment_tables = stub_enrichment_tables(config);
+    let mut definition_cache = HashMap::new();
+    let mut errors = Vec::new();
+
+    for (key, transform) in config.transforms() {
+        let input_definitions = topology::schema::input_definitions(
+            &transform.inputs,
+            config,
+            &enrichment_tables,
+            &mut definition_cache,
+        )
+        .unwrap_or_default();
+
+        let merged_schema_definition = input_definitions
+            .iter()
+            .map(|(_, definition)| definition.clone())
+            .reduce(Definition::merge)
+            .unwrap_or_else(Definition::any);
+
+        let context = TransformContext {
+            key: Some(key.clone()),
+            globals: config.global.clone(),
+            enrichment_tables: enrichment_tables.clone(),
+            metrics_storage: MetricsStorage::default(),
+            merged_schema_definition,
+            schema: config.schema,
+            ..Default::default()
+        };
+
+        for err in transform
+            .inner
+            .validate_with_context(&context)
+            .err()
+            .into_iter()
+            .flatten()
+        {
+            errors.push(format!("Transform \"{key}\": {err}"));
+        }
+    }
+
+    if errors.is_empty() {
+        fmt.success("Transforms configuration");
+        true
+    } else {
+        fmt.title("Transform errors");
+        fmt.sub_error(errors);
+        false
+    }
+}
+
+fn validate_sinks_with_context(config: &Config, fmt: &mut Formatter) -> bool {
+    let cx = SinkContext {
+        enrichment_tables: stub_enrichment_tables(config),
+        ..Default::default()
+    };
+    let mut errors = Vec::new();
+
+    for (key, sink) in config.sinks() {
+        let dyn_sink: &dyn DynValidatedSink = sink.inner.as_ref();
+        if let Err(error) = dyn_sink.validate_with_context_dyn(&cx) {
+            errors.push(format!("Sink \"{key}\": {error}"));
+        }
+    }
+
+    if errors.is_empty() {
+        fmt.success("Sinks configuration");
+        true
+    } else {
+        fmt.title("Sink errors");
+        fmt.sub_error(errors);
+        false
+    }
+}
+
 async fn validate_environment(opts: &Opts, config: &Config, fmt: &mut Formatter) -> bool {
     let diff = ConfigDiff::initial(config);
 
-    let mut pieces = if let Some(pieces) = validate_components(config, &diff, fmt).await {
-        pieces
-    } else {
+    let Some(mut pieces) = validate_components(config, &diff, fmt).await else {
         return false;
     };
     opts.skip_healthchecks || validate_healthchecks(opts, config, &diff, &mut pieces, fmt).await
@@ -184,9 +388,7 @@ async fn validate_components(
     diff: &ConfigDiff,
     fmt: &mut Formatter,
 ) -> Option<TopologyPieces> {
-    match topology::TopologyPieces::build(config, diff, HashMap::new(), ExtraContext::default())
-        .await
-    {
+    match TopologyPiecesBuilder::new(config, diff).build().await {
         Ok(pieces) => {
             fmt.success("Component configuration");
             Some(pieces)
@@ -230,17 +432,17 @@ async fn validate_healthchecks(
                     .healthcheck()
                     .enabled
                 {
-                    fmt.success(format!("Health check \"{}\"", id));
+                    fmt.success(format!("Health check \"{id}\""));
                 } else {
-                    fmt.warning(format!("Health check disabled for \"{}\"", id));
+                    fmt.warning(format!("Health check disabled for \"{id}\""));
                     validated &= !opts.deny_warnings;
                 }
             }
-            Ok(Err(e)) => failed(format!("Health check for \"{}\" failed: {}", id, e)),
+            Ok(Err(e)) => failed(format!("Health check for \"{id}\" failed: {e}")),
             Err(error) if error.is_cancelled() => {
-                failed(format!("Health check for \"{}\" was cancelled", id))
+                failed(format!("Health check for \"{id}\" was cancelled"));
             }
-            Err(_) => failed(format!("Health check for \"{}\" panicked", id)),
+            Err(_) => failed(format!("Health check for \"{id}\" panicked")),
         }
         trace!("Healthcheck for {id} done.");
     }
@@ -267,13 +469,124 @@ fn create_tmp_directory(config: &mut Config, fmt: &mut Formatter) -> Option<Path
     }
 }
 
-fn remove_tmp_directory(path: PathBuf) {
-    if let Err(error) = remove_dir_all(&path) {
+fn remove_tmp_directory(path: &Path) {
+    if let Err(error) = remove_dir_all(path) {
         error!(message = "Failed to remove temporary directory.", path = ?path, %error);
     }
 }
 
-pub struct Formatter {
+pub enum Formatter {
+    Text(TextFormatter),
+    Json,
+}
+
+impl Formatter {
+    fn new(color: bool, log_format: LogFormat) -> Self {
+        match log_format {
+            LogFormat::Text => Self::Text(TextFormatter::new(color)),
+            LogFormat::Json => Self::Json,
+        }
+    }
+
+    fn validated(&self) {
+        match self {
+            Self::Text(f) => f.validated(),
+            Self::Json => JsonFormatter::validated(),
+        }
+    }
+
+    fn success(&mut self, msg: impl AsRef<str>) {
+        match self {
+            Self::Text(f) => f.success(msg),
+            Self::Json => JsonFormatter::success(msg),
+        }
+    }
+
+    fn warning(&mut self, warning: impl AsRef<str>) {
+        match self {
+            Self::Text(f) => f.warning(warning),
+            Self::Json => JsonFormatter::warning(warning),
+        }
+    }
+
+    fn error(&mut self, error: impl AsRef<str>) {
+        match self {
+            Self::Text(f) => f.error(error),
+            Self::Json => JsonFormatter::error(error),
+        }
+    }
+
+    fn title(&mut self, title: impl AsRef<str>) {
+        match self {
+            Self::Text(f) => f.title(title),
+            Self::Json => JsonFormatter::title(title),
+        }
+    }
+
+    fn sub_warning<I: IntoIterator>(&mut self, warnings: I)
+    where
+        I::Item: fmt::Display,
+    {
+        match self {
+            Self::Text(f) => f.sub_warning(warnings),
+            Self::Json => JsonFormatter::sub_warning(warnings),
+        }
+    }
+
+    fn sub_error<I: IntoIterator>(&mut self, errors: I)
+    where
+        I::Item: fmt::Display,
+    {
+        match self {
+            Self::Text(f) => f.sub_error(errors),
+            Self::Json => JsonFormatter::sub_error(errors),
+        }
+    }
+}
+
+pub struct JsonFormatter;
+
+impl JsonFormatter {
+    fn validated() {
+        info!(message = "Validated.", internal_log_rate_limit = false);
+    }
+
+    fn success(msg: impl AsRef<str>) {
+        info!(internal_log_rate_limit = false, "{}", msg.as_ref());
+    }
+
+    fn warning(warning: impl AsRef<str>) {
+        warn!(internal_log_rate_limit = false, "{}", warning.as_ref());
+    }
+
+    fn error(error: impl AsRef<str>) {
+        error!(internal_log_rate_limit = false, "{}", error.as_ref());
+    }
+
+    fn title(title: impl AsRef<str>) {
+        info!(internal_log_rate_limit = false, "{}", title.as_ref());
+    }
+
+    fn sub_warning<I: IntoIterator>(warnings: I)
+    where
+        I::Item: fmt::Display,
+    {
+        for warning in warnings {
+            warn!(internal_log_rate_limit = false, "{warning}");
+        }
+    }
+
+    fn sub_error<I: IntoIterator>(errors: I)
+    where
+        I::Item: fmt::Display,
+    {
+        for error in errors {
+            error!(internal_log_rate_limit = false, "{error}");
+        }
+    }
+}
+
+pub struct TextFormatter {
     /// Width of largest printed line
     max_line_width: usize,
     /// Can empty line be printed
@@ -285,8 +598,9 @@ pub struct Formatter {
     success_intro: String,
 }
 
-impl Formatter {
-    pub fn new(color: bool) -> Self {
+impl TextFormatter {
+    #[must_use]
+    fn new(color: bool) -> Self {
         Self {
             max_line_width: 0,
             print_space: false,
@@ -331,24 +645,24 @@ impl Formatter {
         } else {
             #[allow(clippy::print_stdout)]
             {
-                println!("{:>width$}", "Validated", width = self.max_line_width)
+                println!("{:>width$}", "Validated", width = self.max_line_width);
             }
         }
     }
 
     /// Standalone line
     fn success(&mut self, msg: impl AsRef<str>) {
-        self.print(format!("{} {}\n", self.success_intro, msg.as_ref()))
+        self.print(format!("{} {}\n", self.success_intro, msg.as_ref()));
     }
 
     /// Standalone line
     fn warning(&mut self, warning: impl AsRef<str>) {
-        self.print(format!("{} {}\n", self.warning_intro, warning.as_ref()))
+        self.print(format!("{} {}\n", self.warning_intro, warning.as_ref()));
     }
 
     /// Standalone line
     fn error(&mut self, error: impl AsRef<str>) {
-        self.print(format!("{} {}\n", self.error_intro, error.as_ref()))
+        self.print(format!("{} {}\n", self.error_intro, error.as_ref()));
     }
 
     /// Marks sub
@@ -359,7 +673,7 @@ impl Formatter {
             title.as_ref(),
             "",
             width = title.as_ref().len()
-        ))
+        ));
     }
 
     /// A list of warnings that go with a title.
@@ -367,7 +681,7 @@ impl Formatter {
     where
         I::Item: fmt::Display,
     {
-        self.sub(self.warning_intro.clone(), warnings)
+        self.sub(self.warning_intro.clone(), warnings);
     }
 
     /// A list of errors that go with a title.
@@ -375,7 +689,7 @@ impl Formatter {
     where
         I::Item: fmt::Display,
     {
-        self.sub(self.error_intro.clone(), errors)
+        self.sub(self.error_intro.clone(), errors);
     }
 
     fn sub<I: IntoIterator>(&mut self, intro: impl AsRef<str>, msgs: I)
@@ -383,7 +697,7 @@ impl Formatter {
         I::Item: fmt::Display,
     {
         for msg in msgs {
-            self.print(format!("{} {}\n", intro.as_ref(), msg));
+            self.print(format!("{} {msg}\n", intro.as_ref()));
         }
         self.space();
     }
@@ -414,7 +728,7 @@ impl Formatter {
         self.print_space = true;
         #[allow(clippy::print_stdout)]
         {
-            print!("{}", print.as_ref())
+            print!("{}", print.as_ref());
         }
     }
 }

@@ -2,7 +2,6 @@
 #
 # This workflow is used to run an integration test on demand.
 # An input for the test name needs to be provided.
-# TODO: check if the input is "all" , and run all, without a timeout?
 
 name: Integration Test
 
@@ -14,16 +13,17 @@ on:
         required: true
         type: string
 
+# Workflow-level permissions - read access to repository contents
+permissions:
+  contents: read # Required to checkout code
+
 env:
-  AWS_ACCESS_KEY_ID: "dummy"
-  AWS_SECRET_ACCESS_KEY: "dummy"
   AXIOM_TOKEN: ${{ secrets.AXIOM_TOKEN }}
   TEST_APPSIGNAL_PUSH_API_KEY: ${{ secrets.TEST_APPSIGNAL_PUSH_API_KEY }}
   CONTAINER_TOOL: "docker"
   DD_ENV: "ci"
-  DD_API_KEY: ${{ secrets.DD_API_KEY }}
   RUST_BACKTRACE: full
-  TEST_LOG: vector=debug
+  VECTOR_LOG: vector=debug
   VERBOSE: true
   CI: true
   PROFILE: debug
@@ -32,34 +32,40 @@ jobs:
   test-integration:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
-    if: inputs.if || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      id-token: write
+    if: github.event_name == 'workflow_dispatch'
     steps:
       - name: (PR comment) Get PR branch
         if: ${{ github.event_name == 'issue_comment' }}
-        uses: xt0rted/pull-request-comment-branch@v3
+        uses: xt0rted/pull-request-comment-branch@e8b8daa837e8ea7331c0003c9c316a64c6d8b0b1 # v3.0.0
         id: comment-branch
 
       - name: (PR comment) Checkout PR branch
         if: ${{ github.event_name == 'issue_comment' }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.comment-branch.outputs.head_ref }}
 
       - name: Checkout branch
         if: ${{ github.event_name != 'issue_comment' }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - run: sudo npm -g install @datadog/datadog-ci
+      - uses: ./.github/actions/dd-token
+        with:
+          org-uuid: ${{ secrets.DATADOG_ORG_UUID }}
 
-      - run: make test-integration-${{ inputs.test_name }}
+      - run: bash scripts/environment/prepare.sh --modules=rustup,datadog-ci
+
+      # Only the aws environment pulls from public.ecr.aws.
+      - uses: ./.github/actions/ecr-public-login
+        if: inputs.test_name == 'aws'
+        with:
+          role-to-assume: ${{ vars.ECR_PUBLIC_PULL_ROLE_ARN }}
+
+      # Preserve the retry policy used by integration test.
+      - run: cargo vdev --verbose integration run "$TEST_NAME" --retries 0
         env:
-          TEST_DATADOG_API_KEY: ${{ secrets.CI_TEST_DATADOG_API_KEY }}
-
-      - name: Upload test results
-        run: scripts/upload-test-results.sh
-        if: always()
-
-      - run: make test-integration-${{ inputs.test_name }}-cleanup
-        if: ${{ always() }}
-        env:
+          TEST_NAME: ${{ inputs.test_name }}
           TEST_DATADOG_API_KEY: ${{ secrets.CI_TEST_DATADOG_API_KEY }}

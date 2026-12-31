@@ -1,24 +1,27 @@
-use crate::common::mqtt::MqttCommonConfig;
-use crate::config::{SinkConfig, SinkContext};
-use crate::sinks::mqtt::config::MqttQoS;
-use crate::sinks::mqtt::MqttSinkConfig;
-use crate::template::Template;
-use crate::test_util::components::{run_and_assert_sink_compliance, SINK_TAGS};
-use crate::test_util::{random_lines_with_stream, trace_init};
-use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS};
 use std::time::Duration;
 
+use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS};
+
+use crate::{
+    common::mqtt::MqttCommonConfig,
+    config::{SinkConfig, SinkContext},
+    sinks::mqtt::{MqttSinkConfig, config::MqttQoS},
+    template::Template,
+    test_util::{
+        components::{SINK_TAGS, run_and_assert_sink_compliance},
+        random_lines_with_stream, trace_init,
+    },
+};
+
 fn mqtt_broker_address() -> String {
-    let result = std::env::var("MQTT_BROKER_ADDRESS").unwrap_or_else(|_| "emqx".into());
-    result
+    std::env::var("MQTT_BROKER_ADDRESS").unwrap_or_else(|_| "emqx".into())
 }
 
 fn mqtt_broker_port() -> u16 {
-    let result = std::env::var("MQTT_BROKER_PORT")
+    std::env::var("MQTT_BROKER_PORT")
         .unwrap_or_else(|_| "1883".into())
         .parse::<u16>()
-        .expect("Cannot parse as u16");
-    result
+        .expect("Cannot parse as u16")
 }
 
 #[tokio::test]
@@ -46,12 +49,11 @@ async fn mqtt_happy() {
     // prepare consumer
     let mut mqtt_options = MqttOptions::new(
         "integration-test-consumer",
-        mqtt_broker_address(),
-        mqtt_broker_port(),
+        (mqtt_broker_address(), mqtt_broker_port()),
     );
-    mqtt_options.set_keep_alive(Duration::from_secs(5));
+    mqtt_options.set_keep_alive(5);
 
-    let (client, mut eventloop) = AsyncClient::new(mqtt_options, 10);
+    let (client, mut eventloop) = AsyncClient::builder(mqtt_options).capacity(10).build();
     client
         .subscribe("test", QoS::AtLeastOnce)
         .await
