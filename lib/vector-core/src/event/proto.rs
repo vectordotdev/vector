@@ -242,7 +242,7 @@ impl TryFrom<Metric> for super::Metric {
             .map(decode_timestamp)
             .transpose()?;
 
-        let mut tags = MetricTags(
+        let mut tags = MetricTags::from_map(
             metric
                 .tags_v2
                 .into_iter()
@@ -470,12 +470,11 @@ impl Metric {
         // Include the "single" value of the tags in order to be forward-compatible with older
         // versions of Vector.
         let tags_v1 = if INCLUDE_DEPRECATED_FIELDS {
-            tags.0
-                .iter()
+            tags.iter_sets()
                 .filter_map(|(tag, values)| {
                     values
                         .as_single()
-                        .map(|value| (tag.clone(), value.to_string()))
+                        .map(|value| (tag.to_owned(), value.to_string()))
                 })
                 .collect()
         } else {
@@ -483,8 +482,7 @@ impl Metric {
         };
         // These are the full tag values.
         let tags_v2 = tags
-            .0
-            .into_iter()
+            .into_iter_sets()
             .map(|(tag, values)| {
                 let values = values
                     .into_iter()

@@ -1,6 +1,10 @@
 large-error-threshold = 256  # in bytes
 allow-unwrap-in-tests = true
 
+# for `mutable_key_type`: these types have interior mutability that never affects `Hash` or `Eq`.
+# `bytes::Bytes` is clippy's default, kept since setting this option replaces it.
+ignore-interior-mutability = ["bytes::Bytes", "vector_core::event::metric::tags::TagsSize"]
+
 # Preserve product and component names in prose.
 doc-valid-idents = ["ClickHouse", "CloudWatch", "GreptimeCloud", "GreptimeDB", "InfluxDB", "JetStream", "MongoDB", "NameNode", "OpenDAL", "OpenSearch", "PostgreSQL", "QoS", "SQLx", "StatsD", "WebHDFS", ".."]
 

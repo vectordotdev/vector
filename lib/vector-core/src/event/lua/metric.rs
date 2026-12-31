@@ -106,7 +106,7 @@ impl FromLua for TagValueSet {
 
 impl FromLua for MetricTags {
     fn from_lua(value: LuaValue, lua: &Lua) -> LuaResult<Self> {
-        Ok(Self(BTreeMap::from_lua(value, lua)?))
+        Ok(Self::from_map(BTreeMap::from_lua(value, lua)?))
     }
 }
 
@@ -114,7 +114,7 @@ impl IntoLua for LuaMetricTags {
     fn into_lua(self, lua: &Lua) -> LuaResult<LuaValue> {
         match self.tag_mode {
             MetricTagMode::Full => Ok(LuaValue::Table(lua.create_table_from(
-                self.tags.0.into_iter().map(|(key, value)| {
+                self.tags.into_iter_sets().map(|(key, value)| {
                     let value: Vec<_> = value
                         .into_iter()
                         .filter_map(|tag_value| tag_value.into_option().into_lua(lua).ok())
@@ -138,13 +138,14 @@ impl IntoLua for LuaMetric {
         if let Some(namespace) = self.metric.namespace() {
             tbl.raw_set("namespace", namespace)?;
         }
-        if let Some(ts) = self.metric.data.time.timestamp {
+        let (series, data, _) = self.metric.into_parts();
+        if let Some(ts) = data.time.timestamp {
             tbl.raw_set("timestamp", timestamp_to_table(lua, ts)?)?;
         }
-        if let Some(i) = self.metric.data.time.interval_ms {
+        if let Some(i) = data.time.interval_ms {
             tbl.raw_set("interval_ms", i.get())?;
         }
-        if let Some(tags) = self.metric.series.tags {
+        if let Some(tags) = series.tags {
             tbl.raw_set(
                 "tags",
                 LuaMetricTags {
@@ -153,9 +154,9 @@ impl IntoLua for LuaMetric {
                 },
             )?;
         }
-        tbl.raw_set("kind", self.metric.data.kind)?;
+        tbl.raw_set("kind", data.kind)?;
 
-        match self.metric.data.value {
+        match data.value {
             MetricValue::Counter { value } => {
                 let counter = lua.create_table()?;
                 counter.raw_set("value", value)?;
@@ -444,7 +445,7 @@ mod test {
             MetricKind::Incremental,
             MetricValue::Counter { value: 1.0 },
         )
-        .with_tags(Some(MetricTags(BTreeMap::from([(
+        .with_tags(Some(MetricTags::from_map(BTreeMap::from([(
             "example tag".to_string(),
             TagValueSet::from(vec![
                 TagValue::from("a".to_string()),
@@ -754,7 +755,7 @@ mod test {
             MetricValue::Counter { value: 1.0 },
         )
         .with_namespace(Some("example_namespace"))
-        .with_tags(Some(MetricTags(BTreeMap::from([(
+        .with_tags(Some(MetricTags::from_map(BTreeMap::from([(
             "example tag".to_string(),
             TagValueSet::from(vec![
                 TagValue::from("a".to_string()),
