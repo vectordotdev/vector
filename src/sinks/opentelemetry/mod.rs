@@ -36,7 +36,7 @@ pub struct OpenTelemetryConfig(FlatOpenTelemetryConfig);
 enum FlatOpenTelemetryConfig {
     /// Send OTLP data over HTTP.
     Http(HttpSinkConfig),
-    /// Send OTLP logs and metrics over gRPC.
+    /// Send OTLP data over gRPC.
     Grpc(GrpcSinkConfig),
 }
 
@@ -136,7 +136,9 @@ impl SinkConfig for OpenTelemetryConfig {
     fn input(&self) -> Input {
         match &self.0 {
             FlatOpenTelemetryConfig::Http(config) => config.input(),
-            FlatOpenTelemetryConfig::Grpc(_) => Input::new(DataType::Log | DataType::Metric),
+            FlatOpenTelemetryConfig::Grpc(_) => {
+                Input::new(DataType::Log | DataType::Metric | DataType::Trace)
+            }
         }
     }
 
