@@ -686,6 +686,7 @@ mod tests {
                 inputs:
                 - source0
                 metric_tag_values: single
+                metric_edit_mode: legacy
                 drop_on_error: false
                 drop_on_abort: false
                 reroute_dropped: false
@@ -751,6 +752,7 @@ mod tests {
                     "source0"
                   ],
                   "metric_tag_values": "single",
+                  "metric_edit_mode": "legacy",
                   "drop_on_error": false,
                   "drop_on_abort": false,
                   "reroute_dropped": false,

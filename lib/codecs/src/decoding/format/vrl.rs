@@ -160,9 +160,10 @@ impl VrlDeserializer {
         let mut target = VrlTarget::new(event, self.program.info(), MetricTagMode::Full);
         match runtime.resolve(&mut target, &self.program, &self.timezone) {
             Ok(_) => match target.into_events(log_namespace) {
-                TargetEvents::One(event) => Ok(smallvec![event]),
-                TargetEvents::Logs(events_iter) => Ok(events_iter.collect::<SmallVec<_>>()),
-                TargetEvents::Traces(_) => Err("trace targets are not supported".into()),
+                Ok(TargetEvents::One(event)) => Ok(smallvec![event]),
+                Ok(TargetEvents::Logs(events_iter)) => Ok(events_iter.collect::<SmallVec<_>>()),
+                Ok(TargetEvents::Traces(_)) => Err("trace targets are not supported".into()),
+                Err(error) => Err(error.into()),
             },
             Err(e) => Err(e.to_string().into()),
         }

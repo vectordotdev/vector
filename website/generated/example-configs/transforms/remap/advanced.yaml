@@ -6,6 +6,7 @@ transforms:
     drop_on_abort: true
     drop_on_error: false
     measure_cpu_usage: false
+    metric_edit_mode: legacy
     metric_tag_values: single
     reroute_dropped: false
     source: |-

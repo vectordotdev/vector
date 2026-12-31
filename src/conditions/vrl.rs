@@ -101,7 +101,7 @@ impl Vrl {
 
         let result = Runtime::default().resolve(&mut target, &self.program, &timezone);
         let original_event = match target.into_events(log_namespace) {
-            TargetEvents::One(event) => event,
+            Ok(TargetEvents::One(event)) => event,
             _ => panic!("Event was modified in a condition. This is an internal compiler error."),
         };
         (original_event, result)
