@@ -254,6 +254,14 @@ impl Graph {
         let mut roots = self.nodes.iter().collect::<Vec<_>>();
         roots.sort_by_key(|(name, node)| (node.kind != ComponentKind::Sink, *name));
         let mut visited: HashSet<ComponentKey> = HashSet::new();
+        // Index the edges by destination so that each step doesn't scan all of them.
+        let mut incoming: HashMap<&ComponentKey, Vec<&ComponentKey>> = HashMap::new();
+        for edge in &self.edges {
+            incoming
+                .entry(&edge.to)
+                .or_default()
+                .push(&edge.from.component);
+        }
 
         // run DFS from each root while keep tracking the current stack to detect cycles
         for (s, _) in roots {
@@ -270,21 +278,17 @@ impl Graph {
                     // we came back to the node after exploring all its children - remove it from the stack and traversal
                     stack.shift_remove(&n);
                     traversal.pop_back();
-                } else {
-                    visited.insert(n.clone());
-                    stack.insert(n.clone());
+                    continue;
                 }
-                let inputs = self
-                    .edges
-                    .iter()
-                    .filter(|e| e.to == n)
-                    .map(|e| e.from.clone());
-                for input in inputs {
-                    if !visited.contains(&input.component) {
-                        traversal.push_back(input.component);
-                    } else if stack.contains(&input.component) {
+                visited.insert(n.clone());
+                stack.insert(n.clone());
+
+                for input in incoming.get(&n).into_iter().flatten().copied() {
+                    if !visited.contains(input) {
+                        traversal.push_back(input.clone());
+                    } else if stack.contains(input) {
                         // we reached the node while it is on the current stack - it's a cycle
-                        let start = stack.get_index_of(&input.component).unwrap_or_default();
+                        let start = stack.get_index_of(input).unwrap_or_default();
                         let path = stack
                             .iter()
                             .skip(start) // only the cycle
@@ -293,7 +297,7 @@ impl Graph {
                             .collect::<Vec<_>>();
                         return Err(format!(
                             "Cyclic dependency detected in the chain [ {} -> {} ]",
-                            input.component.id(),
+                            input.id(),
                             path.join(" -> ")
                         ));
                     }
