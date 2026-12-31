@@ -704,6 +704,8 @@ mod test {
 
         fn emit_file_resumed(&self, _: &Path, _: u64) {}
 
+        fn emit_file_checkpoint_discarded(&self, _: &Path, _: u64, _: &'static str) {}
+
         fn emit_file_watch_error(&self, _: &Path, _: Error) {
             panic!();
         }
