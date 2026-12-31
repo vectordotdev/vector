@@ -1,11 +1,12 @@
 use chrono::Utc;
 use futures::{StreamExt, stream};
+use tracing_subscriber::filter::LevelFilter;
 use vector_lib::{
     codecs::BytesDeserializerConfig,
     config::{LegacyKey, LogNamespace, log_schema},
     configurable::configurable_component,
     internal_event::emit,
-    lookup::{OwnedValuePath, lookup_v2::OptionalValuePath, owned_value_path, path},
+    lookup::{OwnedValuePath, event_path, lookup_v2::OptionalValuePath, owned_value_path, path},
     schema::Definition,
 };
 use vrl::value::Kind;
@@ -13,7 +14,7 @@ use vrl::value::Kind;
 use crate::{
     SourceSender,
     config::{DataType, SourceConfig, SourceContext, SourceOutput},
-    event::{EstimatedJsonEncodedSizeOf, Event},
+    event::{EstimatedJsonEncodedSizeOf, Event, LogEvent},
     internal_events::{InternalLogsBytesReceived, InternalLogsEventsReceived, StreamClosedError},
     shutdown::ShutdownSignal,
     trace::TraceSubscription,
@@ -47,10 +48,79 @@ pub struct InternalLogsConfig {
     #[serde(default = "default_pid_key")]
     pid_key: OptionalValuePath,
 
+    /// The maximum verbosity of log events to expose.
+    ///
+    /// If unset, the source receives the log events selected by the log filter Vector was
+    /// started with (`VECTOR_LOG`, `--verbose`, and `--quiet`), including any target-specific
+    /// directives.
+    ///
+    /// If set, log events at this severity level and above are delivered to this source,
+    /// independently of that startup log filter.
+    ///
+    /// This setting takes effect once the configuration has been loaded. The few events emitted
+    /// before that, during early startup, are captured at the startup log level (with a floor of
+    /// `info`), so exposing `debug` or `trace` events from early startup additionally requires
+    /// starting Vector with a verbose startup log level (for example, `VECTOR_LOG=debug`).
+    #[serde(default)]
+    level: Option<LogLevel>,
+
     /// The namespace to use for logs. This overrides the global setting.
     #[configurable(metadata(docs::hidden))]
     #[serde(default)]
     log_namespace: Option<bool>,
+}
+
+/// A log verbosity level.
+#[configurable_component]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    /// Expose all log events.
+    Trace,
+
+    /// Expose log events at the `DEBUG` level and above.
+    Debug,
+
+    /// Expose log events at the `INFO` level and above.
+    Info,
+
+    /// Expose log events at the `WARN` level and above.
+    Warn,
+
+    /// Expose only log events at the `ERROR` level.
+    Error,
+}
+
+impl LogLevel {
+    /// Parses the level recorded on internal log events at `metadata.level`.
+    fn from_event_level(level: &[u8]) -> Option<Self> {
+        match level {
+            b"TRACE" => Some(Self::Trace),
+            b"DEBUG" => Some(Self::Debug),
+            b"INFO" => Some(Self::Info),
+            b"WARN" => Some(Self::Warn),
+            b"ERROR" => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
+impl From<LogLevel> for tracing::Level {
+    fn from(level: LogLevel) -> Self {
+        match level {
+            LogLevel::Trace => Self::TRACE,
+            LogLevel::Debug => Self::DEBUG,
+            LogLevel::Info => Self::INFO,
+            LogLevel::Warn => Self::WARN,
+            LogLevel::Error => Self::ERROR,
+        }
+    }
+}
+
+impl From<LogLevel> for LevelFilter {
+    fn from(level: LogLevel) -> Self {
+        tracing::Level::from(level).into()
+    }
 }
 
 fn default_pid_key() -> OptionalValuePath {
@@ -64,6 +134,7 @@ impl Default for InternalLogsConfig {
         InternalLogsConfig {
             host_key: None,
             pid_key: default_pid_key(),
+            level: None,
             log_namespace: None,
         }
     }
@@ -113,18 +184,31 @@ impl SourceConfig for InternalLogsConfig {
             .path;
         let pid_key = self.pid_key.clone().path;
 
+        // The broadcast channel feeding all `internal_logs` sources is filtered at the most
+        // verbose level registered by any running source; events below this source's own level
+        // are dropped from its stream in `run`. The registration lives as long as the source, so
+        // that removing or reconfiguring the source through a reload lowers the level again.
+        let broadcast_registration =
+            crate::trace::register_broadcast_level(self.level.map(Into::into));
+
         let subscription = TraceSubscription::subscribe();
 
+        let level = self.level;
         let log_namespace = cx.log_namespace(self.log_namespace);
 
-        Ok(crate::sources::source_with_error(run(
-            host_key,
-            pid_key,
-            subscription,
-            cx.out,
-            cx.shutdown,
-            log_namespace,
-        )))
+        Ok(crate::sources::source_with_error(async move {
+            let _broadcast_registration = broadcast_registration;
+            run(
+                host_key,
+                pid_key,
+                level,
+                subscription,
+                cx.out,
+                cx.shutdown,
+                log_namespace,
+            )
+            .await
+        }))
     }
 
     fn outputs(&self, global_log_namespace: LogNamespace) -> Vec<SourceOutput> {
@@ -142,9 +226,51 @@ impl SourceConfig for InternalLogsConfig {
     }
 }
 
+/// Checks whether a log event is at `max_level` or above in severity. Events whose level is
+/// missing or unrecognised are passed through.
+fn within_max_level(log: &LogEvent, max_level: Option<LogLevel>) -> bool {
+    let Some(level) = log
+        .get(event_path!("metadata", "level"))
+        .and_then(|value| value.as_bytes())
+        .and_then(|bytes| LogLevel::from_event_level(bytes))
+        .map(tracing::Level::from)
+    else {
+        return true;
+    };
+    match max_level {
+        Some(max) => level <= tracing::Level::from(max),
+        // Records bridged from the `log` crate carry the `log` target in their metadata, and their
+        // original target in the `log.target` field.
+        None => log
+            .get(event_path!("log.target"))
+            .or_else(|| log.get(event_path!("metadata", "target")))
+            .map(|value| value.to_string_lossy())
+            .is_none_or(|target| crate::trace::startup_filter_enables(&target, level)),
+    }
+}
+
+/// Checks whether a log event is TRACE instrumentation emitted under an `internal_logs` source's
+/// own span, such as the output's `EventsSent` or the buffer's per-item logs. Forwarding an event
+/// emits more of these, so at `trace` verbosity they would be forwarded indefinitely.
+fn is_own_trace_instrumentation(log: &LogEvent) -> bool {
+    let is_trace = log
+        .get(event_path!("metadata", "level"))
+        .and_then(|value| value.as_bytes())
+        .is_some_and(|level| level.as_ref() == b"TRACE");
+
+    is_trace
+        && log
+            .get(event_path!("vector", "component_type"))
+            .and_then(|value| value.as_bytes())
+            .is_some_and(|component_type| {
+                component_type.as_ref() == InternalLogsConfig::NAME.as_bytes()
+            })
+}
+
 async fn run(
     host_key: Option<OwnedValuePath>,
     pid_key: Option<OwnedValuePath>,
+    max_level: Option<LogLevel>,
     mut subscription: TraceSubscription,
     mut out: SourceSender,
     shutdown: ShutdownSignal,
@@ -166,6 +292,12 @@ async fn run(
     // reported by `TraceSubscription::into_stream` itself, after an event
     // has been received, so its log cannot lag the receiver again.
     while let Some(mut log) = rx.next().await {
+        // The broadcast channel is shared by all `internal_logs` sources and carries events for
+        // the most verbose of them, so events below this source's level must be dropped here.
+        if !within_max_level(&log, max_level) || is_own_trace_instrumentation(&log) {
+            continue;
+        }
+
         // TODO: Should this actually be in memory size?
         let byte_size = log.estimated_json_encoded_size_of().get();
         let json_byte_size = log.estimated_json_encoded_size_of();
@@ -363,9 +495,15 @@ mod tests {
     }
 
     async fn start_source() -> impl Stream<Item = Event> + Unpin {
+        start_source_with_config(InternalLogsConfig::default()).await
+    }
+
+    async fn start_source_with_config(
+        config: InternalLogsConfig,
+    ) -> impl Stream<Item = Event> + Unpin {
         let (tx, rx) = SourceSender::new_test();
 
-        let source = InternalLogsConfig::default()
+        let source = config
             .build(SourceContext::new_test(tx, None))
             .await
             .unwrap();
@@ -373,6 +511,298 @@ mod tests {
         sleep(Duration::from_millis(1)).await;
         trace::stop_early_buffering();
         rx
+    }
+
+    // The console log level is set to `debug` here, so during the startup window debug events
+    // are captured into the early buffer, and the source's `level` of `info` must drop the
+    // buffered debug event from its output. Once the source is running, the broadcast level
+    // falls to the source's `info`, keeping later debug events out as well.
+    #[tokio::test]
+    #[serial]
+    async fn drops_events_below_configured_level() {
+        trace::init(false, false, "debug", 10, None);
+        trace::reset_early_buffer();
+
+        let test_id: u8 = rand::random();
+        debug!(message = "Buffered debug message.", %test_id);
+
+        let config = InternalLogsConfig {
+            level: Some(LogLevel::Info),
+            ..Default::default()
+        };
+        let rx = start_source_with_config(config).await;
+
+        debug!(message = "Debug message.", %test_id);
+        info!(message = "Info message.", %test_id);
+
+        sleep(Duration::from_millis(50)).await;
+        let mut events = collect_ready(rx);
+        let test_id = Value::from(test_id.to_string());
+        events.retain(|event| event.as_log().get(event_path!("test_id")) == Some(&test_id));
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].as_log()["message"], "Info message.".into());
+    }
+
+    // The console log level is set to `info` here, so trace events would normally not even be
+    // generated, but a source configured with `level: trace` must raise the broadcast level and
+    // receive them.
+    #[tokio::test]
+    #[serial]
+    async fn receives_events_below_console_level_when_configured() {
+        trace::init(false, false, "info", 10, None);
+        trace::reset_early_buffer();
+
+        let config = InternalLogsConfig {
+            level: Some(LogLevel::Trace),
+            ..Default::default()
+        };
+        let rx = start_source_with_config(config).await;
+
+        let test_id: u8 = rand::random();
+        trace!(message = "Trace message.", %test_id);
+        info!(message = "Info message.", %test_id);
+
+        sleep(Duration::from_millis(50)).await;
+        let mut events = collect_ready(rx);
+        let test_id = Value::from(test_id.to_string());
+        events.retain(|event| event.as_log().get(event_path!("test_id")) == Some(&test_id));
+
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].as_log()["message"], "Trace message.".into());
+        assert_eq!(events[1].as_log()["message"], "Info message.".into());
+    }
+
+    async fn messages_for(rx: impl Stream<Item = Event> + Unpin, test_id: u8) -> Vec<String> {
+        sleep(Duration::from_millis(50)).await;
+        let test_id = Value::from(test_id.to_string());
+        collect_ready(rx)
+            .into_iter()
+            .filter(|event| event.as_log().get(event_path!("test_id")) == Some(&test_id))
+            .map(|event| event.as_log()["message"].to_string_lossy().into_owned())
+            .collect()
+    }
+
+    // An omitted `level` inherits the startup filter, so `VECTOR_LOG=off` forwards nothing.
+    #[tokio::test]
+    #[serial]
+    async fn omitted_level_inherits_off_startup_filter() {
+        trace::init(false, false, "off", 10, None);
+        trace::reset_early_buffer();
+
+        let test_id: u8 = rand::random();
+        error!(message = "Buffered error.", %test_id);
+
+        let rx = start_source().await;
+
+        error!(message = "Error.", %test_id);
+        info!(message = "Info.", %test_id);
+
+        assert!(messages_for(rx, test_id).await.is_empty());
+    }
+
+    // An omitted `level` honours target-specific directives in the startup filter.
+    #[tokio::test]
+    #[serial]
+    async fn omitted_level_inherits_target_specific_startup_filter() {
+        trace::init(
+            false,
+            false,
+            "off,internal_logs_test_target=debug",
+            10,
+            None,
+        );
+        trace::reset_early_buffer();
+
+        let rx = start_source().await;
+
+        let test_id: u8 = rand::random();
+        debug!(target: "internal_logs_test_target", message = "Allowed target.", %test_id);
+        trace!(target: "internal_logs_test_target", message = "Allowed target, too verbose.", %test_id);
+        error!(target: "internal_logs_other_target", message = "Other target.", %test_id);
+
+        assert_eq!(messages_for(rx, test_id).await, ["Allowed target."]);
+    }
+
+    // An explicit `level` filters independently of the startup filter and of other sources.
+    #[tokio::test]
+    #[serial]
+    async fn explicit_level_is_independent_per_source() {
+        trace::init(false, false, "info", 10, None);
+        trace::reset_early_buffer();
+
+        let (inherit_tx, inherit_rx) = SourceSender::new_test();
+        let (debug_tx, debug_rx) = SourceSender::new_test();
+        let debug_config = InternalLogsConfig {
+            level: Some(LogLevel::Debug),
+            ..Default::default()
+        };
+        for (config, tx) in [
+            (InternalLogsConfig::default(), inherit_tx),
+            (debug_config, debug_tx),
+        ] {
+            let source = config
+                .build(SourceContext::new_test(tx, None))
+                .await
+                .unwrap();
+            tokio::spawn(source);
+        }
+        sleep(Duration::from_millis(1)).await;
+        trace::stop_early_buffering();
+
+        let test_id: u8 = rand::random();
+        debug!(message = "Debug.", %test_id);
+        info!(message = "Info.", %test_id);
+
+        assert_eq!(messages_for(inherit_rx, test_id).await, ["Info."]);
+        assert_eq!(messages_for(debug_rx, test_id).await, ["Debug.", "Info."]);
+    }
+
+    // Forwarding an event emits TRACE logs from within the source's own span; at `level: trace`
+    // those must not be forwarded again, or the source feeds itself indefinitely.
+    #[tokio::test]
+    #[serial]
+    async fn trace_level_does_not_forward_its_own_instrumentation() {
+        use tracing::Instrument;
+
+        trace::init(false, false, "info", 10, None);
+        trace::reset_early_buffer();
+
+        let (tx, rx) = SourceSender::new_test();
+        let config = InternalLogsConfig {
+            level: Some(LogLevel::Trace),
+            ..Default::default()
+        };
+        let source = config
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .unwrap();
+        let span = error_span!(
+            "source",
+            component_kind = "source",
+            component_id = "internal_logs_self_loop",
+            component_type = "internal_logs",
+        );
+        tokio::spawn(source.instrument(span));
+        sleep(Duration::from_millis(1)).await;
+        trace::stop_early_buffering();
+
+        let test_id: u8 = rand::random();
+        info!(message = "Trigger.", %test_id);
+
+        sleep(Duration::from_millis(200)).await;
+        let events = collect_ready(rx);
+        let own: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event.as_log().get(event_path!("vector", "component_id"))
+                    == Some(&Value::from("internal_logs_self_loop"))
+            })
+            .collect();
+        assert!(own.is_empty(), "forwarded own events: {own:?}");
+    }
+
+    // A component spawned while no `internal_logs` source is running keeps its span across a
+    // reload that adds one, so the span's fields must have been captured regardless.
+    #[tokio::test]
+    #[serial]
+    async fn captures_span_fields_created_before_source_started() {
+        assert_captures_span_fields_created_before_source_started("info").await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn captures_span_fields_created_before_source_started_when_logging_is_off() {
+        assert_captures_span_fields_created_before_source_started("off").await;
+    }
+
+    async fn assert_captures_span_fields_created_before_source_started(levels: &str) {
+        trace::init(false, false, levels, 10, None);
+        trace::reset_early_buffer();
+        trace::stop_early_buffering();
+
+        let span = error_span!(
+            "source",
+            component_kind = "source",
+            component_id = "foo",
+            component_type = "file",
+        );
+
+        let (tx, rx) = SourceSender::new_test();
+        let config = InternalLogsConfig {
+            level: Some(LogLevel::Info),
+            ..Default::default()
+        };
+        let source = config
+            .build(SourceContext::new_test(tx, None))
+            .await
+            .unwrap();
+        tokio::spawn(source);
+        sleep(Duration::from_millis(1)).await;
+
+        let test_id: u8 = rand::random();
+        {
+            let _enter = span.enter();
+            error!(message = "In pre-existing span.", %test_id);
+        }
+
+        sleep(Duration::from_millis(50)).await;
+        let test_id = Value::from(test_id.to_string());
+        let events: Vec<_> = collect_ready(rx)
+            .into_iter()
+            .filter(|event| event.as_log().get(event_path!("test_id")) == Some(&test_id))
+            .collect();
+
+        assert_eq!(events.len(), 1);
+        let log = events[0].as_log();
+        assert_eq!(log["vector.component_id"], "foo".into());
+        assert_eq!(log["vector.component_kind"], "source".into());
+        assert_eq!(log["vector.component_type"], "file".into());
+    }
+
+    // Records bridged from the `log` crate must be filtered by their original target.
+    #[tokio::test]
+    #[serial]
+    async fn omitted_level_filters_bridged_records_by_original_target() {
+        trace::init(false, false, "off,internal_logs_test_dep=debug", 10, None);
+        trace::reset_early_buffer();
+
+        let rx = start_source().await;
+
+        let message = format!("Bridged record {}.", rand::random::<u64>());
+        tracing_log::log::debug!(target: "internal_logs_test_dep", "{message}");
+
+        sleep(Duration::from_millis(50)).await;
+        let matching = collect_ready(rx)
+            .into_iter()
+            .filter(|event| event.as_log()["message"] == message.as_str().into())
+            .count();
+        assert_eq!(matching, 1);
+    }
+
+    // An explicit `level` more verbose than the startup filter must also raise the `log` crate's
+    // ceiling, or bridged records are discarded before reaching `tracing`.
+    #[tokio::test]
+    #[serial]
+    async fn explicit_level_raises_log_crate_ceiling() {
+        trace::init(false, false, "info", 10, None);
+        trace::reset_early_buffer();
+
+        let config = InternalLogsConfig {
+            level: Some(LogLevel::Debug),
+            ..Default::default()
+        };
+        let rx = start_source_with_config(config).await;
+
+        let message = format!("Bridged debug record {}.", rand::random::<u64>());
+        tracing_log::log::debug!(target: "internal_logs_test_dep", "{message}");
+
+        sleep(Duration::from_millis(50)).await;
+        let matching = collect_ready(rx)
+            .into_iter()
+            .filter(|event| event.as_log()["message"] == message.as_str().into())
+            .count();
+        assert_eq!(matching, 1);
     }
 
     #[cfg(feature = "sources-socket")]
@@ -384,7 +814,11 @@ mod tests {
             LevelFilter::WARN,
         ));
         trace::reset_early_buffer();
-        let logs = start_source().await;
+        let logs = start_source_with_config(InternalLogsConfig {
+            level: Some(LogLevel::Warn),
+            ..Default::default()
+        })
+        .await;
 
         let (guard, addr) = next_addr();
         let (tx, mut events) = SourceSender::new_test();
@@ -433,7 +867,12 @@ mod tests {
             LevelFilter::INFO,
         ));
         trace::reset_early_buffer();
-        let mut logs = start_source().await.filter(|event| {
+        let mut logs = start_source_with_config(InternalLogsConfig {
+            level: Some(LogLevel::Info),
+            ..Default::default()
+        })
+        .await
+        .filter(|event| {
             futures::future::ready(event.as_log().get(event_path!("message")).is_some_and(
                 |message| {
                     matches!(
