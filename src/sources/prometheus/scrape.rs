@@ -1,6 +1,6 @@
 #[cfg(unix)]
 use std::path::PathBuf;
-use std::{collections::HashMap, time::Duration};
+use std::{borrow::Cow, collections::HashMap, time::Duration};
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -500,7 +500,7 @@ async fn static_scrapes(
     out: SourceSender,
     send_stale_markers: bool,
 ) -> vector_lib::source_sender::SendResult {
-    if !send_stale_markers {
+    if !send_stale_markers || inputs.urls.is_empty() {
         return call(inputs, builder, out, HttpMethod::Get).await;
     }
 
@@ -520,8 +520,8 @@ async fn static_scrapes(
         let mut ticks = tokio::time::interval(inputs.interval);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         IntervalStream::new(ticks)
-            .then(move |_| send_request(options, url.clone(), builder.build(&url)))
             .take_until(inputs.shutdown.clone())
+            .then(move |_| send_request(options, url.clone(), builder.build(&url)))
             .flat_map(move |events| stream::iter(history.update(events, Utc::now())))
             .boxed()
     });
@@ -539,7 +539,69 @@ struct ScrapeHistory {
     last: Option<DateTime<Utc>>,
 }
 
+// Prometheus treats empty label values as absent. Keep the live event intact.
+fn history_key(series: &MetricSeries) -> Cow<'_, MetricSeries> {
+    if let Some(tags) = series.tags()
+        && (tags.is_empty() || tags.iter_single().any(|(_, value)| value.is_empty()))
+    {
+        let mut tags = tags.clone();
+        tags.retain(|_, values| values.as_single().is_some_and(|value| !value.is_empty()));
+        return Cow::Owned(MetricSeries {
+            name: series.name.clone(),
+            tags: tags.as_option(),
+        });
+    }
+    Cow::Borrowed(series)
+}
+
 impl ScrapeHistory {
+    // Mirror the series emitted by the Prometheus remote-write collector. An
+    // exporter may start declaring a TYPE for previously untyped samples.
+    fn suppress_aggregate_markers(&mut self, metric: &Metric) {
+        let mut remove_common = |has_sum: bool| {
+            let mut key = history_key(metric.series()).into_owned();
+            let len = key.name.name.len();
+            key.name.name.push_str("_count");
+            self.previous.remove(&key);
+            key.name.name.truncate(len);
+            if has_sum {
+                key.name.name.push_str("_sum");
+                self.previous.remove(&key);
+                key.name.name.truncate(len);
+            }
+            key
+        };
+
+        match metric.value() {
+            MetricValue::AggregatedHistogram { buckets, sum, .. } => {
+                let mut key = remove_common(sum.is_some());
+                key.name.name.push_str("_bucket");
+                key.replace_tag("le".into(), "+Inf".to_owned());
+                self.previous.remove(&key);
+                for bucket in buckets {
+                    if self.previous.is_empty() {
+                        break;
+                    }
+                    if !bucket.upper_limit.is_infinite() {
+                        key.replace_tag("le".into(), bucket.upper_limit.to_string());
+                        self.previous.remove(&key);
+                    }
+                }
+            }
+            MetricValue::AggregatedSummary { quantiles, .. } => {
+                let mut key = remove_common(true);
+                for quantile in quantiles {
+                    if self.previous.is_empty() {
+                        break;
+                    }
+                    key.replace_tag("quantile".into(), quantile.quantile.to_string());
+                    self.previous.remove(&key);
+                }
+            }
+            _ => {}
+        }
+    }
+
     // HTTP, body and parse failures all yield an empty batch, just like an empty scrape.
     fn update(&mut self, mut events: Vec<Event>, now: DateTime<Utc>) -> Vec<Event> {
         // Remote write timestamps have millisecond resolution.
@@ -556,11 +618,19 @@ impl ScrapeHistory {
                 _ => continue,
             };
             metric.data_mut().time.timestamp = Some(time);
+            let key = history_key(metric.series());
             let series = self
                 .previous
-                .remove_entry(metric.series())
-                .map_or_else(|| metric.series().clone(), |(series, _)| series);
+                .remove_entry(key.as_ref())
+                .map_or_else(|| key.into_owned(), |(series, _)| series);
             current.insert(series, scalar);
+        }
+
+        for event in &events {
+            if self.previous.is_empty() {
+                break;
+            }
+            self.suppress_aggregate_markers(event.as_metric());
         }
 
         for (series, scalar) in std::mem::replace(&mut self.previous, current) {
@@ -817,6 +887,68 @@ mod validation_tests {
     }
 
     #[test]
+    fn empty_and_absent_labels_share_history() {
+        for (absent, empty) in [
+            ("load 1\n", "load{zone=\"\"} 2\n"),
+            ("load{job=\"a\"} 1\n", "load{job=\"a\",zone=\"\"} 2\n"),
+        ] {
+            let mut history = ScrapeHistory::default();
+            for body in [absent, empty, absent] {
+                let events = parser::parse_text(body).unwrap();
+                let series = events[0].as_metric().series().clone();
+                let output = history.update(events, Utc::now());
+                assert_eq!(output.len(), 1);
+                assert_eq!(output[0].as_metric().series(), &series);
+            }
+            assert_eq!(history.update(Vec::new(), Utc::now()).len(), 1);
+        }
+    }
+
+    #[test]
+    fn typed_aggregates_suppress_only_live_scalar_markers() {
+        let mut history = ScrapeHistory::default();
+        let before = parser::parse_text(
+            r#"
+            duration_bucket{le="1"} 1
+            duration_bucket{le="+Inf"} 2
+            duration_bucket{le="2"} 2
+            duration_count{zone=""} 2
+            duration_sum 3
+            latency{quantile="0.5"} 1
+            latency_sum 1
+            latency_count 1
+            latency_count{job="other"} 1
+            "#,
+        )
+        .unwrap();
+        assert_eq!(history.update(before, Utc::now()).len(), 9);
+        let after = parser::parse_text(
+            r#"
+            # TYPE duration histogram
+            duration_bucket{le="1.0"} 1
+            duration_bucket{le="+Inf"} 2
+            duration_count 2
+            # TYPE latency summary
+            latency{quantile="0.50"} 1
+            latency_sum 1
+            latency_count 1
+            "#,
+        )
+        .unwrap();
+        let output = history.update(after, Utc::now());
+        assert_eq!(output.len(), 5);
+        let stale = &output[2..];
+        assert!(stale.iter().any(|e| e.as_metric().tag_matches("le", "2")));
+        assert!(stale.iter().any(|e| e.as_metric().name() == "duration_sum"));
+        assert!(
+            stale
+                .iter()
+                .any(|e| e.as_metric().tag_matches("job", "other"))
+        );
+        assert!(history.update(Vec::new(), Utc::now()).is_empty());
+    }
+
+    #[test]
     fn aggregate_metrics_pass_through_without_markers() {
         let mut history = ScrapeHistory::default();
         let events = parser::parse_text(
@@ -841,6 +973,68 @@ mod validation_tests {
             assert_eq!(event.as_metric().timestamp(), timestamp);
         }
         assert!(history.update(Vec::new(), now).is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_static_scrapes_wait_for_shutdown() {
+        let mut config = config_with(Vec::new(), Vec::new());
+        config.send_stale_markers = true;
+        let (trigger, shutdown, _done) = ShutdownSignal::new_wired();
+        let (out, _rx) = SourceSender::new_test();
+        let mut cx = SourceContext::new_test(out, None);
+        cx.shutdown = shutdown;
+        let mut source = config.build(cx).await.unwrap();
+        assert!(futures::poll!(&mut source).is_pending());
+        drop(trigger);
+        source.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_drains_in_flight_scrape() {
+        use std::sync::Arc;
+
+        use http::Response;
+        use http_body_util::Full;
+        use tokio::sync::Notify;
+
+        use crate::test_util::http::spawn_blackhole_http_server;
+
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let base = spawn_blackhole_http_server({
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            move |_| {
+                let release = Arc::clone(&release);
+                started.notify_one();
+                async move {
+                    release.notified().await;
+                    Ok(Response::new(Full::from("load 9\n")))
+                }
+            }
+        })
+        .await;
+        let mut config = config_with(vec![base.to_string().into()], Vec::new());
+        config.send_stale_markers = true;
+        let (trigger, shutdown, _done) = ShutdownSignal::new_wired();
+        let (out, mut rx) = SourceSender::new_test();
+        let mut cx = SourceContext::new_test(out, None);
+        cx.shutdown = shutdown;
+        let mut source = config.build(cx).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = started.notified() => {}
+                _ = &mut source => panic!("source exited before shutdown"),
+            }
+            drop(trigger);
+            assert!(futures::poll!(&mut source).is_pending());
+            release.notify_one();
+            source.await.unwrap();
+            assert_eq!(rx.next().await.unwrap().as_metric().name(), "load");
+            assert!(rx.next().await.is_none());
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
