@@ -6,6 +6,10 @@ test_filter: "::logstash::integration_tests::"
 env:
   HEARTBEAT_ADDRESS: 0.0.0.0:8080
   LOGSTASH_ADDRESS: 0.0.0.0:8081
+  LOGSTASH_BEATS_ADDRESS: logstash-beats:5044
+  LOGSTASH_BEATS_TLS_ADDRESS: logstash-beats:5045
+  LOGSTASH_OUTPUT_ADDRESS: 0.0.0.0:8082
+  LOGSTASH_TLS_OUTPUT_ADDRESS: 0.0.0.0:8083
 
 matrix:
   version: [7.12.1]
@@ -13,6 +17,9 @@ matrix:
 # changes to these files/paths will invoke the integration test in CI
 # expressions are evaluated using https://github.com/micromatch/picomatch
 paths:
+  - "src/internal_events/logstash.rs"
+  - "src/sinks/logstash/**"
+  - "src/sinks/util/**"
   - "src/sources/logstash.rs"
   - "src/sources/util/**"
   - "tests/integration/logstash/**"
