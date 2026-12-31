@@ -2857,6 +2857,7 @@ dependencies = [
  "apache-avro",
  "arrow 60.2.0",
  "async-trait",
+ "base64 0.23.1",
  "bytes",
  "chrono",
  "criterion",
