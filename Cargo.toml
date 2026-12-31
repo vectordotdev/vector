@@ -763,6 +763,7 @@ sources-logs = [
   "sources-pulsar",
   "sources-file_descriptor",
   "sources-redis",
+  "sources-snmp_trap",
   "sources-socket",
   "sources-splunk_hec",
   "sources-stdin",
@@ -846,6 +847,7 @@ sources-prometheus_remote_write = ["sinks-prometheus", "sources-utils-http", "ve
 sources-prometheus_pushgateway = ["sinks-prometheus", "sources-utils-http", "vector-lib/prometheus"]
 sources-pulsar = ["dep:pulsar"]
 sources-redis = ["dep:redis"]
+sources-snmp_trap = ["dep:hex", "hex/alloc"]
 sources-socket = ["sources-utils-net", "tokio-util/net"]
 sources-splunk_hec = ["dep:roaring", "sources-utils-http-encoding"]
 sources-statsd = ["sources-utils-net", "tokio-util/net"]
@@ -1097,6 +1099,7 @@ all-integration-tests = [
   "prometheus-integration-tests",
   "pulsar-integration-tests",
   "redis-integration-tests",
+  "snmp-trap-integration-tests",
   "splunk-integration-tests",
   "vector-api-tests",
   "webhdfs-integration-tests",
@@ -1167,6 +1170,7 @@ postgres_sink-integration-tests = ["sinks-postgres"]
 prometheus-integration-tests = ["sinks-prometheus", "sources-prometheus", "sinks-influxdb"]
 pulsar-integration-tests = ["sinks-pulsar", "sources-pulsar"]
 redis-integration-tests = ["sinks-redis", "sources-redis"]
+snmp-trap-integration-tests = ["sources-snmp_trap"]
 splunk-integration-tests = ["sinks-splunk_hec"]
 dnstap-integration-tests = ["sources-dnstap", "dep:bollard"]
 webhdfs-integration-tests = ["sinks-webhdfs"]
