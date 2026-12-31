@@ -1447,3 +1447,32 @@ async fn metric_value_assertions() {
     let mut tests = build_unit_tests(config).await.unwrap();
     assert_eq!(tests.remove(0).run().await.errors, [] as [String; 0]);
 }
+
+/// Regression test for vectordotdev/vector#21342: VRL is type checked in unit tests the same way
+/// as in a running topology when the Vector log namespace is enabled.
+#[tokio::test]
+async fn log_namespace_applies_to_test_inputs() {
+    crate::test_util::trace_init();
+
+    let config: ConfigBuilder = serde_yaml::from_str(indoc! {r#"
+        schema:
+          log_namespace: true
+        transforms:
+          foo:
+            inputs: []
+            type: remap
+            source: |
+              . = object(.)
+        tests:
+          - name: "root can be any type"
+            input:
+              insert_at: foo
+              value: "nah this doesnt matter"
+            outputs:
+              - extract_from: foo
+    "#})
+    .unwrap();
+
+    let errors = build_unit_tests(config).await.err().unwrap();
+    assert!(errors[0].contains("error[E103]"), "{errors:?}");
+}
