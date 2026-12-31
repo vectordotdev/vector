@@ -53,8 +53,13 @@ pub(super) fn parse_request(
     metadata_conflict_strategy: MetadataConflictStrategy,
     skip_nan_values: bool,
 ) -> Result<Vec<Event>, ParserError> {
-    vector_lib::prometheus::parser::parse_request(request, metadata_conflict_strategy.into())
-        .map(|group| reparse_groups(group, vec![], false, skip_nan_values))
+    let strategy: ParserMetadataConflictStrategy = metadata_conflict_strategy.into();
+    let groups = if skip_nan_values {
+        vector_lib::prometheus::parser::parse_request_with_nan_counts(request, strategy)
+    } else {
+        vector_lib::prometheus::parser::parse_request(request, strategy)
+    };
+    groups.map(|group| reparse_groups(group, vec![], false, skip_nan_values))
 }
 
 #[allow(
@@ -128,7 +133,8 @@ fn reparse_groups(
             GroupKind::Histogram(metrics) => {
                 for (key, metric) in metrics {
                     if skip_nan_values
-                        && (metric.sum.is_some_and(f64::is_nan)
+                        && (metric.has_nan_count
+                            || metric.sum.is_some_and(f64::is_nan)
                             || metric.buckets.iter().any(|b| b.bucket.is_nan()))
                     {
                         continue;
@@ -175,7 +181,8 @@ fn reparse_groups(
             GroupKind::Summary(metrics) => {
                 for (key, metric) in metrics {
                     if skip_nan_values
-                        && (metric.sum.is_nan()
+                        && (metric.has_nan_count
+                            || metric.sum.is_nan()
                             || metric
                                 .quantiles
                                 .iter()
@@ -1545,5 +1552,182 @@ mod test {
 
         let result = events_to_metrics(parse_text_with_nan_filtering(exp)).unwrap();
         assert_eq!(result.len(), 2); // Both should be preserved
+    }
+
+    #[cfg(feature = "sources-prometheus_remote_write")]
+    mod nan_counts {
+        use similar_asserts::assert_eq;
+
+        use super::*;
+
+        // The stale marker from the remote write spec, a NaN with a special bit pattern.
+        const STALE_NAN: f64 = f64::from_bits(0x7ff0_0000_0000_0002);
+        const NANS: [f64; 2] = [f64::NAN, STALE_NAN];
+
+        fn series(name: &str, labels: &[(&str, &str)], value: f64) -> proto::TimeSeries {
+            let labels = std::iter::once(("__name__", name))
+                .chain(labels.iter().copied())
+                .map(|(name, value)| proto::Label {
+                    name: name.into(),
+                    value: value.into(),
+                })
+                .collect();
+            proto::TimeSeries {
+                labels,
+                samples: vec![proto::Sample {
+                    value,
+                    timestamp: 1_612_411_506_789,
+                }],
+            }
+        }
+
+        fn histogram(
+            job: &str,
+            le_1: f64,
+            le_inf: f64,
+            count: f64,
+            sum: f64,
+        ) -> Vec<proto::TimeSeries> {
+            vec![
+                series("lat_bucket", &[("job", job), ("le", "1")], le_1),
+                series("lat_bucket", &[("job", job), ("le", "+Inf")], le_inf),
+                series("lat_sum", &[("job", job)], sum),
+                series("lat_count", &[("job", job)], count),
+            ]
+        }
+
+        fn summary(job: &str, quantile_value: f64, count: f64, sum: f64) -> Vec<proto::TimeSeries> {
+            vec![
+                series("lat", &[("job", job), ("quantile", "0.5")], quantile_value),
+                series("lat_sum", &[("job", job)], sum),
+                series("lat_count", &[("job", job)], count),
+            ]
+        }
+
+        fn request(
+            kind: proto::MetricType,
+            timeseries: Vec<proto::TimeSeries>,
+        ) -> proto::WriteRequest {
+            proto::WriteRequest {
+                metadata: vec![proto::MetricMetadata {
+                    r#type: kind as i32,
+                    metric_family_name: "lat".into(),
+                    help: String::new(),
+                    unit: String::new(),
+                }],
+                timeseries,
+            }
+        }
+
+        fn parse(
+            request: proto::WriteRequest,
+            skip_nan_values: bool,
+        ) -> Result<Vec<Metric>, ParserError> {
+            events_to_metrics(parse_request(
+                request,
+                MetadataConflictStrategy::default(),
+                skip_nan_values,
+            ))
+        }
+
+        fn assert_only_ok_series(result: &[Metric]) {
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].tags().unwrap().get("job"), Some("ok"));
+        }
+
+        fn assert_nan_count_error(request: proto::WriteRequest) {
+            let result = parse(request, false);
+            assert!(
+                matches!(&result, Err(ParserError::ValueOutOfRange { value, .. }) if value.is_nan()),
+                "{result:?}"
+            );
+        }
+
+        #[test]
+        fn test_skip_nan_histogram_count_enabled() {
+            for nan in NANS {
+                let mut timeseries = histogram("bad", 2.0, 3.0, nan, 4.5);
+                timeseries.extend(histogram("ok", 2.0, 3.0, 3.0, 4.5));
+
+                let result =
+                    parse(request(proto::MetricType::Histogram, timeseries), true).unwrap();
+                assert_only_ok_series(&result);
+                assert!(matches!(
+                    result[0].value(),
+                    MetricValue::AggregatedHistogram { count: 3, .. }
+                ));
+            }
+        }
+
+        #[test]
+        fn test_skip_nan_histogram_bucket_count_enabled() {
+            for nan in NANS {
+                let mut timeseries = histogram("bad", nan, 3.0, 3.0, 4.5);
+                timeseries.extend(histogram("ok", 2.0, 3.0, 3.0, 4.5));
+
+                let result =
+                    parse(request(proto::MetricType::Histogram, timeseries), true).unwrap();
+                assert_only_ok_series(&result);
+            }
+        }
+
+        #[test]
+        fn test_skip_nan_histogram_stale_marker_enabled() {
+            let mut timeseries = histogram("bad", STALE_NAN, STALE_NAN, STALE_NAN, STALE_NAN);
+            timeseries.extend(histogram("ok", 2.0, 3.0, 3.0, 4.5));
+
+            let result = parse(request(proto::MetricType::Histogram, timeseries), true).unwrap();
+            assert_only_ok_series(&result);
+        }
+
+        #[test]
+        fn test_skip_nan_summary_count_enabled() {
+            for nan in NANS {
+                let mut timeseries = summary("bad", 1.5, nan, 4.5);
+                timeseries.extend(summary("ok", 1.5, 3.0, 4.5));
+
+                let result = parse(request(proto::MetricType::Summary, timeseries), true).unwrap();
+                assert_only_ok_series(&result);
+                assert!(matches!(
+                    result[0].value(),
+                    MetricValue::AggregatedSummary { count: 3, .. }
+                ));
+            }
+        }
+
+        #[test]
+        fn test_skip_nan_summary_stale_marker_enabled() {
+            let mut timeseries = summary("bad", STALE_NAN, STALE_NAN, STALE_NAN);
+            timeseries.extend(summary("ok", 1.5, 3.0, 4.5));
+
+            let result = parse(request(proto::MetricType::Summary, timeseries), true).unwrap();
+            assert_only_ok_series(&result);
+        }
+
+        #[test]
+        fn test_skip_nan_counts_keeps_valid_series() {
+            let histograms = request(
+                proto::MetricType::Histogram,
+                histogram("ok", 2.0, 3.0, 3.0, 4.5),
+            );
+            assert_only_ok_series(&parse(histograms, true).unwrap());
+
+            let summaries = request(proto::MetricType::Summary, summary("ok", 1.5, 3.0, 4.5));
+            assert_only_ok_series(&parse(summaries, true).unwrap());
+        }
+
+        #[test]
+        fn test_nan_counts_disabled() {
+            for nan in NANS {
+                let count = histogram("bad", 2.0, 3.0, nan, 4.5);
+                assert_nan_count_error(request(proto::MetricType::Histogram, count));
+
+                let bucket = histogram("bad", nan, 3.0, 3.0, 4.5);
+                assert_nan_count_error(request(proto::MetricType::Histogram, bucket));
+
+                let count = summary("bad", 1.5, nan, 4.5);
+                assert_nan_count_error(request(proto::MetricType::Summary, count));
+            }
+        }
     }
 }
