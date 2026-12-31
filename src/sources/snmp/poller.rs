@@ -108,7 +108,15 @@ pub(super) enum PollError {
 impl PollError {
     /// Whether the request got no response at all.
     const fn is_no_response(&self) -> bool {
-        matches!(self, Self::Timeout { .. } | Self::Connect { .. })
+        matches!(
+            self,
+            Self::Timeout { .. }
+                | Self::Connect { .. }
+                // The socket failed, for example because nothing listens on the agent's port.
+                | Self::Protocol {
+                    source: snmp2::Error::Send | snmp2::Error::Receive
+                }
+        )
     }
 
     /// Whether the agent's engine boots or time changed. The session has already been updated to

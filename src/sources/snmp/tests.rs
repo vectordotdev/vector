@@ -773,12 +773,36 @@ async fn stops_polling_an_unresponsive_agent() {
     let mut config = agent_config(address, "v2c");
     config.scrape_timeout = Duration::from_millis(50);
     config.retries = 1;
+    // Otherwise the table is skipped because the inherited tag is unknown.
+    config.tables[0].inherit_tags.clear();
 
     let outcome = poll_once(&config).await;
 
     // The config needs one GET and four table walks, but only the GET is tried.
     assert!(
         matches!(outcome.request_errors[..], [PollError::Timeout { .. }]),
+        "{:?}",
+        outcome.request_errors
+    );
+    assert!(!outcome.reachable);
+    assert_eq!(metric_names(&outcome), ["up"]);
+}
+
+#[tokio::test]
+async fn stops_polling_a_closed_port() {
+    // Nothing listens on this port once the socket is dropped, so the host rejects each request.
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    drop(socket);
+    let mut config = agent_config(address, "v2c");
+    // Otherwise the table is skipped because the inherited tag is unknown.
+    config.tables[0].inherit_tags.clear();
+
+    let outcome = poll_once(&config).await;
+
+    assert_eq!(
+        outcome.request_errors.len(),
+        1,
         "{:?}",
         outcome.request_errors
     );
