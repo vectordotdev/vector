@@ -68,6 +68,7 @@ pub enum CounterName {
     MetadataRefreshFailedTotal,
     MetadataRefreshSuccessfulTotal,
     ParseErrorsTotal,
+    PrometheusHttpDiscoveryRefreshesTotal,
     QuitTotal,
     ReloadedTotal,
     RewrittenTimestampEventsTotal,
@@ -232,6 +233,7 @@ pub enum GaugeName {
     MemoryEnrichmentTableByteSize,
     TagCardinalityTrackedKeys,
     SecurityConfinementDisabled,
+    PrometheusHttpDiscoveryTargets,
     PrometheusKubernetesServiceDiscoveryTargetsDiscovered,
     // Data-plane gauge names emitted by the `host_metrics` source.
     Load1,
@@ -316,6 +318,7 @@ impl GaugeName {
             Self::MemoryEnrichmentTableByteSize => "memory_enrichment_table_byte_size",
             Self::TagCardinalityTrackedKeys => "tag_cardinality_tracked_keys",
             Self::SecurityConfinementDisabled => "security_confinement_disabled",
+            Self::PrometheusHttpDiscoveryTargets => "prometheus_http_discovery_targets",
             Self::PrometheusKubernetesServiceDiscoveryTargetsDiscovered => {
                 "prometheus_kubernetes_service_discovery_targets_discovered"
             }
@@ -439,6 +442,9 @@ impl CounterName {
             Self::MetadataRefreshFailedTotal => "metadata_refresh_failed_total",
             Self::MetadataRefreshSuccessfulTotal => "metadata_refresh_successful_total",
             Self::ParseErrorsTotal => "parse_errors_total",
+            Self::PrometheusHttpDiscoveryRefreshesTotal => {
+                "prometheus_http_discovery_refreshes_total"
+            }
             Self::QuitTotal => "quit_total",
             Self::ReloadedTotal => "reloaded_total",
             Self::RewrittenTimestampEventsTotal => "rewritten_timestamp_events_total",

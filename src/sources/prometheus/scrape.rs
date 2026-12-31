@@ -1,26 +1,24 @@
 #[cfg(unix)]
 use std::path::PathBuf;
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use bytes::Bytes;
+use futures::{Stream, StreamExt as _, future, stream};
 use http::{HeaderMap, HeaderValue, StatusCode, Uri, response::Parts, uri::Scheme};
 use serde_with::serde_as;
-use snafu::ResultExt;
+use snafu::ResultExt as _;
+use tokio_stream::wrappers::IntervalStream;
 use vector_lib::{
     config::LogNamespace, configurable::configurable_component, event::Event, internal_event::emit,
     shutdown::ShutdownSignal,
 };
 
 #[cfg(feature = "kubernetes")]
-use futures::{Stream, StreamExt, stream};
-#[cfg(feature = "kubernetes")]
-use tokio_stream::wrappers::IntervalStream;
-
-#[cfg(feature = "kubernetes")]
 use super::kubernetes_service_discovery::{self, KubernetesScrapeConfig};
-use super::parser;
-#[cfg(feature = "kubernetes")]
-use crate::sources::util::http_client::{RequestOptions, run};
+use super::{
+    http_service_discovery::{HttpDiscoveryConfig, Snapshot},
+    parser,
+};
 use crate::{
     Result,
     config::{GenerateConfig, SourceConfig, SourceContext, SourceOutput},
@@ -31,8 +29,9 @@ use crate::{
         util::{
             http::HttpMethod,
             http_client::{
-                GenericHttpClientInputs, HttpClientBuilder, HttpClientContext, build_headers,
-                build_url, call, default_interval, default_timeout, warn_if_interval_too_low,
+                GenericHttpClientInputs, HttpClientBuilder, HttpClientContext, RequestOptions,
+                build_headers, build_url, call, default_interval, default_timeout, run,
+                warn_if_interval_too_low,
             },
         },
     },
@@ -52,6 +51,7 @@ static NOT_FOUND_NO_PATH: &str = "No path is set on the endpoint and we got a 40
 #[derive(Clone, Debug)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 #[configurable(metadata(docs::enum_tag_description = "The type of targets to discover."))]
+#[allow(clippy::large_enum_variant)] // Only used for configuration.
 pub(crate) enum TargetConfig {
     /// A static list of scrape URLs.
     Static {
@@ -59,6 +59,8 @@ pub(crate) enum TargetConfig {
         #[configurable(metadata(docs::examples = "http://localhost:9090/metrics"))]
         urls: Vec<String>,
     },
+    /// Discover scrape targets from a Prometheus HTTP service discovery endpoint.
+    Http(HttpDiscoveryConfig),
     /// Kubernetes Pod auto-discovery via `prometheus.io/*` annotations.
     #[cfg(feature = "kubernetes")]
     Kubernetes(KubernetesScrapeConfig),
@@ -77,10 +79,9 @@ pub struct PrometheusScrapeConfig {
     #[serde(alias = "hosts", default)]
     endpoints: Vec<PrometheusEndpoint>,
 
-    /// Targets to scrape metrics from: fixed URLs, or Pods discovered automatically in Kubernetes.
+    /// Groups of targets to scrape metrics from.
     ///
-    /// Each entry in the list configures a target group. Supported types are
-    /// `static` (fixed URLs) and `kubernetes` (Pod annotation discovery).
+    /// Combine `static` URLs, `http` discovery endpoints, and one `kubernetes` Pod discovery group.
     #[configurable(metadata(docs::examples = "static_target_example()"))]
     #[configurable(required_one_of = "targets")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -275,12 +276,15 @@ impl SourceConfig for PrometheusScrapeConfig {
     async fn build(&self, cx: SourceContext) -> Result<sources::Source> {
         warn_if_interval_too_low(self.timeout, self.interval);
 
-        // Collect static URLs
+        let mut loops = Vec::new();
+        let mut snapshots = Vec::new();
+        #[cfg(feature = "kubernetes")]
+        let mut kubernetes = None;
         let mut static_urls: Vec<Uri> = Vec::new();
         for endpoint in &self.endpoints {
             static_urls.push(endpoint.uri()?);
         }
-        for target in &self.targets {
+        for (group, target) in self.targets.iter().enumerate() {
             match target {
                 TargetConfig::Static { urls } => {
                     for s_url in urls {
@@ -288,8 +292,17 @@ impl SourceConfig for PrometheusScrapeConfig {
                         static_urls.push(uri);
                     }
                 }
+                TargetConfig::Http(config) => {
+                    let (refresh, snapshot) = config.build(&cx.proxy)?.into_source(
+                        group,
+                        self.query.clone(),
+                        cx.shutdown.clone(),
+                    );
+                    loops.push(refresh);
+                    snapshots.push(snapshot);
+                }
                 #[cfg(feature = "kubernetes")]
-                TargetConfig::Kubernetes(_) => {}
+                TargetConfig::Kubernetes(config) => kubernetes = Some(config),
             }
         }
 
@@ -306,23 +319,64 @@ impl SourceConfig for PrometheusScrapeConfig {
             endpoint_tag: self.endpoint_tag.clone(),
         };
 
-        #[cfg(feature = "kubernetes")]
-        if let Some(k8s_cfg) = self.targets.iter().find_map(|target| match target {
-            TargetConfig::Kubernetes(k8s_cfg) => Some(k8s_cfg),
-            TargetConfig::Static { .. } => None,
-        }) {
-            return self
-                .build_kubernetes_source(k8s_cfg, static_urls, headers, client, builder, cx)
-                .await;
+        let options = || RequestOptions {
+            client: client.clone(),
+            method: HttpMethod::Get,
+            timeout: self.timeout,
+            headers: headers.clone(),
+            content_type: "text/plain".to_string(),
+            auth: self.auth.clone(),
+        };
+        let interval = self.interval;
+        if !snapshots.is_empty() {
+            let builder = builder.clone();
+            let options = options();
+            let shutdown = cx.shutdown.clone();
+            let out = cx.out.clone();
+            loops.push(sources::source_with_error(async move {
+                run(
+                    http_requests(snapshots, builder, interval, shutdown),
+                    options,
+                    out,
+                )
+                .await
+            }));
         }
 
-        let inputs = self.http_client_inputs(static_urls, headers, client, cx.shutdown);
-        Ok(crate::sources::source_with_error(call(
-            inputs,
-            builder,
-            cx.out,
-            HttpMethod::Get,
-        )))
+        #[cfg(feature = "kubernetes")]
+        if let Some(config) = kubernetes {
+            let discovery = config.start_discovery().await?;
+            let options = options();
+            let builder = builder.clone();
+            let query = self.query.clone();
+            let shutdown = cx.shutdown.clone();
+            let out = cx.out.clone();
+            loops.push(sources::source_with_error(async move {
+                // Only the Pod loop waits for the initial list. It owns the watchers.
+                if !discovery.wait_until_ready(interval, shutdown.clone()).await {
+                    return Ok(());
+                }
+                let requests =
+                    discovered_requests(&discovery, &builder, &query, interval, shutdown);
+                run(requests, options, out).await
+            }));
+        }
+
+        // Keep the legacy empty endpoints source alive until shutdown too.
+        if !static_urls.is_empty() || loops.is_empty() {
+            let inputs = self.http_client_inputs(static_urls, headers, client, cx.shutdown);
+            loops.push(sources::source_with_error(call(
+                inputs,
+                builder,
+                cx.out,
+                HttpMethod::Get,
+            )));
+        }
+
+        // No detached refresh tasks: a failed scrape loop drops all the other futures.
+        Ok(Box::pin(async move {
+            future::try_join_all(loops).await.map(|_| ())
+        }))
     }
 
     fn validate_structure(&self) -> std::result::Result<(), Vec<String>> {
@@ -352,8 +406,13 @@ impl SourceConfig for PrometheusScrapeConfig {
             errors.push(ConfigError::MultipleKubernetesTargetGroups.to_string());
         }
 
-        #[cfg(feature = "kubernetes")]
         for target in &self.targets {
+            if let TargetConfig::Http(config) = target
+                && let Err(error) = config.validate()
+            {
+                errors.push(error.to_owned());
+            }
+            #[cfg(feature = "kubernetes")]
             if let TargetConfig::Kubernetes(k8s_cfg) = target {
                 errors.extend(
                     k8s_cfg.validate(self.instance_tag.as_deref(), self.endpoint_tag.as_deref()),
@@ -381,6 +440,7 @@ impl PrometheusScrapeConfig {
     fn has_any_targets(&self) -> bool {
         self.targets.iter().any(|target| match target {
             TargetConfig::Static { urls } => !urls.is_empty(),
+            TargetConfig::Http(_) => true,
             #[cfg(feature = "kubernetes")]
             TargetConfig::Kubernetes(_) => true,
         })
@@ -404,88 +464,6 @@ impl PrometheusScrapeConfig {
             shutdown,
         }
     }
-
-    /// Builds the source when `targets` contains a Kubernetes group.
-    ///
-    /// Static URLs and discovered Pods are scraped by two loops that share the source's output.
-    /// The source ends when both loops end or either one fails, which also stops the Pod watchers.
-    #[cfg(feature = "kubernetes")]
-    async fn build_kubernetes_source(
-        &self,
-        k8s_cfg: &KubernetesScrapeConfig,
-        static_urls: Vec<Uri>,
-        headers: HeaderMap<HeaderValue>,
-        client: HttpClient,
-        builder: PrometheusScrapeBuilder,
-        cx: SourceContext,
-    ) -> Result<sources::Source> {
-        let discovery = k8s_cfg.start_discovery().await?;
-
-        let static_scrape = (!static_urls.is_empty()).then(|| {
-            call(
-                self.http_client_inputs(
-                    static_urls,
-                    headers.clone(),
-                    client.clone(),
-                    cx.shutdown.clone(),
-                ),
-                builder.clone(),
-                cx.out.clone(),
-                HttpMethod::Get,
-            )
-        });
-
-        let options = RequestOptions {
-            client,
-            method: HttpMethod::Get,
-            timeout: self.timeout,
-            headers,
-            content_type: "text/plain".to_string(),
-            auth: self.auth.clone(),
-        };
-        let interval = self.interval;
-        let query = self.query.clone();
-        let shutdown = cx.shutdown;
-        let out = cx.out;
-        let discovered_scrape = async move {
-            // Wait up to one scrape interval for the initial Pod list.
-            if !discovery.wait_until_ready(interval, shutdown.clone()).await {
-                return Ok(());
-            }
-            // `discovery` owns the watchers, so it lives as long as this loop.
-            let requests = discovered_requests(&discovery, &builder, &query, interval, shutdown);
-            run(requests, options, out).await
-        };
-
-        Ok(sources::source_with_error(async move {
-            match static_scrape {
-                Some(static_scrape) => futures::future::try_join(static_scrape, discovered_scrape)
-                    .await
-                    .map(|((), ())| ()),
-                None => discovered_scrape.await,
-            }
-        }))
-    }
-}
-
-// InstanceInfo stores the scraped instance info and the tag to insert into the log event with. It
-// is used to join these two pieces of info to avoid storing the instance if instance_tag is not
-// configured
-#[derive(Clone)]
-struct InstanceInfo {
-    tag: String,
-    instance: String,
-    honor_label: bool,
-}
-
-// EndpointInfo stores the scraped endpoint info and the tag to insert into the log event with. It
-// is used to join these two pieces of info to avoid storing the endpoint if endpoint_tag is not
-// configured
-#[derive(Clone)]
-struct EndpointInfo {
-    tag: String,
-    endpoint: String,
-    honor_label: bool,
 }
 
 /// Captures the configuration options required to build request-specific context.
@@ -499,21 +477,17 @@ struct PrometheusScrapeBuilder {
 impl PrometheusScrapeBuilder {
     /// Builds the context with the instance info and endpoint info for the current request.
     fn context(&self, instance: String, endpoint: String) -> PrometheusScrapeContext {
-        let instance_info = self.instance_tag.as_ref().map(|tag| InstanceInfo {
-            tag: tag.clone(),
-            instance,
-            honor_label: self.honor_labels,
-        });
-        let endpoint_info = self.endpoint_tag.as_ref().map(|tag| EndpointInfo {
-            tag: tag.clone(),
-            endpoint,
-            honor_label: self.honor_labels,
-        });
+        let mut tags = Vec::new();
+        if let Some(tag) = &self.instance_tag {
+            tags.push((tag.clone(), instance));
+        }
+        if let Some(tag) = &self.endpoint_tag {
+            tags.push((tag.clone(), endpoint));
+        }
         PrometheusScrapeContext {
-            instance_info,
-            endpoint_info,
+            tags,
             honor_labels: self.honor_labels,
-            discovery_tags: Vec::new(),
+            http_labels: None,
         }
     }
 }
@@ -551,6 +525,39 @@ fn unix_socket_path(url: &Uri) -> Option<String> {
     Some(String::from_utf8_lossy(&path).into_owned())
 }
 
+/// Each tick reads the latest complete snapshots. Deduplicate HTTP targets by URI and
+/// labels, keeping distinct jobs on the same URL.
+fn http_requests(
+    snapshots: Vec<Snapshot>,
+    builder: PrometheusScrapeBuilder,
+    interval: Duration,
+    shutdown: ShutdownSignal,
+) -> impl Stream<Item = (Uri, PrometheusScrapeContext)> + Send {
+    IntervalStream::new(tokio::time::interval(interval))
+        .take_until(shutdown)
+        .flat_map(move |_| {
+            let mut groups = snapshots.iter();
+            let mut targets = groups
+                .next()
+                .map(|group| group.borrow().clone())
+                .unwrap_or_default();
+            for group in groups {
+                targets.extend(group.borrow().iter().cloned());
+            }
+            stream::iter(targets)
+        })
+        .map(move |target| {
+            let mut context = builder.build(&target.uri);
+            // Resolve explicit labels before enrichment. Merging a key twice would
+            // overwrite the exporter's original value in exported_<key>.
+            context
+                .tags
+                .retain(|(name, _)| !target.tags.iter().any(|(tag, _)| tag == name));
+            context.http_labels = Some(target.tags);
+            (target.uri, context)
+        })
+}
+
 /// The requests for discovered Pods: on every tick, one request per current target.
 #[cfg(feature = "kubernetes")]
 fn discovered_requests<'a>(
@@ -577,42 +584,42 @@ impl PrometheusScrapeBuilder {
         target: &kubernetes_service_discovery::Target,
     ) -> PrometheusScrapeContext {
         let mut context = self.context(target.instance.clone(), target.uri.to_string());
-        context.discovery_tags = target.discovery_tags();
+        context.tags.extend(target.discovery_tags());
         context
     }
 }
 
 /// Request-specific context required for decoding into events.
 struct PrometheusScrapeContext {
-    instance_info: Option<InstanceInfo>,
-    endpoint_info: Option<EndpointInfo>,
+    /// Generated instance and endpoint tags, plus any Pod metadata.
+    tags: Vec<(String, String)>,
     honor_labels: bool,
-    /// Tags from Kubernetes discovery, such as `namespace` and `pod`. Empty for static targets.
-    discovery_tags: Vec<(String, String)>,
+    /// HTTP discovery labels are shared across all targets in a group.
+    http_labels: Option<Arc<[(String, String)]>>,
 }
 
 impl HttpClientContext for PrometheusScrapeContext {
     fn enrich_events(&mut self, events: &mut Vec<Event>) {
+        let tags = self
+            .tags
+            .iter()
+            .chain(self.http_labels.as_deref().unwrap_or_default());
         for event in events.iter_mut() {
             let metric = event.as_mut_metric();
-            if let Some(InstanceInfo {
-                tag,
-                instance,
-                honor_label,
-            }) = &self.instance_info
-            {
-                super::merge_honor_label_tag(metric, tag, instance, *honor_label);
-            }
-            if let Some(EndpointInfo {
-                tag,
-                endpoint,
-                honor_label,
-            }) = &self.endpoint_info
-            {
-                super::merge_honor_label_tag(metric, tag, endpoint, *honor_label);
-            }
-            for (tag, value) in &self.discovery_tags {
-                super::merge_honor_label_tag(metric, tag, value, self.honor_labels);
+            for (tag, value) in tags.clone() {
+                if self.http_labels.is_none() || self.honor_labels {
+                    super::merge_honor_label_tag(metric, tag, value, self.honor_labels);
+                } else if let Some(old) = metric.replace_tag(tag.clone(), value.clone()) {
+                    // HTTP SD can supply arbitrary labels. Reserve both the exporter's
+                    // existing names and target labels we haven't applied yet.
+                    let mut exported = format!("exported_{tag}");
+                    while metric.tags().is_some_and(|t| t.contains_key(&exported))
+                        || tags.clone().any(|(key, _)| key == &exported)
+                    {
+                        exported.insert_str(0, "exported_");
+                    }
+                    metric.replace_tag(exported, old);
+                }
             }
         }
     }
@@ -718,6 +725,40 @@ mod validation_tests {
              sinks:\n  out:\n    type: prometheus_exporter\n    inputs: [prom]\n"
         );
         config::load_from_str(&yaml, config::Format::Yaml)
+    }
+
+    #[test]
+    fn http_groups_load_with_other_targets() {
+        let http = "{http: {url: https://inventory/targets}}";
+        let targets = format!(
+            "    targets: [{http}, {http}, {{static: {{urls: [http://localhost/metrics]}}}}]\n"
+        );
+        load(&targets).unwrap();
+        #[cfg(feature = "kubernetes")]
+        load(&format!(
+            "    targets: [{http}, {{kubernetes: {{role: pod}}}}]\n"
+        ))
+        .unwrap();
+        for option in ["endpoints", "hosts"] {
+            assert!(
+                load(&format!(
+                    "    {option}: [http://localhost/metrics]\n{targets}"
+                ))
+                .is_err()
+            );
+        }
+        for config in [
+            "{}",
+            "{url: /relative}",
+            "{url: ftp://inventory}",
+            "{url: http://inventory, refresh_interval_secs: 0}",
+            "{url: http://inventory, timeout_secs: 0}",
+        ] {
+            assert!(
+                load(&format!("    targets: [{{http: {config}}}]\n")).is_err(),
+                "{config}"
+            );
+        }
     }
 
     #[test]
@@ -1546,6 +1587,228 @@ mod integration_tests {
             go_info.tag_value("endpoint"),
             Some("http://prometheus:9090/metrics".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod http_discovery_tests {
+    use http::{Response, header, request::Parts};
+    use http_body_util::Full;
+    use serde_json::json;
+    use tokio::{
+        sync::{mpsc, oneshot},
+        time,
+    };
+
+    use super::*;
+    use crate::{SourceSender, test_util::http::spawn_blackhole_http_server};
+
+    #[test]
+    fn http_labels_preserve_occupied_exported_names() {
+        let mut context = PrometheusScrapeContext {
+            tags: vec![("instance".into(), "host".into())],
+            honor_labels: false,
+            http_labels: Some(Arc::from([
+                ("job".into(), "inventory".into()),
+                ("exported_job".into(), "other".into()),
+                ("exported_instance".into(), "logical".into()),
+            ])),
+        };
+        let mut events = parser::parse_text(
+            r#"up{job="a",exported_job="b",instance="c",exported_exported_instance="d"} 1"#,
+        )
+        .unwrap();
+        context.enrich_events(&mut events);
+        let metric = events[0].as_metric();
+        for (name, value) in [
+            ("job", "inventory"),
+            ("exported_job", "other"),
+            ("exported_exported_job", "a"),
+            ("exported_exported_exported_job", "b"),
+            ("instance", "host"),
+            ("exported_instance", "logical"),
+            ("exported_exported_instance", "d"),
+            ("exported_exported_exported_instance", "c"),
+        ] {
+            assert_eq!(metric.tag_value(name).as_deref(), Some(value), "{name}");
+        }
+    }
+
+    type Pending = (Parts, oneshot::Sender<String>);
+
+    async fn endpoint(content_type: &'static str) -> (Uri, mpsc::UnboundedReceiver<Pending>) {
+        let (requests, rx) = mpsc::unbounded_channel();
+        let uri = spawn_blackhole_http_server(move |request| {
+            let (tx, reply) = oneshot::channel();
+            requests.send((request.into_parts().0, tx)).unwrap();
+            async move {
+                Ok(Response::builder()
+                    .header(header::CONTENT_TYPE, content_type)
+                    .body(Full::from(reply.await.unwrap_or_default()))
+                    .unwrap())
+            }
+        })
+        .await;
+        (uri, rx)
+    }
+
+    async fn receive(rx: &mut mpsc::UnboundedReceiver<Pending>) -> Pending {
+        time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    // Advance only between requests. Let loopback I/O run on real time.
+    async fn advance_interval() {
+        time::pause();
+        time::advance(Duration::from_secs(30)).await;
+        time::resume();
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn http_discovery_updates_live_scrapes(#[values(true, false)] honor_labels: bool) {
+        let (inventory, mut refreshes) = endpoint("application/json").await;
+        let (exporter, mut scrapes) = endpoint("text/plain").await;
+        let address = exporter.authority().unwrap().as_str();
+        let group = |name: &str| {
+            json!({
+                "targets":[address, address],
+                "labels":{"job":name,"__metrics_path__":format!("/{name}"),"__meta_secret":"skip"}
+            })
+        };
+        let config: PrometheusScrapeConfig = serde_json::from_value(json!({
+            "targets": [
+                {"static": {"urls": [format!("{exporter}fixed")]}},
+                {"http": {
+                    "url": inventory.to_string(),
+                    "auth": {"strategy": "bearer", "token": "inventory"},
+                    "headers": {"x-inventory": ["private"]},
+                    "refresh_interval_secs": 30, "timeout_secs": 120
+                }},
+                {"http": {
+                    "url": format!("{inventory}second"),
+                    "refresh_interval_secs": 30, "timeout_secs": 120
+                }}
+            ],
+            "auth": {"strategy": "bearer", "token": "scrape"},
+            "scrape_interval_secs": 60,
+            "honor_labels": honor_labels,
+            "instance_tag": "instance",
+            "endpoint_tag": "endpoint"
+        }))
+        .unwrap();
+        let (out, mut events) = SourceSender::new_test();
+        let (trigger, shutdown, _done) = ShutdownSignal::new_wired();
+        let mut cx = SourceContext::new_test(out, None);
+        cx.shutdown = shutdown;
+        let source = tokio::spawn(config.build(cx).await.unwrap());
+        let a = group("a");
+        let mut b = group("b");
+        b["labels"]["instance"] = json!("inventory");
+        b["labels"]["endpoint"] = json!("logical");
+        let c = group("c");
+        for (tick, (next, expected)) in [
+            (Some(json!(null)), vec!["fixed"]),
+            (Some(json!([a])), vec!["c", "fixed"]),
+            (Some(json!([a, b, c])), vec!["a", "c", "fixed"]),
+            (Some(json!([a, b, c])), vec!["a", "b", "c", "fixed"]),
+            (Some(json!([b])), vec!["a", "b", "c", "fixed"]),
+            (Some(json!([])), vec!["b", "c", "fixed"]),
+            (None, vec!["c", "fixed"]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Both new requests prove the previous refreshes finished. Hold them
+            // until the next scrape has observed the published snapshots.
+            let pending = [receive(&mut refreshes).await, receive(&mut refreshes).await];
+            if tick > 0 {
+                advance_interval().await;
+            }
+            let mut requests = Vec::new();
+            for _ in 0..expected.len() {
+                requests.push(receive(&mut scrapes).await);
+            }
+            let mut paths: Vec<_> = requests
+                .iter()
+                .map(|(parts, _)| parts.uri.path().trim_start_matches('/'))
+                .collect();
+            paths.sort_unstable();
+            assert_eq!(paths, expected);
+
+            // Finish in reverse order and check each event before releasing the next.
+            for (parts, reply) in requests.into_iter().rev() {
+                assert_eq!(parts.headers[header::AUTHORIZATION], "Bearer scrape");
+                assert!(!parts.headers.contains_key("x-inventory"));
+                let name = parts.uri.path().strip_prefix('/').unwrap();
+                let tags = if name == "b" {
+                    r#",instance="agent""#
+                } else {
+                    ""
+                };
+                reply
+                    .send(format!("up{{job=\"exporter\"{tags}}} 1\n"))
+                    .unwrap();
+                let event = time::timeout(Duration::from_secs(3), events.next())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let metric = event.as_metric();
+                if name == "b" {
+                    assert_eq!(metric.tag_value("endpoint").as_deref(), Some("logical"));
+                    assert_eq!(
+                        metric.tag_value("instance").as_deref(),
+                        Some(if honor_labels { "agent" } else { "inventory" })
+                    );
+                    assert_eq!(
+                        metric.tag_value("exported_instance").as_deref(),
+                        (!honor_labels).then_some("agent")
+                    );
+                } else {
+                    assert_eq!(metric.tag_value("instance").as_deref(), Some(address));
+                    assert_eq!(
+                        metric.tag_value("endpoint"),
+                        Some(format!("{exporter}{name}"))
+                    );
+                }
+                assert_eq!(metric.tag_value("__meta_secret"), None);
+                assert_eq!(metric.tag_value("__metrics_path__"), None);
+                if honor_labels || name == "fixed" {
+                    assert_eq!(metric.tag_value("job").as_deref(), Some("exporter"));
+                    assert_eq!(metric.tag_value("exported_job"), None);
+                } else {
+                    assert_eq!(metric.tag_value("job").as_deref(), Some(name));
+                    assert_eq!(
+                        metric.tag_value("exported_job").as_deref(),
+                        Some("exporter")
+                    );
+                }
+            }
+            let Some(body) = next else { break };
+            for (parts, response) in pending {
+                assert_eq!(parts.headers[header::ACCEPT], "application/json");
+                assert_eq!(parts.headers[header::ACCEPT_ENCODING], "identity");
+                assert_eq!(parts.headers["x-prometheus-refresh-interval-seconds"], "30");
+                if parts.uri.path() == "/" {
+                    assert_eq!(parts.headers[header::AUTHORIZATION], "Bearer inventory");
+                    assert_eq!(parts.headers["x-inventory"], "private");
+                    response.send(body.to_string()).unwrap();
+                } else {
+                    assert!(!parts.headers.contains_key(header::AUTHORIZATION));
+                    response.send(json!([c]).to_string()).unwrap();
+                }
+            }
+            advance_interval().await;
+        }
+        drop(trigger);
+        time::timeout(Duration::from_secs(2), source)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(scrapes.try_recv().is_err());
     }
 }
 

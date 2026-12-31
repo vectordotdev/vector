@@ -1,8 +1,8 @@
 #[cfg(feature = "sources-prometheus_scrape")]
 use std::borrow::Cow;
 
-#[cfg(all(feature = "sources-prometheus_scrape", feature = "kubernetes"))]
-use vector_lib::internal_event::{GaugeName, LossyF64};
+#[cfg(feature = "sources-prometheus_scrape")]
+use vector_lib::internal_event::{Count, GaugeName, LossyF64};
 #[cfg(feature = "sources-prometheus_scrape")]
 use vector_lib::prometheus::parser::ParserError;
 use vector_lib::{
@@ -156,6 +156,96 @@ impl InternalEvent for PrometheusKubernetesServiceDiscoveryWatcherError<'_> {
             "error_type" => error_type::REQUEST_FAILED,
             "stage" => error_stage::RECEIVING,
         )
+        .increment(1);
+    }
+}
+
+#[cfg(feature = "sources-prometheus_scrape")]
+registered_event! {
+    PrometheusHttpDiscoveryRefreshed {
+        group: usize,
+    } => {
+        group: usize = self.group,
+        refreshes: metrics::Counter = counter!(
+            CounterName::PrometheusHttpDiscoveryRefreshesTotal, "group" => self.group.to_string()
+        ),
+        targets: metrics::Gauge = {
+            let gauge = vector_lib::gauge!(
+                GaugeName::PrometheusHttpDiscoveryTargets, "group" => self.group.to_string()
+            );
+            // A reload can reuse this group index with a new, empty snapshot.
+            gauge.set(0.0);
+            gauge
+        },
+    }
+
+    fn emit(&self, count: Count) {
+        debug!(
+            message = "Refreshed Prometheus HTTP discovery targets.",
+            group = self.group,
+            count = count.0
+        );
+        self.refreshes.increment(1);
+        self.targets.set(LossyF64(count.0));
+    }
+}
+
+#[cfg(feature = "sources-prometheus_scrape")]
+// Only fixed descriptions and numeric status codes may reach discovery logs.
+#[derive(Debug, snafu::Snafu)]
+pub(crate) enum HttpDiscoveryFailure {
+    #[snafu(display("{reason}"))]
+    Request { reason: &'static str },
+    #[snafu(display("expected HTTP 200, received {status}"))]
+    Status { status: http::StatusCode },
+    #[snafu(display("{reason}"))]
+    InvalidResponse { reason: &'static str },
+}
+
+#[cfg(feature = "sources-prometheus_scrape")]
+#[derive(Debug, NamedInternalEvent)]
+pub(crate) struct PrometheusHttpDiscoveryError {
+    pub group: usize,
+    pub error: HttpDiscoveryFailure,
+}
+
+#[cfg(feature = "sources-prometheus_scrape")]
+impl InternalEvent for PrometheusHttpDiscoveryError {
+    fn emit(self) {
+        match self.error {
+            HttpDiscoveryFailure::InvalidResponse { .. } => {
+                error!(
+                    message = "Invalid Prometheus HTTP discovery response. Keeping the previous targets.",
+                    group = self.group,
+                    error = %self.error,
+                    error_type = error_type::PARSER_FAILED,
+                    stage = error_stage::PROCESSING,
+                    internal_log_rate_limit = true,
+                );
+                counter!(
+                    CounterName::ComponentErrorsTotal,
+                    "error_type" => error_type::PARSER_FAILED,
+                    "stage" => error_stage::PROCESSING,
+                    "group" => self.group.to_string(),
+                )
+            }
+            HttpDiscoveryFailure::Request { .. } | HttpDiscoveryFailure::Status { .. } => {
+                error!(
+                    message = "Prometheus HTTP discovery request failed. Keeping the previous targets.",
+                    group = self.group,
+                    error = %self.error,
+                    error_type = error_type::REQUEST_FAILED,
+                    stage = error_stage::RECEIVING,
+                    internal_log_rate_limit = true,
+                );
+                counter!(
+                    CounterName::ComponentErrorsTotal,
+                    "error_type" => error_type::REQUEST_FAILED,
+                    "stage" => error_stage::RECEIVING,
+                    "group" => self.group.to_string(),
+                )
+            }
+        }
         .increment(1);
     }
 }
