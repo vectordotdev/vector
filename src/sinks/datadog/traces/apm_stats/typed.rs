@@ -9,10 +9,12 @@ use std::{collections::BTreeMap, sync::Arc};
 use tracing::debug;
 
 use super::aggregation::{Aggregator, PayloadAggregationKey};
-use crate::sinks::datadog::traces::{dd_proto, typed::AgentGroup};
+use crate::sinks::datadog::traces::{
+    dd_proto,
+    typed::{AgentGroup, TOP_LEVEL_KEY},
+};
 
 const SAMPLE_RATE_KEY: &str = "_sample_rate";
-const TOP_LEVEL_KEY: &str = "_top_level";
 const MEASURED_KEY: &str = "_dd.measured";
 const PARTIAL_VERSION_KEY: &str = "_dd.partial_version";
 
@@ -119,6 +121,49 @@ mod tests {
             metrics,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn unmarked_otlp_service_entry_generates_stats_but_internal_child_does_not() {
+        use std::{sync::Mutex, time::Duration};
+
+        use crate::{
+            event::typed_trace::{Span, SpanId, SpanKind, TraceEvent, TraceId},
+            sinks::datadog::traces::{apm_stats::Aggregator, typed::group_typed_traces},
+        };
+
+        let mut event = TraceEvent::new(TraceId::new(42).unwrap());
+        event.resource_mut().service = Some("checkout".into());
+        let mut root = Span::new(SpanId::new(1).unwrap(), "request");
+        root.duration = Duration::from_nanos(1000);
+        let mut child = Span::new(SpanId::new(2).unwrap(), "internal");
+        child.kind = SpanKind::Internal;
+        child.parent_span_id = Some(root.span_id);
+        *event.spans_mut() = vec![root, child];
+        let groups = group_typed_traces(
+            vec![event],
+            &mut crate::sinks::datadog::traces::typed::IssueLog,
+        );
+        let aggregator = Mutex::new(Aggregator::new("test-key".into()));
+        super::compute_typed_apm_stats(None, &aggregator, &groups);
+        let payloads = aggregator.lock().unwrap().flush(true);
+        let stats: Vec<_> = payloads
+            .iter()
+            .flat_map(|payload| &payload.stats)
+            .flat_map(|bucket| &bucket.stats)
+            .collect();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].service, "checkout");
+        assert_eq!(stats[0].name, "request");
+        assert_eq!(stats[0].hits, 1);
+        assert_eq!(stats[0].top_level_hits, 1);
+        assert_eq!(stats[0].duration, 1000);
+        assert_eq!(
+            groups[0].tracers[0].chunks[0].spans[0]
+                .metrics
+                .get("_top_level"),
+            Some(&1.0)
+        );
     }
 
     #[test]

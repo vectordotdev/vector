@@ -8,9 +8,9 @@
 # With coverage: true, cargo-llvm-cov (COVERAGE=true); uploads an lcov artifact named "coverage-unit".
 #
 # When `default` is true (the default), all nextest-based suites run in a
-# single `make test` invocation with the relevant features enabled. When
-# `default` is false, only the explicitly enabled suites run, using a nextest
-# filter expression to select the matching tests.
+# single `make test` invocation with the relevant features enabled, followed by
+# a separate typed Datadog trace test run. When `default` is false, only the
+# explicitly enabled suites run, using a nextest filter expression.
 
 name: Tests
 
@@ -122,13 +122,24 @@ jobs:
         env:
           COVERAGE: ${{ inputs.coverage }}
 
+      - name: Run typed Datadog trace tests
+        if: ${{ inputs.default }}
+        run: |
+          # Preserve the default suite's report before nextest overwrites it.
+          if [[ -f target/nextest/default/junit.xml ]]; then
+            mv target/nextest/default/junit.xml target/nextest/default/junit-default.xml
+          fi
+          make test FEATURES="sinks-datadog_traces,typed-trace,tls-ring" SCOPE="-p vector --lib -E 'test(sinks::datadog::traces::)'"
+        env:
+          COVERAGE: ${{ inputs.coverage }}
+
       - name: Behavior tests
         if: ${{ inputs.behavior }}
         run: make test-behavior
 
       - name: Upload test results to Datadog
         if: ${{ !inputs.coverage && always() }}
-        run: scripts/upload-test-results.sh
+        run: scripts/upload-test-results.sh 'target/nextest/default/junit*.xml'
 
       - name: Download coverage tooling
         if: ${{ inputs.coverage }}
