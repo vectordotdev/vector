@@ -91,7 +91,7 @@ pub struct SematextMetricsConfig {
 
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     acknowledgements: AcknowledgementsConfig,
@@ -205,8 +205,7 @@ impl SematextMetricsService {
         let ValidatedSematextMetrics { uri, batch, .. } = validated;
         let request = config.request.into_settings();
         let http_service =
-            HttpService::new(client, SematextMetricsRequestBuilder { uri: uri.clone() })
-                .with_response_decompression();
+            HttpService::new(client, SematextMetricsRequestBuilder { uri: uri.clone() });
         let sematext_service = SematextMetricsService {
             config,
             inner: http_service,

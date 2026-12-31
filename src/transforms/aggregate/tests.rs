@@ -36,7 +36,7 @@ fn generate_config() {
 fn rejects_zero_interval_ms() {
     let result = Aggregate::new(&event_time_config(0, AggregationMode::Auto));
 
-    let err = result.expect_err("zero interval_ms must not be accepted");
+    let err = result.err().expect("zero interval_ms must not be accepted");
     assert!(
         err.to_string().contains("interval_ms"),
         "error should mention interval_ms",
@@ -65,7 +65,9 @@ fn validates_millisecond_fields_fit_i64() {
     ];
 
     for (config, field) in invalid_configs {
-        let error = Aggregate::new(&config).expect_err("u64::MAX must not be accepted");
+        let error = Aggregate::new(&config)
+            .err()
+            .expect("u64::MAX must not be accepted");
         assert!(
             error.to_string().contains(field),
             "error should mention {field}, got: {error}"
@@ -123,7 +125,6 @@ fn flush_final(agg: &mut Aggregate) -> Vec<Event> {
     out
 }
 
-#[expect(clippy::float_cmp, reason = "Fixture values are exact.")]
 fn assert_counter(event: &Event, expected: f64) {
     match event.as_metric().value() {
         MetricValue::Counter { value } => assert_eq!(*value, expected),
@@ -131,7 +132,6 @@ fn assert_counter(event: &Event, expected: f64) {
     }
 }
 
-#[expect(clippy::float_cmp, reason = "Fixture values are exact.")]
 fn assert_gauge(event: &Event, expected: f64) {
     match event.as_metric().value() {
         MetricValue::Gauge { value } => assert_eq!(*value, expected),
@@ -1257,7 +1257,7 @@ fn event_time_late_events_forward_passes_through_unchanged() {
     assert_eq!(late, out);
     assert!(agg.event_time_buckets.is_empty());
     assert_eq!(agg.watermark, watermark);
-    assert!(flush_final(&mut agg).is_empty());
+    assert_eq!(flush_final(&mut agg), [] as [vector_lib::event::Event; 0]);
 }
 
 /// With `late_events.metric_types` set, a late event is forwarded only if its
@@ -1488,7 +1488,9 @@ fn event_time_block_parses_documented_literals() {
     "#,
     )
     .unwrap();
-    let err = Aggregate::new(&cfg).expect_err("`metric_types` requires the `forward` strategy");
+    let err = Aggregate::new(&cfg)
+        .err()
+        .expect("`metric_types` requires the `forward` strategy");
     assert!(err.to_string().contains("metric_types"), "{err}");
 }
 
@@ -1761,7 +1763,7 @@ fn event_time_passthrough_skips_timestamp_gating_and_watermark_updates() {
 
     let mut out = vec![];
     agg.flush_into(&mut out);
-    assert!(out.is_empty());
+    assert_eq!(out, [] as [vector_lib::event::Event; 0]);
     assert!(agg.watermark.is_none());
 
     agg.record(make_metric_with_timestamp(

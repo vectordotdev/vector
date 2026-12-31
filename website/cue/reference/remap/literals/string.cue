@@ -1,7 +1,7 @@
 package metadata
 
 remap: literals: string: {
-	title:       "String"
+	title: "String"
 	description: """
 		A _string_ literal is a [UTF-8–encoded](\(urls.utf8)) string. String literals can be raw or interpreted.
 

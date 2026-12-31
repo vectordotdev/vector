@@ -27,6 +27,8 @@ pub mod eventstoredb_metrics;
 pub mod exec;
 #[cfg(feature = "sources-file")]
 pub mod file;
+#[cfg(all(unix, feature = "sources-file_descriptor"))]
+pub mod file_descriptor;
 #[cfg(any(
     feature = "sources-stdin",
     all(unix, feature = "sources-file_descriptor")
@@ -52,6 +54,8 @@ pub mod internal_metrics;
 pub mod journald;
 #[cfg(feature = "sources-kafka")]
 pub mod kafka;
+#[cfg(feature = "sources-kubernetes_events")]
+pub mod kubernetes_events;
 #[cfg(feature = "sources-kubernetes_logs")]
 pub mod kubernetes_logs;
 #[cfg(feature = "sources-logstash")]
@@ -88,6 +92,8 @@ pub mod splunk_hec;
 pub mod static_metrics;
 #[cfg(feature = "sources-statsd")]
 pub mod statsd;
+#[cfg(feature = "sources-stdin")]
+pub mod stdin;
 #[cfg(feature = "sources-syslog")]
 pub mod syslog;
 #[cfg(feature = "sources-vector")]

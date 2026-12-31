@@ -3,6 +3,9 @@
 set -eux
 set -o pipefail
 
+# shellcheck source=scripts/environment/download.sh
+source "$(dirname "${BASH_SOURCE[0]}")/download.sh"
+
 BINSTALL_VERSION="v1.14.1"
 BINSTALL_SHA256SUM_X86_64_LINUX="e1d1231720e6ed497a4b0f8881b08f5df9ce1a938fb3ae6f2444e95eb601fe99"
 BINSTALL_SHA256SUM_AARCH64_LINUX="17d69bcc07a0e38c912e7f596ed71b1f5f59dc8980da59890c5bc86c07e8506a"
@@ -14,14 +17,12 @@ pushd "$(mktemp -d)"
 
 base_url="https://github.com/cargo-bins/cargo-binstall/releases/download/${BINSTALL_VERSION}/cargo-binstall"
 
-download() {
-  curl --retry 3 --proto '=https' --tlsv1.2 -fsSL "$@"
-}
-
 os="$(uname -s)"
 machine="$(uname -m)"
+sha256_check=(sha256sum --check)
 
 if [ "$os" = "Darwin" ]; then
+  sha256_check=(shasum -a 256 -c)
   if [ "$machine" = "arm64" ]; then
     url="${base_url}-aarch64-apple-darwin.zip"
     download_sha256sum="${BINSTALL_SHA256SUM_AARCH64_DARWIN}"
@@ -31,7 +32,7 @@ if [ "$os" = "Darwin" ]; then
     exit 1
   fi
 
-  download -o output.zip "$url"
+  download_with_retry "$url" output.zip --retry 3 --proto '=https' --tlsv1.2
 elif [ "$os" = "Linux" ]; then
   if [ "$machine" = "armv7l" ]; then
     target="armv7-unknown-linux-musleabihf"
@@ -50,7 +51,7 @@ elif [ "$os" = "Linux" ]; then
 
   url="${base_url}-${target}.tgz"
 
-  download -o output.tgz "$url"
+  download_with_retry "$url" output.tgz --retry 3 --proto '=https' --tlsv1.2
 elif [[ "$os" == MINGW64_NT-* ]]; then
   if [ "$machine" = "x86_64" ]; then
     target="${machine}-pc-windows-msvc"
@@ -62,17 +63,17 @@ elif [[ "$os" == MINGW64_NT-* ]]; then
   fi
 
   url="${base_url}-${target}.zip"
-  download -o output.zip "$url"
+  download_with_retry "$url" output.zip --retry 3 --proto '=https' --tlsv1.2
 else
     echo "Unsupported OS ${os}"
     popd
     exit 1
 fi
 
-echo "${download_sha256sum} $(echo output.*)" | sha256sum --check
+printf '%s  %s\n' "${download_sha256sum}" "$(echo output.*)" | "${sha256_check[@]}"
 
 case "$(echo output.*)" in
-    *.zip) unzip output.* ;;
+    *.zip) extract_zip output.zip . ;;
     *.tgz) tar -xvzf output.* ;;
     *) >&2 echo "output.* not found"; exit 1 ;;
 esac

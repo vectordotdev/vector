@@ -4,11 +4,11 @@ components: sources: nginx_metrics: {
 	title: "Nginx Metrics"
 
 	classes: {
-		delivery: "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["daemon", "sidecar"]
-		development:   "stable"
-		egress_method: "batch"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "batch"
+		stateful:         false
 	}
 
 	features: {
@@ -26,7 +26,7 @@ components: sources: nginx_metrics: {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "optional"
+						ssl:       "optional"
 					}
 				}
 			}
@@ -52,7 +52,7 @@ components: sources: nginx_metrics: {
 	how_it_works: {
 		mod_status: {
 			title: "Module `ngx_http_stub_status_module`"
-			body:  """
+			body: """
 				The [ngx_http_stub_status_module](\(urls.nginx_stub_status_module))
 				module provides access to basic status information. Basic status
 				information is a simple web page with text data.
@@ -66,12 +66,12 @@ components: sources: nginx_metrics: {
 			endpoint: {
 				description: "Nginx endpoint."
 				required:    true
-				examples: ["http://localhost:8000/basic_status"]
+				examples:    ["http://localhost:8000/basic_status"]
 			}
 			host: {
 				description: "The hostname of the Nginx server."
 				required:    true
-				examples: [_values.local_host]
+				examples:    [_values.local_host]
 			}
 		}
 

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     hash::{BuildHasherDefault, Hash},
     num::NonZeroUsize,
     pin::Pin,
@@ -12,7 +12,11 @@ use pin_project::pin_project;
 use tokio_util::time::{DelayQueue, delay_queue::Key};
 use twox_hash::XxHash64;
 use vector_common::byte_size_of::ByteSizeOf;
-use vector_core::{partition::Partitioner, time::KeyedTimer};
+use vector_core::{
+    event::Finalizable,
+    partition::{PartitionDecision, Partitioner},
+    time::KeyedTimer,
+};
 
 use crate::batcher::{
     BatchConfig,
@@ -199,7 +203,7 @@ where
     /// The store of 'closed' batches. When this is not empty it will be
     /// preferentially flushed prior to consuming any new items from the
     /// underlying stream.
-    closed_batches: Vec<(Prt::Key, B)>,
+    closed_batches: VecDeque<(Prt::Key, B)>,
     /// The queue of pending batch expirations
     timer: KT,
     /// The partitioner for this `Batcher`
@@ -214,7 +218,6 @@ where
     St: Stream<Item = Prt::Item>,
     Prt: Partitioner + Unpin,
     Prt::Key: Eq + Hash + Clone,
-    Prt::Item: ByteSizeOf,
     C: BatchConfig<Prt::Item>,
     F: Fn(&Prt::Key) -> C + Send,
 {
@@ -222,7 +225,7 @@ where
         Self {
             state: settings,
             batches: HashMap::default(),
-            closed_batches: Vec::default(),
+            closed_batches: VecDeque::default(),
             timer: ExpirationQueue::new(timeout),
             partitioner,
             stream: stream.fuse(),
@@ -236,7 +239,6 @@ where
     St: Stream<Item = Prt::Item>,
     Prt: Partitioner + Unpin,
     Prt::Key: Eq + Hash + Clone,
-    Prt::Item: ByteSizeOf,
     C: BatchConfig<Prt::Item, Batch = B>,
     F: Fn(&Prt::Key) -> C + Send,
 {
@@ -244,7 +246,7 @@ where
         Self {
             state: settings,
             batches: HashMap::default(),
-            closed_batches: Vec::default(),
+            closed_batches: VecDeque::default(),
             timer,
             partitioner,
             stream: stream.fuse(),
@@ -257,22 +259,37 @@ where
     St: Stream<Item = Prt::Item>,
     Prt: Partitioner + Unpin,
     Prt::Key: Eq + Hash + Clone,
-    Prt::Item: ByteSizeOf,
+    Prt::Item: Finalizable,
     KT: KeyedTimer<Prt::Key>,
     C: BatchConfig<Prt::Item, Batch = B>,
     F: Fn(&Prt::Key) -> C + Send,
 {
-    type Item = (Prt::Key, B);
+    type Item = Result<(Prt::Key, B), Prt::Error>;
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.stream.size_hint()
+        let upper = self
+            .stream
+            .size_hint()
+            .1
+            .and_then(|remaining| remaining.checked_add(self.batches.len()))
+            .and_then(|remaining| remaining.checked_add(self.closed_batches.len()));
+        (0, upper)
     }
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut this = self.project();
+        // Check the timers each time a batch completes, so a hot key can't keep a quiet key's batch
+        // from ever expiring.
+        if let Poll::Ready(Some(item_key)) = this.timer.poll_expired(cx) {
+            let mut batch = this
+                .batches
+                .remove(&item_key)
+                .expect("batch should exist if it is set to expire");
+            return Poll::Ready(Some(Ok((item_key, batch.take_batch()))));
+        }
         loop {
-            if !this.closed_batches.is_empty() {
-                return Poll::Ready(this.closed_batches.pop());
+            if let Some(batch) = this.closed_batches.pop_front() {
+                return Poll::Ready(Some(Ok(batch)));
             }
             match this.stream.as_mut().poll_next(cx) {
                 Poll::Pending => match this.timer.poll_expired(cx) {
@@ -284,7 +301,8 @@ where
                             .batches
                             .remove(&item_key)
                             .expect("batch should exist if it is set to expire");
-                        this.closed_batches.push((item_key, batch.take_batch()));
+                        this.closed_batches
+                            .push_back((item_key, batch.take_batch()));
                     }
                 },
                 Poll::Ready(None) => {
@@ -304,8 +322,23 @@ where
                     }
                     return Poll::Ready(None);
                 }
-                Poll::Ready(Some(item)) => {
-                    let item_key = this.partitioner.partition(&item);
+                Poll::Ready(Some(mut item)) => {
+                    let item_key = match this.partitioner.partition(&item) {
+                        Ok(PartitionDecision::Route(key)) => key,
+                        Ok(PartitionDecision::Discard) => {
+                            // Discarding a ready input may produce no output indefinitely.
+                            if let Poll::Ready(budget) = tokio::task::coop::poll_proceed(cx) {
+                                budget.made_progress();
+                                continue;
+                            }
+                            return Poll::Pending;
+                        }
+                        Err(error) => {
+                            return Poll::Ready(Some(Err(
+                                error.record_failure(&item.take_finalizers())
+                            )));
+                        }
+                    };
 
                     // Get the batch for this partition, or create a new one.
                     let batch = if let Some(batch) = this.batches.get_mut(&item_key) {
@@ -325,7 +358,7 @@ where
                         // the batch into `closed_batches` to be push out of this stream on the
                         // next iteration.
                         this.closed_batches
-                            .push((item_key.clone(), batch.take_batch()));
+                            .push_back((item_key.clone(), batch.take_batch()));
 
                         // The batch for this partition key was set to
                         // expire, but now it's overflowed and must be
@@ -339,7 +372,7 @@ where
                         // If the insertion means the batch is now full, we clear out the batch and
                         // remove it from the list.
                         this.closed_batches
-                            .push((item_key.clone(), batch.take_batch()));
+                            .push_back((item_key.clone(), batch.take_batch()));
                         this.batches.remove(&item_key);
                         this.timer.remove(&item_key);
                     }
@@ -354,17 +387,25 @@ where
 mod test {
     use std::{
         collections::{HashMap, HashSet},
+        convert::Infallible,
+        io,
         num::{NonZeroU8, NonZeroUsize},
         pin::Pin,
         task::{Context, Poll},
         time::Duration,
     };
 
-    use futures::{Stream, stream};
+    use futures::{Stream, StreamExt, stream};
     use pin_project::pin_project;
     use proptest::prelude::*;
     use tokio::time::advance;
-    use vector_core::{partition::Partitioner, time::KeyedTimer};
+    use vector_common::byte_size_of::ByteSizeOf;
+    use vector_core::{
+        event::{BatchNotifier, BatchStatus, Event, EventFinalizers, Finalizable, LogEvent, Value},
+        partition::{PartitionDecision, Partitioner},
+        sink::PreparationError,
+        time::KeyedTimer,
+    };
 
     use crate::{
         BatcherSettings,
@@ -410,7 +451,7 @@ mod test {
                 Some(Poll::Pending) => unreachable!(),
                 None | Some(Poll::Ready(None)) => Poll::Ready(None),
                 Some(Poll::Ready(Some(k))) => {
-                    if self.valid_keys.contains(&k) {
+                    if self.valid_keys.remove(&k) {
                         Poll::Ready(Some(k))
                     } else {
                         Poll::Ready(None)
@@ -447,15 +488,53 @@ mod test {
         key_space: NonZeroU8,
     }
 
+    #[derive(Clone, Debug)]
+    struct TestItem {
+        value: u64,
+        allocated_bytes: usize,
+    }
+
+    impl TestItem {
+        const fn new(value: u64) -> Self {
+            Self {
+                value,
+                allocated_bytes: 0,
+            }
+        }
+    }
+
+    impl ByteSizeOf for TestItem {
+        fn allocated_bytes(&self) -> usize {
+            self.allocated_bytes
+        }
+    }
+
+    impl Finalizable for TestItem {
+        fn take_finalizers(&mut self) -> EventFinalizers {
+            EventFinalizers::default()
+        }
+    }
+
     impl Partitioner for TestPartitioner {
-        type Item = u64;
+        type Item = TestItem;
         type Key = u8;
+        type Error = Infallible;
 
         #[allow(clippy::cast_possible_truncation)]
-        fn partition(&self, item: &Self::Item) -> Self::Key {
-            let key = *item % u64::from(self.key_space.get());
-            key as Self::Key
+        fn partition(
+            &self,
+            item: &Self::Item,
+        ) -> Result<PartitionDecision<Self::Key>, PreparationError<Self::Error>> {
+            let key = item.value % u64::from(self.key_space.get());
+            Ok(PartitionDecision::Route(key as Self::Key))
         }
+    }
+
+    fn arb_test_item() -> impl Strategy<Value = TestItem> {
+        (any::<u64>(), 0..128usize).prop_map(|(value, allocated_bytes)| TestItem {
+            value,
+            allocated_bytes,
+        })
     }
 
     fn arb_partitioner() -> impl Strategy<Value = TestPartitioner> {
@@ -466,27 +545,24 @@ mod test {
 
     proptest! {
         #[test]
-        fn size_hint_eq(stream: Vec<u64>,
+        fn initial_size_hint(stream: Vec<u64>,
                         item_limit in 1..u16::MAX,
                         allocation_limit in 8..128,
                         partitioner in arb_partitioner(),
                         timer in arb_timer()) {
-            // Asserts that the size hint of the batcher stream is the same as
-            // that of the internal stream. In the future we may want to produce
-            // a tighter bound -- since batching will reduce some streams -- but
-            // this is the worst case where every incoming item maps to a unique
-            // key.
-            let mut stream = stream::iter(stream.into_iter());
+            // The input length bounds the number of outputs before batching starts.
+            // Batching and intentional discards can reduce that count.
+            let mut stream = stream::iter(stream.into_iter().map(TestItem::new));
             let stream_size_hint = stream.size_hint();
             let item_limit = NonZeroUsize::new(item_limit as usize).unwrap();
             let allocation_limit = NonZeroUsize::new(allocation_limit as usize).unwrap();
             let batch_settings = BatcherSettings::new(Duration::from_secs(1), allocation_limit, item_limit);
 
             let batcher = PartitionedBatcher::with_timer(&mut stream, partitioner, timer,
-                                              move |_: &u8| batch_settings.as_byte_size_config::<u64>());
+                                              move |_: &u8| batch_settings.as_byte_size_config::<TestItem>());
             let batcher_size_hint = batcher.size_hint();
 
-            assert_eq!(stream_size_hint, batcher_size_hint);
+            assert_eq!(batcher_size_hint, (0, stream_size_hint.1));
         }
     }
 
@@ -502,12 +578,12 @@ mod test {
             let noop_waker = futures::task::noop_waker();
             let mut cx = Context::from_waker(&noop_waker);
 
-            let mut stream = stream::iter(stream.into_iter());
+            let mut stream = stream::iter(stream.into_iter().map(TestItem::new));
             let item_limit = NonZeroUsize::new(item_limit as usize).unwrap();
             let allocation_limit = NonZeroUsize::new(allocation_limit as usize).unwrap();
             let batch_settings = BatcherSettings::new(Duration::from_secs(1), allocation_limit, item_limit);
             let mut batcher = PartitionedBatcher::with_timer(&mut stream, partitioner,
-                                                  timer, move |_: &u8| batch_settings.as_byte_size_config::<u64>());
+                                                  timer, move |_: &u8| batch_settings.as_byte_size_config::<TestItem>());
             let mut batcher = Pin::new(&mut batcher);
 
             loop {
@@ -516,7 +592,8 @@ mod test {
                     Poll::Ready(None) => {
                         break;
                     }
-                    Poll::Ready(Some((_, batch))) => {
+                    Poll::Ready(Some(Err(error))) => match error {},
+                    Poll::Ready(Some(Ok((_, batch)))) => {
                         debug_assert!(
                             batch.len() <= item_limit.get(),
                             "{} < {}",
@@ -535,14 +612,16 @@ mod test {
     /// of the items in reverse. This allows for efficient popping to compare
     /// ordering of receipt.
     fn separate_partitions(
-        stream: Vec<u64>,
+        stream: &[TestItem],
         partitioner: &TestPartitioner,
     ) -> HashMap<u8, Vec<u64>> {
         let mut map = stream
-            .into_iter()
+            .iter()
             .map(|item| {
-                let key = partitioner.partition(&item);
-                (key, item)
+                let PartitionDecision::Route(key) = partitioner.partition(item).unwrap() else {
+                    unreachable!("the test partitioner always routes")
+                };
+                (key, item.value)
             })
             .fold(
                 HashMap::default(),
@@ -560,25 +639,24 @@ mod test {
 
     proptest! {
         #[test]
-        fn batch_does_not_reorder(stream: Vec<u64>,
+        fn batch_does_not_reorder(stream in proptest::collection::vec(arb_test_item(), 0..100),
                                   item_limit in 1..u16::MAX,
                                   allocation_limit in 8..128,
                                   partitioner in arb_partitioner(),
                                   timer in arb_timer()) {
-            // Asserts that for every received batch received the elements in
-            // the batch are not reordered within a batch. No claim is made on
-            // when batches themselves will issue, batch sizes etc.
+            // Verifies that each partition's items keep their input order across all emitted
+            // batches, including when an overflowing item immediately fills the next batch.
             let noop_waker = futures::task::noop_waker();
             let mut cx = Context::from_waker(&noop_waker);
 
-            let mut partitions = separate_partitions(stream.clone(), &partitioner);
+            let mut partitions = separate_partitions(&stream, &partitioner);
 
-            let mut stream = stream::iter(stream.into_iter());
+            let mut stream = stream::iter(stream);
             let item_limit = NonZeroUsize::new(item_limit as usize).unwrap();
             let allocation_limit = NonZeroUsize::new(allocation_limit as usize).unwrap();
             let batch_settings = BatcherSettings::new(Duration::from_secs(1), allocation_limit, item_limit);
             let mut batcher = PartitionedBatcher::with_timer(&mut stream, partitioner,
-                                                  timer, move |_: &u8| batch_settings.as_byte_size_config::<u64>());
+                                                  timer, move |_: &u8| batch_settings.as_byte_size_config::<TestItem>());
             let mut batcher = Pin::new(&mut batcher);
 
             loop {
@@ -587,19 +665,20 @@ mod test {
                     Poll::Ready(None) => {
                         break;
                     }
-                    Poll::Ready(Some((key, actual_batch))) => {
+                    Poll::Ready(Some(Err(error))) => match error {},
+                    Poll::Ready(Some(Ok((key, actual_batch)))) => {
                         let expected_partition = partitions
                             .get_mut(&key)
                             .expect("impossible situation");
 
                         for item in actual_batch {
-                            assert_eq!(item, expected_partition.pop().unwrap());
+                            assert_eq!(item.value, expected_partition.pop().unwrap());
                         }
                     }
                 }
             }
             for v in partitions.values() {
-                assert!(v.is_empty());
+                assert_eq!(v.as_slice(), &[] as &[u64]);
             }
         }
     }
@@ -617,12 +696,12 @@ mod test {
             let mut cx = Context::from_waker(&noop_waker);
 
             let total_items = stream.len();
-            let mut stream = stream::iter(stream.into_iter());
+            let mut stream = stream::iter(stream.into_iter().map(TestItem::new));
             let item_limit = NonZeroUsize::new(item_limit as usize).unwrap();
             let allocation_limit = NonZeroUsize::new(allocation_limit as usize).unwrap();
             let batch_settings = BatcherSettings::new(Duration::from_secs(1), allocation_limit, item_limit);
             let mut batcher = PartitionedBatcher::with_timer(&mut stream, partitioner,
-                                                  timer, move |_: &u8| batch_settings.as_byte_size_config::<u64>());
+                                                  timer, move |_: &u8| batch_settings.as_byte_size_config::<TestItem>());
             let mut batcher = Pin::new(&mut batcher);
 
             let mut observed_items = 0;
@@ -635,13 +714,113 @@ mod test {
                         assert_eq!(observed_items, total_items);
                         break;
                     }
-                    Poll::Ready(Some((_, batch))) => {
+                    Poll::Ready(Some(Err(error))) => match error {},
+                    Poll::Ready(Some(Ok((_, batch)))) => {
                         observed_items += batch.len();
                         assert!(observed_items <= total_items);
                     }
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn signals_partition_failures_and_continues_routing() {
+        struct EventPartitioner;
+
+        impl Partitioner for EventPartitioner {
+            type Item = Event;
+            type Key = Option<usize>;
+            type Error = io::Error;
+
+            fn partition(
+                &self,
+                event: &Event,
+            ) -> Result<PartitionDecision<Self::Key>, PreparationError<Self::Error>> {
+                match event.as_log().value().to_string_lossy().as_ref() {
+                    "reject" => Err(PreparationError::Permanent(io::Error::other("rejected"))),
+                    "retry" => Err(PreparationError::Transient(io::Error::other("transient"))),
+                    "discard" => Ok(PartitionDecision::Discard),
+                    _ => Ok(PartitionDecision::Route(None)),
+                }
+            }
+        }
+
+        let event = |message| {
+            let (notifier, receiver) = BatchNotifier::new_with_receiver();
+            (
+                Event::Log(LogEvent::from(Value::from(message)).with_batch_notifier(&notifier)),
+                receiver,
+            )
+        };
+        let (rejected, rejected_status) = event("reject");
+        let (transient, transient_status) = event("retry");
+        let (discarded, discarded_status) = event("discard");
+        let (routed, mut routed_status) = event("route");
+        let settings = BatcherSettings {
+            timeout: Duration::from_secs(1),
+            size_limit: usize::MAX,
+            item_limit: 16,
+        };
+        let input = stream::iter([rejected, transient, discarded, routed]);
+        let mut batches =
+            PartitionedBatcher::new(input, EventPartitioner, settings.timeout, |_| {
+                settings.as_byte_size_config()
+            });
+
+        assert_eq!(
+            batches.next().await.unwrap().unwrap_err().to_string(),
+            "rejected"
+        );
+        assert_eq!(rejected_status.await, BatchStatus::Rejected);
+        assert_eq!(
+            batches.next().await.unwrap().unwrap_err().to_string(),
+            "transient"
+        );
+        assert_eq!(transient_status.await, BatchStatus::Errored);
+        let (key, events) = batches.next().await.unwrap().unwrap();
+        assert_eq!(key, None);
+        assert_eq!(events.len(), 1);
+        assert_eq!(discarded_status.await, BatchStatus::Delivered);
+        assert_eq!(
+            routed_status.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+        drop(events);
+        assert_eq!(routed_status.await, BatchStatus::Delivered);
+        assert!(batches.next().await.is_none());
+    }
+
+    /// Under sustained input the stream never returns `Pending`: a partition that gets few items
+    /// must still have its batch flushed once it expires.
+    #[tokio::test(start_paused = true)]
+    async fn expires_batches_while_input_stays_ready() {
+        let timeout = Duration::from_secs(1);
+        let settings = BatcherSettings::new(
+            timeout,
+            NonZeroUsize::new(usize::MAX).unwrap(),
+            NonZeroUsize::new(100).unwrap(),
+        );
+        // One item for the cold key 1, then items for the hot key 0, all always ready.
+        let input = stream::iter(
+            std::iter::once(1)
+                .chain(std::iter::repeat(0))
+                .map(TestItem::new),
+        );
+        let partitioner = TestPartitioner {
+            key_space: NonZeroU8::new(2).unwrap(),
+        };
+        let mut batcher = PartitionedBatcher::new(input, partitioner, timeout, move |_: &u8| {
+            settings.as_byte_size_config()
+        });
+
+        let (key, batch) = batcher.next().await.unwrap().unwrap();
+        assert_eq!((key, batch.len()), (0, 100));
+
+        // The cold batch comes out once expired, before any more hot batches.
+        advance(timeout).await;
+        let (key, batch) = batcher.next().await.unwrap().unwrap();
+        assert_eq!((key, batch.len()), (1, 1));
     }
 
     #[tokio::test(start_paused = true)]

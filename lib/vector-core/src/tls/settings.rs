@@ -4,21 +4,25 @@ use std::{
     fs::File,
     io::Read,
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 use super::{
-    AddCertToStoreSnafu, AddExtraChainCertSnafu, CaStackPushSnafu, EncodeAlpnProtocolsSnafu,
-    FileOpenFailedSnafu, FileReadFailedSnafu, MaybeTls, NewCaStackSnafu, NewStoreBuilderSnafu,
-    ParsePkcs12Snafu, PrivateKeyParseSnafu, Result, SetAlpnProtocolsSnafu, SetCertificateSnafu,
-    SetPrivateKeySnafu, SetVerifyCertSnafu, TlsError, X509ParseSnafu,
+    AddCertToStoreSnafu, AddExtraChainCertSnafu, CaStackPushSnafu, ClientCertVerifier,
+    EncodeAlpnProtocolsSnafu, FileOpenFailedSnafu, FileReadFailedSnafu, MaybeTls, NewCaStackSnafu,
+    NewStoreBuilderSnafu, ParsePkcs12Snafu, PrivateKeyParseSnafu, Result, SetAlpnProtocolsSnafu,
+    SetCertificateSnafu, SetPrivateKeySnafu, SetSessionIdContextSnafu, SetVerifyCertSnafu,
+    SslBuildSnafu, TlsError, X509ParseSnafu, client_cert_verifier::verify_client_cert,
 };
 use cfg_if::cfg_if;
 use lookup::lookup_v2::OptionalValuePath;
 use openssl::{
     pkcs12::Pkcs12,
     pkey::{PKey, Private},
-    ssl::{AlpnError, ConnectConfiguration, SslContextBuilder, SslVerifyMode, select_next_proto},
+    ssl::{
+        AlpnError, ConnectConfiguration, SslContextBuilder, SslOptions, SslSessionCacheMode,
+        SslVerifyMode, select_next_proto,
+    },
     stack::Stack,
     x509::{X509, store::X509StoreBuilder, verify::X509CheckFlags},
 };
@@ -179,14 +183,40 @@ pub struct TlsSettings {
     pub(super) identity: Option<IdentityStore>,
     alpn_protocols: Option<Vec<u8>>,
     server_name: Option<String>,
+    pub(super) client_cert_verifier: Option<Arc<dyn ClientCertVerifier>>,
 }
 
 /// Identity store in PEM format
 #[derive(Clone)]
-pub(super) struct IdentityStore {
+pub struct IdentityStore {
     cert: X509,
     key: PKey<Private>,
     ca: Option<Vec<X509>>,
+}
+
+impl IdentityStore {
+    /// Serializes identity (leaf cert, private key, and optional intermediate chain)
+    /// into a DER-encoded PKCS#12 archive in memory.
+    pub fn to_pkcs12(
+        &self,
+        password: &str,
+    ) -> std::result::Result<Vec<u8>, openssl::error::ErrorStack> {
+        let mut builder = Pkcs12::builder();
+        builder.cert(&self.cert);
+        builder.pkey(&self.key);
+
+        if let Some(ca_chain) = &self.ca {
+            let mut stack = Stack::new()?;
+            for ca in ca_chain {
+                stack.push(ca.clone())?;
+            }
+            builder.ca(stack);
+        }
+
+        let p12 = builder.build2(password)?;
+        let der = p12.to_der()?;
+        Ok(der)
+    }
 }
 
 impl TlsSettings {
@@ -232,7 +262,21 @@ impl TlsSettings {
             identity: options.load_identity()?,
             alpn_protocols: options.parse_alpn_protocols()?,
             server_name: options.server_name.clone(),
+            client_cert_verifier: None,
         })
+    }
+
+    /// Authorize TLS clients with `verifier`, on top of chain validation. Server only.
+    ///
+    /// Requires a client certificate regardless of `verify_certificate`, disables session
+    /// resumption, and requires a CA file without system roots.
+    ///
+    /// [`TlsAcceptorReloader::reload`](super::TlsAcceptorReloader::reload) keeps the current
+    /// verifier when the new settings have none.
+    #[must_use]
+    pub fn with_client_cert_verifier(mut self, verifier: Arc<dyn ClientCertVerifier>) -> Self {
+        self.client_cert_verifier = Some(verifier);
+        self
     }
 
     /// The configured SNI server name override, if any.
@@ -293,11 +337,44 @@ impl TlsSettings {
         context: &mut SslContextBuilder,
         for_server: bool,
     ) -> Result<()> {
-        context.set_verify(if self.verify_certificate {
-            SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT
-        } else {
-            SslVerifyMode::NONE
-        });
+        match &self.client_cert_verifier {
+            Some(verifier) if for_server => {
+                // Without a CA, client chains would be checked against the system roots, which
+                // accept any publicly issued certificate, or against an empty store, which rejects
+                // every client.
+                if self.authorities.is_empty() {
+                    return Err(TlsError::ClientCertVerifierWithoutCa);
+                }
+                if self.include_system_roots {
+                    return Err(TlsError::ClientCertVerifierWithSystemRoots);
+                }
+                let verifier = Arc::clone(verifier);
+                context.set_verify_callback(
+                    SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT,
+                    move |preverified, store_context| {
+                        verify_client_cert(verifier.as_ref(), preverified, store_context)
+                    },
+                );
+                // A resumed session skips certificate verification, so the verifier would not run.
+                context.set_session_cache_mode(SslSessionCacheMode::OFF);
+                context.set_options(SslOptions::NO_TICKET);
+                // Only matters if the acceptor ever enables TLS 1.3.
+                context.set_num_tickets(0).context(SslBuildSnafu)?;
+            }
+            _ => context.set_verify(if self.verify_certificate {
+                SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT
+            } else {
+                SslVerifyMode::NONE
+            }),
+        }
+        if for_server {
+            // When it requests client certificates, OpenSSL fails the handshake of any client
+            // resuming a session unless a session id context is set. Each context has its own
+            // session cache and ticket keys, so a constant is enough.
+            context
+                .set_session_id_context(b"vector")
+                .context(SetSessionIdContextSnafu)?;
+        }
         if let Some(identity) = &self.identity {
             context
                 .set_certificate(&identity.cert)
@@ -450,7 +527,7 @@ fn intern_alpn_protocols(protocols: &[u8]) -> &'static [u8] {
 }
 
 impl TlsConfig {
-    fn load_authorities(&self) -> Result<Vec<X509>> {
+    pub fn load_authorities(&self) -> Result<Vec<X509>> {
         match &self.ca_file {
             None => Ok(vec![]),
             Some(filename) => {
@@ -469,7 +546,7 @@ impl TlsConfig {
         }
     }
 
-    fn load_identity(&self) -> Result<Option<IdentityStore>> {
+    pub fn load_identity(&self) -> Result<Option<IdentityStore>> {
         match (&self.crt_file, &self.key_file) {
             (None, Some(_)) => Err(TlsError::MissingCrtKeyFile),
             (None, None) => Ok(None),
@@ -477,7 +554,18 @@ impl TlsConfig {
                 let (data, filename) = open_read(filename, "certificate")?;
                 der_or_pem(
                     data,
-                    |der| self.parse_pkcs12_identity(&der),
+                    |der| match X509::from_der(&der) {
+                        Ok(cert) => {
+                            let key_file = self.key_file.as_ref().ok_or(TlsError::MissingKey)?;
+                            let key = load_key(key_file.as_path(), self.key_pass.as_ref())?;
+                            Ok(Some(IdentityStore {
+                                cert,
+                                key,
+                                ca: None,
+                            }))
+                        }
+                        Err(_) => self.parse_pkcs12_identity(&der),
+                    },
                     |pem| self.parse_pem_identity(&pem, &filename),
                 )
             }
@@ -629,6 +717,10 @@ impl fmt::Debug for TlsSettings {
         f.debug_struct("TlsSettings")
             .field("verify_certificate", &self.verify_certificate)
             .field("verify_hostname", &self.verify_hostname)
+            .field(
+                "has_client_cert_verifier",
+                &self.client_cert_verifier.is_some(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -773,6 +865,73 @@ mod test {
     }
 
     #[test]
+    fn from_options_der() {
+        let cert = X509::from_pem(TEST_PEM_CRT_BYTES).unwrap();
+        let key = PKey::private_key_from_pem(TEST_PEM_KEY_BYTES).unwrap();
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let crt_file = dir.join("client.der");
+        let key_file = dir.join("key.der");
+        std::fs::write(&crt_file, cert.to_der().unwrap()).unwrap();
+        let mut options = TlsConfig {
+            crt_file: Some(crt_file),
+            key_file: Some(key_file),
+            ..Default::default()
+        };
+        let encrypted_key = key
+            .private_key_to_pkcs8_passphrase(openssl::symm::Cipher::aes_256_cbc(), b"test password")
+            .unwrap();
+        for (key_bytes, key_pass) in [
+            (key.private_key_to_der().unwrap(), None),
+            (key.private_key_to_pem_pkcs8().unwrap(), None),
+            (encrypted_key, Some("test password".to_owned())),
+        ] {
+            std::fs::write(options.key_file.as_ref().unwrap(), key_bytes).unwrap();
+            options.key_pass = key_pass;
+            let settings =
+                TlsSettings::from_options(Some(&options)).expect("Failed to load DER certificate");
+            let (cert_pem, key_pem) = settings.identity_pem().expect("Missing PEM identity");
+            assert_eq!(
+                X509::from_pem(&cert_pem).unwrap().to_der().unwrap(),
+                cert.to_der().unwrap()
+            );
+            assert!(
+                PKey::private_key_from_pem(&key_pem)
+                    .unwrap()
+                    .public_eq(&key)
+            );
+            let identity = settings.identity.unwrap();
+            assert_eq!(identity.cert.to_der().unwrap(), cert.to_der().unwrap());
+            assert!(identity.key.public_eq(&key));
+            assert!(identity.ca.is_none());
+        }
+        options.key_pass = None;
+        std::fs::write(options.key_file.as_ref().unwrap(), b"invalid key").unwrap();
+        assert!(matches!(
+            TlsSettings::from_options(Some(&options)),
+            Err(TlsError::PrivateKeyParseError { .. })
+        ));
+        std::fs::remove_file(options.crt_file.as_ref().unwrap()).unwrap();
+        std::fs::remove_file(options.key_file.as_ref().unwrap()).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn der_identity_requires_key() {
+        let cert = X509::from_pem(TEST_PEM_CRT_BYTES).unwrap();
+        // Exercise format detection with no separate key, as for a PKCS#12 archive.
+        let filename = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::write(&filename, cert.to_der().unwrap()).unwrap();
+        let options = TlsConfig {
+            crt_file: Some(filename.clone()),
+            ..Default::default()
+        };
+        let result = TlsSettings::from_options(Some(&options));
+        std::fs::remove_file(filename).unwrap();
+        assert!(matches!(result, Err(TlsError::MissingKey)));
+    }
+
+    #[test]
     fn from_options_pem() {
         let options = TlsConfig {
             crt_file: Some(TEST_PEM_CRT_PATH.into()),
@@ -833,7 +992,7 @@ mod test {
         let mut listener = server.bind(&"127.0.0.1:0".parse().unwrap()).await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        for trust_private_ca in [false, true] {
+        for trust_private_ca in [true, false] {
             let options = TlsConfig {
                 ca_file: trust_private_ca.then(|| TEST_PEM_CA_PATH.into()),
                 ..Default::default()
@@ -1078,6 +1237,81 @@ mod test {
         let config = make_config(enabled, set_crt, set_key);
         MaybeTlsSettings::from_config(Some(&config), for_server)
             .expect("Failed to generate settings from config")
+    }
+
+    #[tokio::test]
+    async fn verified_client_can_resume_its_session() {
+        use std::{net::SocketAddr, pin::Pin};
+
+        use openssl::ssl::{SslConnector, SslFiletype, SslMethod, SslSession, SslVersion};
+        use tokio::{io::AsyncWriteExt as _, net::TcpStream};
+        use tokio_openssl::SslStream;
+
+        async fn connect(
+            connector: &SslConnector,
+            addr: SocketAddr,
+            session: Option<&SslSession>,
+        ) -> SslStream<TcpStream> {
+            let mut ssl = connector
+                .configure()
+                .unwrap()
+                .into_ssl("localhost")
+                .unwrap();
+            if let Some(session) = session {
+                // SAFETY: the session was issued to a connection of the same connector.
+                unsafe { ssl.set_session(session).unwrap() };
+            }
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = SslStream::new(ssl, tcp).unwrap();
+            Pin::new(&mut stream)
+                .connect()
+                .await
+                .expect("the server accepts the client");
+            // OpenSSL never resumes the session of a connection that was not shut down cleanly.
+            stream.shutdown().await.ok();
+            stream
+        }
+
+        let config = TlsEnableableConfig {
+            enabled: Some(true),
+            options: TlsConfig {
+                verify_certificate: Some(true),
+                ca_file: Some(TEST_PEM_CA_PATH.into()),
+                crt_file: Some(TEST_PEM_CRT_PATH.into()),
+                key_file: Some(TEST_PEM_KEY_PATH.into()),
+                ..Default::default()
+            },
+        };
+        let mut listener = MaybeTlsSettings::from_config(Some(&config), true)
+            .unwrap()
+            .bind(&"127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok(mut stream) = listener.accept().await {
+                stream.handshake().await.ok();
+            }
+        });
+
+        let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
+        builder.set_ca_file(TEST_PEM_CA_PATH).unwrap();
+        builder
+            .set_certificate_chain_file(TEST_PEM_CLIENT_CRT_PATH)
+            .unwrap();
+        builder
+            .set_private_key_file(TEST_PEM_CLIENT_KEY_PATH, SslFiletype::PEM)
+            .unwrap();
+        // Under TLS 1.2, the session is available as soon as the handshake completes.
+        builder
+            .set_max_proto_version(Some(SslVersion::TLS1_2))
+            .unwrap();
+        let connector = builder.build();
+
+        let first = connect(&connector, addr, None).await;
+        let session = first.ssl().session().unwrap().to_owned();
+        let second = connect(&connector, addr, Some(&session)).await;
+        assert!(second.ssl().session_reused());
     }
 
     fn make_config(enabled: Option<bool>, set_crt: bool, set_key: bool) -> TlsEnableableConfig {

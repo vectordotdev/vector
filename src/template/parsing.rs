@@ -1,6 +1,8 @@
+use vector_lib::lookup::OwnedTargetPath;
+
 use super::{
-    EventRef, FixedOffset, Hash, Item, Metric, RE, StrftimeItems, TemplateParseError, Utc, Value,
-    log_schema, parse_target_path,
+    DateTime, EventRef, FixedOffset, Hash, Item, Metric, RE, StrftimeItems, TemplateParseError,
+    Utc, Value, log_schema, parse_target_path,
 };
 
 /// One part of the template string after parsing.
@@ -11,7 +13,10 @@ pub(super) enum Part {
     /// A literal piece of text containing a time format string.
     Strftime(ParsedStrftime),
     /// A reference to the source event, to be copied from the relevant field or tag.
-    Reference(String),
+    Reference {
+        source: String,
+        path: OwnedTargetPath,
+    },
 }
 
 // Wrap the parsed time formatter in order to provide `impl Hash` and some convenience functions.
@@ -98,13 +103,13 @@ pub(super) fn parse_template(src: &str) -> Result<Vec<Part>, TemplateParseError>
 
         let path = cap[1].trim().to_owned();
 
-        // This checks the syntax, but doesn't yet store it for use later
-        // see: https://github.com/vectordotdev/vector/issues/14864
-        if parse_target_path(&path).is_err() {
-            return Err(TemplateParseError::InvalidPathSyntax { path });
-        }
+        let parsed = parse_target_path(&path)
+            .map_err(|_| TemplateParseError::InvalidPathSyntax { path: path.clone() })?;
 
-        parts.push(Part::Reference(path));
+        parts.push(Part::Reference {
+            source: path,
+            path: parsed,
+        });
         last_end = all.end();
     }
     if src.len() > last_end {
@@ -129,12 +134,15 @@ pub(super) fn render_metric_field<'a>(key: &str, metric: &'a Metric) -> Option<&
     }
 }
 
-pub(super) fn render_timestamp(
-    items: &ParsedStrftime,
-    event: EventRef<'_>,
-    tz_offset: Option<FixedOffset>,
-) -> String {
-    let timestamp = match event {
+/// Resolves the timestamp used to render every strftime part of a template.
+///
+/// This is computed once per render so that a template split into several
+/// strftime parts by `{{ field }}` references (e.g. `%H/{{ type }}.%H`) renders
+/// all of them from the same instant. Otherwise, when the event has no
+/// timestamp, each part would fall back to a separate `Utc::now()` call and the
+/// parts could disagree across a second/minute/hour/day boundary.
+pub(super) fn resolve_timestamp(event: EventRef<'_>) -> DateTime<Utc> {
+    match event {
         EventRef::Log(log) => log.get_timestamp().and_then(Value::as_timestamp).copied(),
         EventRef::Metric(metric) => metric.timestamp(),
         EventRef::Trace(trace) => {
@@ -148,8 +156,14 @@ pub(super) fn render_timestamp(
                 })
         }
     }
-    .unwrap_or_else(Utc::now);
+    .unwrap_or_else(Utc::now)
+}
 
+pub(super) fn render_timestamp(
+    items: &ParsedStrftime,
+    timestamp: DateTime<Utc>,
+    tz_offset: Option<FixedOffset>,
+) -> String {
     match tz_offset {
         Some(offset) => timestamp
             .with_timezone(&offset)

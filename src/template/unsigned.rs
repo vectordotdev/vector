@@ -1,4 +1,6 @@
-use super::parsing::{parse_template, render_metric_field, render_timestamp};
+use crate::serde::parse_unsigned_integer_literal;
+
+use super::parsing::{parse_template, render_metric_field, render_timestamp, resolve_timestamp};
 use super::{
     ConfigurableNumber, ConfigurableString, Cow, EventRef, FixedOffset, Hash, NumberClass, Part,
     TemplateParseError, TemplateRenderingError, TryFrom, UnsignedIntTemplate, Value,
@@ -87,13 +89,13 @@ impl TryFrom<Cow<'_, str>> for UnsignedIntTemplate {
                 parts.is_empty() || (parts.len() == 1 && matches!(parts[0], Part::Literal(..)));
 
             if is_static {
-                match src.parse::<u64>() {
-                    Ok(num) => Ok(UnsignedIntTemplate {
+                match parse_unsigned_integer_literal(&src) {
+                    Some(num) => Ok(UnsignedIntTemplate {
                         src: UnsignedIntTemplateSource::Number(num),
                         parts,
                         tz_offset: None,
                     }),
-                    Err(_) => Err(TemplateParseError::InvalidNumericTemplate {
+                    None => Err(TemplateParseError::InvalidNumericTemplate {
                         template: src.into_owned(),
                     }),
                 }
@@ -155,32 +157,28 @@ impl UnsignedIntTemplate {
     fn render_event(&self, event: EventRef<'_>) -> Result<u64, TemplateRenderingError> {
         let mut missing_keys = Vec::new();
         let mut out = String::with_capacity(20);
+        let mut timestamp = None;
         for part in &self.parts {
             match part {
                 Part::Literal(lit) => out.push_str(lit),
-                Part::Reference(key) => {
+                Part::Reference { source, path } => {
                     out.push_str(
                         &match event {
-                            EventRef::Log(log) => log
-                                .parse_path_and_get_value(key)
-                                .ok()
-                                .and_then(|v| v.map(Value::to_string_lossy)),
+                            EventRef::Log(log) => log.get(path).map(Value::to_string_lossy),
                             EventRef::Metric(metric) => {
-                                render_metric_field(key, metric).map(Cow::Borrowed)
+                                render_metric_field(source, metric).map(Cow::Borrowed)
                             }
-                            EventRef::Trace(trace) => trace
-                                .parse_path_and_get_value(key)
-                                .ok()
-                                .and_then(|v| v.map(Value::to_string_lossy)),
+                            EventRef::Trace(trace) => trace.get(path).map(Value::to_string_lossy),
                         }
                         .unwrap_or_else(|| {
-                            missing_keys.push(key.to_owned());
+                            missing_keys.push(source.to_owned());
                             Cow::Borrowed("")
                         }),
                     );
                 }
                 Part::Strftime(items) => {
-                    out.push_str(&render_timestamp(items, event, self.tz_offset));
+                    let timestamp = *timestamp.get_or_insert_with(|| resolve_timestamp(event));
+                    out.push_str(&render_timestamp(items, timestamp, self.tz_offset));
                 }
             }
         }
@@ -199,8 +197,8 @@ impl UnsignedIntTemplate {
             .parts
             .iter()
             .filter_map(|part| {
-                if let Part::Reference(r) = part {
-                    Some(r.to_owned())
+                if let Part::Reference { source, .. } = part {
+                    Some(source.to_owned())
                 } else {
                     None
                 }

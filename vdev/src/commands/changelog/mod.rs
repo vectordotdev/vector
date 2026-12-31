@@ -43,6 +43,12 @@ pub const FRAGMENT_TYPES: &[FragmentType] = &[
         breaking: false,
     },
     FragmentType {
+        name: "perf",
+        description: "A change that improves performance without changing behavior.",
+        cue_type: "perf",
+        breaking: false,
+    },
+    FragmentType {
         name: "fix",
         description: "A change that fixes a bug.",
         cue_type: "fix",
@@ -83,6 +89,7 @@ pub(crate) const RESERVED_ANCHORS: &[&str] = &[
     "known-issues",
     "new-features",
     "page-content",
+    "performance-improvements",
     "security-changes",
     "toc",
     "upgrade-guide",

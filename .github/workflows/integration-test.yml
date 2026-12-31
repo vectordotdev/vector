@@ -53,8 +53,16 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: ./.github/actions/dd-token
+        with:
+          org-uuid: ${{ secrets.DATADOG_ORG_UUID }}
 
       - run: bash scripts/environment/prepare.sh --modules=rustup,datadog-ci
+
+      # Only the aws environment pulls from public.ecr.aws.
+      - uses: ./.github/actions/ecr-public-login
+        if: inputs.test_name == 'aws'
+        with:
+          role-to-assume: ${{ vars.ECR_PUBLIC_PULL_ROLE_ARN }}
 
       # Preserve the retry policy used by integration test.
       - run: cargo vdev --verbose integration run "$TEST_NAME" --retries 0

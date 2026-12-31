@@ -1,5 +1,3 @@
-use bytes::BytesMut;
-use tokio_util::codec::Encoder as _;
 use vector_lib::config::telemetry;
 
 use super::{RedisEvent, RedisKvEntry, RedisRequest};
@@ -16,12 +14,8 @@ pub(super) fn encode_event(
     transformer.transform(&mut event);
     byte_size.add_event(&event, event.estimated_json_encoded_size_of());
 
-    let mut bytes = BytesMut::new();
-
     // Errors are handled by `Encoder`.
-    encoder.encode(event, &mut bytes).ok()?;
-
-    let value = bytes.freeze();
+    let value = encoder.encode_to_bytes(event).ok()?;
 
     let event = RedisKvEntry { key, value, score };
     Some(event)

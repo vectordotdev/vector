@@ -24,4 +24,4 @@ sources:
     read_from: beginning
     self_node_name: ${VECTOR_SELF_NODE_NAME}
     timezone: local
-    use_apiserver_cache: false
+    use_apiserver_cache: true

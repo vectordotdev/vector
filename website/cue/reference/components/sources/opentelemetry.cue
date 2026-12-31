@@ -7,11 +7,11 @@ components: sources: opentelemetry: {
 	title: "OpenTelemetry"
 
 	classes: {
-		delivery: "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["daemon", "aggregator"]
-		development:   "beta"
-		egress_method: "stream"
-		stateful:      false
+		development:      "beta"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	features: {
@@ -26,7 +26,7 @@ components: sources: opentelemetry: {
 					direction: "incoming"
 					port:      _grpc_port
 					protocols: ["tcp"]
-					ssl: "optional"
+					ssl:       "optional"
 				}
 			}
 			tls: {
@@ -38,7 +38,7 @@ components: sources: opentelemetry: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	installation: {
@@ -114,7 +114,7 @@ components: sources: opentelemetry: {
 					description: "Instrumentation scope name (often logger name)."
 					required:    false
 					type: string: {
-						default: null
+						default:  null
 						examples: ["some.module.name"]
 					}
 				}
@@ -122,7 +122,7 @@ components: sources: opentelemetry: {
 					description: "Instrumentation scope version."
 					required:    false
 					type: string: {
-						default: null
+						default:  null
 						examples: ["1.2.3"]
 					}
 				}
@@ -150,7 +150,7 @@ components: sources: opentelemetry: {
 					description: "Contains the body of the log record."
 					required:    false
 					type: string: {
-						default: null
+						default:  null
 						examples: ["20200415T072306-0700 INFO I like donuts"]
 					}
 				}
@@ -158,7 +158,7 @@ components: sources: opentelemetry: {
 					description: "Request trace id as defined in W3C Trace Context. Can be set for logs that are part of request processing and have an assigned trace id."
 					required:    false
 					type: string: {
-						default: null
+						default:  null
 						examples: ["66346462623365646437363566363230"]
 					}
 				}
@@ -166,7 +166,7 @@ components: sources: opentelemetry: {
 					description: "Can be set for logs that are part of a particular processing span."
 					required:    false
 					type: string: {
-						default: null
+						default:  null
 						examples: ["43222c2d51a7abe3"]
 					}
 				}
@@ -178,8 +178,8 @@ components: sources: opentelemetry: {
 						"""
 					required: false
 					type: uint: {
-						default: null
-						unit:    null
+						default:  null
+						unit:     null
 						examples: [3, 9, 17, 24]
 					}
 				}
@@ -187,7 +187,7 @@ components: sources: opentelemetry: {
 					description: "Severity text (also known as log level)."
 					required:    false
 					type: string: {
-						default: null
+						default:  null
 						examples: ["TRACE3", "INFO", "ERROR", "FATAL4"]
 					}
 				}
@@ -235,6 +235,40 @@ components: sources: opentelemetry: {
 	}
 
 	how_it_works: {
+		cors: {
+			title: "Cross-origin HTTP requests"
+			body: """
+				To receive OTLP/HTTP data directly from a browser on another origin, configure `http.cors`:
+
+				```yaml
+				sources:
+				  otlp:
+				    type: opentelemetry
+				    grpc:
+				      address: 0.0.0.0:4317
+				    http:
+				      address: 0.0.0.0:4318
+				      cors:
+				        allowed_origins: ["https://app.example.com"]
+				        allowed_headers: ["Authorization"]
+				        max_age_secs: 3600
+				```
+
+				CORS is disabled when this block is omitted and does not affect the gRPC listener.
+				Origins are matched exactly, including the scheme and port, without a trailing slash.
+				Use `["*"]` to permit any origin; subdomain wildcards are not supported.
+				An empty list rejects every cross-origin request. `Content-Type` and `Content-Encoding`
+				are always allowed. Only `POST` is permitted as a cross-origin ingestion method.
+
+				Preflight `OPTIONS` requests do not generate events or consume ingestion concurrency
+				permits. Disallowed origins receive HTTP 403. Allowed origins receive CORS headers
+				on successful responses and errors, including request-limit errors.
+				Requests without an `Origin` header retain normal ingestion behavior.
+
+				CORS does not authenticate senders. Credentialed browser requests (such as requests
+				with cookies) are not supported.
+				"""
+		}
 		otlp_decoding: {
 			title: "OTLP Decoding Usage"
 			body: """
@@ -263,11 +297,10 @@ components: sources: opentelemetry: {
 				    inputs:
 				      - otel.logs
 				    type: opentelemetry
-				    protocol:
-				      type: http
-				      uri: http://localhost:5318/v1/logs
-				      encoding:
-				        codec: otlp
+				    protocol: http
+				    uri: http://localhost:5318/v1/logs
+				    encoding:
+				      codec: otlp
 				```
 
 				To preserve OTLP metrics or traces, include `metrics` or `traces` in `signal_types` and route
@@ -281,7 +314,7 @@ components: sources: opentelemetry: {
 		}
 		tls: {
 			title: "Transport Layer Security (TLS)"
-			body:  """
+			body: """
 				Vector uses [OpenSSL](\(urls.openssl)) for TLS protocols due to OpenSSL's maturity. You can
 				enable and adjust TLS behavior via the `grpc.tls.*` and `http.tls.*` options and/or via an
 				[OpenSSL configuration file](\(urls.openssl_conf)). The file location defaults to

@@ -7,6 +7,9 @@ on:
         description: "Git ref to checkout"
         required: false
         type: string
+    secrets:
+      DATADOG_ORG_UUID:
+        required: false
 
 permissions:
   contents: read
@@ -32,7 +35,7 @@ jobs:
           ref: ${{ inputs.ref }}
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: website/.nvmrc
           cache: yarn
@@ -71,6 +74,8 @@ jobs:
       - uses: ./.github/actions/dd-token
         if: ${{ !cancelled() && hashFiles('website/test-results/junit.xml') != '' }}
         continue-on-error: true
+        with:
+          org-uuid: ${{ secrets.DATADOG_ORG_UUID }}
 
       - name: Upload test results to Datadog
         if: ${{ !cancelled() && hashFiles('website/test-results/junit.xml') != '' }}

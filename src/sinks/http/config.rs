@@ -93,7 +93,7 @@ pub struct HttpSinkConfig {
 
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     pub acknowledgements: AcknowledgementsConfig,
@@ -488,7 +488,8 @@ impl HttpSinkConfig {
                 transformer.clone(),
                 payload_prefix.clone(),
                 payload_suffix.clone(),
-            ),
+            )
+            .with_native_otlp_log_grouping(component_name == "opentelemetry"),
             compression: self.compression,
         };
 
@@ -528,8 +529,7 @@ impl HttpSinkConfig {
                 )
             }
             _ => HttpService::new(client, http_sink_request_builder),
-        }
-        .with_response_decompression();
+        };
 
         let service = ServiceBuilder::new()
             .settings(
@@ -826,6 +826,9 @@ mod tests {
         assert_eq!(validated.payload_prefix, "");
         assert_eq!(validated.payload_suffix, "");
         assert!(validated.template_headers.is_empty());
-        assert!(validated.converted_static_headers.is_empty());
+        assert_eq!(
+            validated.converted_static_headers,
+            [] as [(http::HeaderName, http::HeaderValue); 0]
+        );
     }
 }

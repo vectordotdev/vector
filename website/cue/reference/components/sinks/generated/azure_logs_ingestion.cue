@@ -10,7 +10,7 @@ generated: components: sinks: azure_logs_ingestion: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
 	}
 	auth: {
 		description: "Azure service principal authentication."
@@ -21,6 +21,25 @@ generated: components: sinks: azure_logs_ingestion: configuration: {
 		description: "Event batching behavior."
 		required:    false
 		type:        _schemaDefinitions["vector::sinks::util::batch::BatchConfig<vector::sinks::util::batch::RealtimeSizeBasedDefaultBatchSettings>"]
+	}
+	compression: {
+		description: """
+			Compression to apply to log batches before sending them to Azure.
+
+			Only `none` and `gzip` are supported.
+			"""
+		required: false
+		type: string: {
+			default: "none"
+			enum: {
+				gzip: """
+					[Gzip][gzip] compression.
+
+					[gzip]: https://www.gzip.org/
+					"""
+				none: "No compression."
+			}
+		}
 	}
 	dcr_immutable_id: {
 		description: """
@@ -87,7 +106,7 @@ generated: components: sinks: azure_logs_ingestion: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: "TimeGenerated"
+			default:  "TimeGenerated"
 			examples: ["EventStartTime", "Timestamp"]
 		}
 	}
@@ -104,7 +123,7 @@ generated: components: sinks: azure_logs_ingestion: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: "https://monitor.azure.com/.default"
+			default:  "https://monitor.azure.com/.default"
 			examples: ["https://monitor.azure.us/.default", "https://monitor.azure.cn/.default"]
 		}
 	}

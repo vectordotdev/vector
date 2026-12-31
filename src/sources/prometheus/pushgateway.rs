@@ -22,9 +22,7 @@ use warp::http::{HeaderMap, StatusCode};
 use super::parser;
 use crate::{
     common::http::{ErrorMessage, server_auth::HttpServerAuthConfig},
-    config::{
-        GenerateConfig, SourceAcknowledgementsConfig, SourceConfig, SourceContext, SourceOutput,
-    },
+    config::{GenerateConfig, SourceConfig, SourceContext, SourceOutput},
     event::Event,
     http::KeepaliveConfig,
     sources::{
@@ -51,9 +49,6 @@ pub struct PrometheusPushgatewayConfig {
 
     auth: Option<HttpServerAuthConfig>,
 
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
-
     #[serde(default)]
     keepalive: KeepaliveConfig,
 
@@ -71,7 +66,6 @@ impl GenerateConfig for PrometheusPushgatewayConfig {
             address: "127.0.0.1:9091".parse().unwrap(),
             tls: None,
             auth: None,
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             aggregate_metrics: false,
             keepalive: KeepaliveConfig::default(),
         })
@@ -94,9 +88,9 @@ impl SourceConfig for PrometheusPushgatewayConfig {
             StatusCode::OK,
             false,
             self.tls.as_ref(),
+            None,
             self.auth.as_ref(),
             cx,
-            self.acknowledgements,
             self.keepalive.clone(),
         )
     }
@@ -379,7 +373,6 @@ mod test {
                 address,
                 auth: None,
                 tls: tls.clone(),
-                acknowledgements: SourceAcknowledgementsConfig::default(),
                 keepalive: KeepaliveConfig::default(),
                 aggregate_metrics: true,
             };
