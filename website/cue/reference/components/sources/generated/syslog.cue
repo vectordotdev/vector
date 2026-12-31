@@ -94,10 +94,11 @@ generated: components: sources: syslog: configuration: {
 	}
 	socket_file_mode: {
 		description: """
-			Unix file mode bits to be applied to the unix socket file as its designated file permissions.
+			Unix file permissions to apply to the socket.
 
-			The file mode value can be specified in any numeric format supported by your configuration
-			language, but it is most intuitive to use an octal number.
+			For mode `0777`, use `socket_file_mode: 0o777` in YAML. TOML also supports
+			the octal prefix. The decimal value `511` works in YAML, TOML, and JSON.
+			A bare `777` is decimal and sets mode `0o1411`.
 			"""
 		relevant_when: #"mode = "unix""#
 		required:      false

@@ -139,10 +139,11 @@ pub struct UnixConfig {
     #[configurable(metadata(docs::examples = "/path/to/socket"))]
     path: PathBuf,
 
-    /// Unix file mode bits to be applied to the unix socket file as its designated file permissions.
+    /// Unix file permissions to apply to the socket.
     ///
-    /// The file mode value can be specified in any numeric format supported by your configuration
-    /// language, but it is most intuitive to use an octal number.
+    /// For mode `0777`, use `socket_file_mode: 0o777` in YAML. TOML also supports
+    /// the octal prefix. The decimal value `511` works in YAML, TOML, and JSON.
+    /// A bare `777` is decimal and sets mode `0o1411`.
     socket_file_mode: Option<u32>,
 }
 
@@ -863,20 +864,46 @@ mod test {
     #[cfg(unix)]
     #[test]
     fn config_unix_permissions() {
-        let config: SyslogConfig = serde_yaml::from_str(indoc! {
-            r#"
-            mode: unix
-            path: "127.0.0.1:1235"
-            socket_file_mode: 511
-            "#,
-        })
-        .unwrap();
-        let socket_file_mode = match config.mode {
-            Mode::Unix(config) => config.platform_independent().socket_file_mode,
-            _ => panic!("expected Mode::Unix"),
-        };
+        use crate::config::{Format, load};
 
-        assert_eq!(socket_file_mode, Some(0o777));
+        for (format, input, expected) in [
+            (
+                Format::Yaml,
+                "mode: unix\npath: /dev/log\nsocket_file_mode: 0o777",
+                0o777,
+            ),
+            (
+                Format::Yaml,
+                "mode: unix\npath: /dev/log\nsocket_file_mode: 511",
+                0o777,
+            ),
+            (
+                Format::Yaml,
+                "mode: unix\npath: /dev/log\nsocket_file_mode: 777",
+                0o1411,
+            ),
+            (
+                Format::Toml,
+                "mode = 'unix'\npath = '/dev/log'\nsocket_file_mode = 0o777",
+                0o777,
+            ),
+            (
+                Format::Json,
+                r#"{"mode":"unix","path":"/dev/log","socket_file_mode":511}"#,
+                0o777,
+            ),
+        ] {
+            let config: SyslogConfig = load(input.as_bytes(), format).unwrap();
+            let Mode::Unix(config) = config.mode else {
+                panic!("expected Mode::Unix");
+            };
+
+            assert_eq!(
+                config.platform_independent().socket_file_mode,
+                Some(expected),
+                "{input}"
+            );
+        }
     }
 
     #[test]
