@@ -405,9 +405,12 @@ _values: {
 	//
 	// For example, the `sinks.http.headers.*` option allows for arbitrary
 	// key/value pairs.
-	({"array": #TypeArray & {_args: required: Args.required}} |
-		{"condition": #TypeCondition & {_args: required: Args.required}} |
-		#TypePrimitive)...
+	({"condition": #TypeCondition & {_args: required: Args.required}} | {
+		#TypePrimitive
+
+		// An option such as indexed_fields can accept both an array and a map.
+		"array"?: #TypeArray & {_args: required: Args.required}
+	})...
 }
 
 #TypeCondition: {
