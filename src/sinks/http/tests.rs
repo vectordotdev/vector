@@ -1,7 +1,6 @@
 //! Unit tests for the `http` sink.
 
 use std::{
-    collections::BTreeMap,
     future::ready,
     sync::{Arc, atomic},
 };
@@ -125,8 +124,8 @@ fn http_request_metadata_distinguishes_encoded_and_wire_sizes() {
             compression,
         };
         let partition = PartitionKey {
-            uri: "http://localhost/".into(),
-            headers: BTreeMap::default(),
+            uri: Some("http://localhost/".into()),
+            headers: Box::new([]),
         };
         let RequestParts {
             request_metadata_builder: metadata_builder,

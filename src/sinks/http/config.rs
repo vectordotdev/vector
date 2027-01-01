@@ -300,7 +300,10 @@ impl SinkConfig for HttpSinkConfig {
 pub struct ValidatedHttp {
     batch_settings: BatcherSettings,
     transformer: Transformer,
-    template_headers: BTreeMap<String, Template>,
+    /// Pre-parsed URI and resolved auth when `uri` is static (no `{{ }}` or strftime).
+    static_uri: Option<(http::Uri, Option<Auth>)>,
+    /// Templated request headers in deterministic name-sorted order, with pre-parsed names.
+    template_headers: Vec<(HeaderName, Template)>,
     payload_prefix: String,
     payload_suffix: String,
     content_type: Option<String>,
@@ -359,9 +362,11 @@ impl ValidatedSink for HttpSinkConfig {
 
         // A static URI can be parsed and checked for embedded credentials up
         // front; dynamic URIs are only validated at render time.
-        if !self.uri.is_dynamic() {
+        let static_uri = if self.uri.is_dynamic() {
+            None
+        } else {
             let uri_serde: UriSerde = self.uri.get_ref().parse()?;
-            self.auth.choose_one(&uri_serde.auth)?;
+            let auth = self.auth.choose_one(&uri_serde.auth)?;
             if uri_serde.uri.scheme().is_none() || uri_serde.uri.authority().is_none() {
                 return Err(format!(
                     "uri must include a scheme and host, e.g. `https://example.com/endpoint`; got `{}`",
@@ -369,7 +374,8 @@ impl ValidatedSink for HttpSinkConfig {
                 )
                 .into());
             }
-        }
+            Some((uri_serde.uri, auth))
+        };
 
         let (payload_prefix, payload_suffix) = validate_payload_wrapper(
             &self.payload_prefix,
@@ -416,11 +422,21 @@ impl ValidatedSink for HttpSinkConfig {
         // that only differ in case the last configured value is inserted last and wins.
         converted_static_headers.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
 
+        let template_headers = template_headers
+            .into_iter()
+            .map(|(name, tpl)| -> crate::Result<_> {
+                let header_name = HeaderName::from_bytes(name.as_bytes())
+                    .map_err(|e| format!("Invalid header name '{name}': {e}"))?;
+                Ok((header_name, tpl))
+            })
+            .collect::<crate::Result<Vec<_>>>()?;
+
         let request_limits = self.request.tower.into_settings();
 
         Ok(ValidatedHttp {
             batch_settings,
             transformer,
+            static_uri,
             template_headers,
             payload_prefix,
             payload_suffix,
@@ -461,6 +477,7 @@ impl HttpSinkConfig {
         let ValidatedHttp {
             batch_settings,
             transformer,
+            static_uri,
             template_headers,
             payload_prefix,
             payload_suffix,
@@ -496,7 +513,9 @@ impl HttpSinkConfig {
         let http_sink_request_builder = HttpSinkRequestBuilder::new(
             self.method,
             self.auth.clone(),
+            static_uri.clone(),
             converted_static_headers.clone(),
+            template_headers.iter().map(|(n, _)| n.clone()).collect(),
             content_type.clone(),
             content_encoding.clone(),
         );
@@ -542,23 +561,24 @@ impl HttpSinkConfig {
             .uri
             .clone()
             .confine(&self.confinement, component_name, "uri")?;
+        let dynamic_uri = static_uri.is_none().then_some(uri);
 
         // Confine every templated header value. Header-based routing
         // (e.g. `X-Scope-OrgID: "{{ tenant }}"`) is as steerable as URI
         // routing — an event that controls the header field picks the
         // destination tenant unless we confine the header template too.
         let template_headers = template_headers
-            .clone()
-            .into_iter()
-            .map(|(name, tpl)| {
-                tpl.confine(&self.confinement, component_name, "request.headers")
-                    .map(|tpl| (name, tpl))
+            .iter()
+            .map(|(_, tpl)| {
+                tpl.clone()
+                    .confine(&self.confinement, component_name, "request.headers")
             })
-            .collect::<crate::Result<BTreeMap<_, _>>>()?;
+            .collect::<crate::Result<Vec<_>>>()?
+            .into_boxed_slice();
 
         let sink = HttpSink::new(
             service,
-            uri,
+            dynamic_uri,
             template_headers,
             *batch_settings,
             request_builder,
@@ -825,7 +845,10 @@ mod tests {
         assert_eq!(validated.content_type.as_deref(), Some(CONTENT_TYPE_JSON));
         assert_eq!(validated.payload_prefix, "");
         assert_eq!(validated.payload_suffix, "");
-        assert!(validated.template_headers.is_empty());
+        assert_eq!(
+            validated.template_headers,
+            [] as [(http::HeaderName, crate::template::Template); 0]
+        );
         assert_eq!(
             validated.converted_static_headers,
             [] as [(http::HeaderName, http::HeaderValue); 0]
