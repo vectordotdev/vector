@@ -32,8 +32,8 @@ pub use self::parquet::{
 };
 #[cfg(feature = "arrow")]
 pub use arrow::{
-    ArrowEncodingError, ArrowStreamSerializer, ArrowStreamSerializerConfig, SchemaProvider,
-    find_null_non_nullable_fields,
+    ArrowEncodingError, ArrowStreamSerializer, ArrowStreamSerializerConfig,
+    IP_ADDRESS_FIELD_METADATA_KEY, SchemaProvider, find_null_non_nullable_fields,
 };
 pub use avro::{AvroSerializer, AvroSerializerConfig, AvroSerializerOptions};
 pub use cef::{CefSerializer, CefSerializerConfig};
