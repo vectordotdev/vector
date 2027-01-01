@@ -30,6 +30,7 @@ use crate::{
 
 mod channel;
 mod list;
+mod slowlog;
 
 const KEY: &str = "key";
 
@@ -52,6 +53,19 @@ pub enum DataTypeConfig {
     ///
     /// This is based on Redis' Pub/Sub capabilities.
     Channel,
+
+    /// Poll the server-wide slow log with `SLOWLOG GET`, without clearing it.
+    ///
+    /// The first poll emits up to `slowlog.count` recent entries, oldest first. Later polls
+    /// emit newer IDs. The cursor is in memory, so restarting Vector can replay entries.
+    /// An empty log or a lower latest ID starts a new sequence. Redis restarts with
+    /// overlapping IDs can go undetected and cause missed entries. Entries outside the
+    /// requested window or evicted by Redis between polls are lost.
+    ///
+    /// Each log contains `id`, `timestamp`, `duration_us` and the `command` name.
+    /// Arguments, keys and client details are discarded. The `key`, `redis_key`,
+    /// `framing` and `decoding` options do not apply.
+    Slowlog,
 }
 
 /// Options for the Redis `list` data type.
@@ -124,11 +138,13 @@ impl From<&redis::ConnectionInfo> for ConnectionInfo {
 #[derive(Clone, Debug, Derivative)]
 #[serde(deny_unknown_fields)]
 pub struct RedisSourceConfig {
-    /// The Redis data type (`list` or `channel`) to use.
+    /// The Redis data type (`list`, `channel` or `slowlog`) to use.
     #[serde(default)]
     data_type: DataTypeConfig,
 
     list: Option<ListOption>,
+
+    slowlog: Option<slowlog::SlowlogOptions>,
 
     /// The Redis URL to connect to.
     ///
@@ -136,8 +152,10 @@ pub struct RedisSourceConfig {
     #[configurable(metadata(docs::examples = "redis://127.0.0.1:6379/0"))]
     url: String,
 
-    /// The Redis key to read messages from.
+    /// The Redis key to read messages from. Required and nonempty for lists and channels.
+    #[serde(default)]
     #[configurable(metadata(docs::examples = "vector"))]
+    #[configurable(metadata(docs::required_when = "data_type != \"slowlog\""))]
     key: String,
 
     /// Sets the name of the log field to use to add the key to each event.
@@ -184,7 +202,17 @@ impl SourceConfig for RedisSourceConfig {
     async fn build(&self, cx: SourceContext) -> crate::Result<super::Source> {
         let log_namespace = cx.log_namespace(self.log_namespace);
 
-        // A key must be specified to actually query i.e. the list to pop from, or the channel to subscribe to.
+        if matches!(self.data_type, DataTypeConfig::Slowlog) {
+            let client = redis::Client::open(self.url.as_str())
+                .map_err(|_| "Invalid Redis slow log connection configuration.")?;
+            return Ok(slowlog::source(
+                client,
+                self.slowlog.unwrap_or_default(),
+                log_namespace,
+                cx,
+            ));
+        }
+
         if self.key.is_empty() {
             return Err("`key` cannot be empty.".into());
         }
@@ -214,11 +242,16 @@ impl SourceConfig for RedisSourceConfig {
         match self.data_type {
             DataTypeConfig::List => handler.watch(self.list.unwrap_or_default()).await,
             DataTypeConfig::Channel => handler.subscribe(connection_info).await,
+            DataTypeConfig::Slowlog => unreachable!("handled before decoder construction"),
         }
     }
 
     fn outputs(&self, global_log_namespace: LogNamespace) -> Vec<SourceOutput> {
         let log_namespace = global_log_namespace.merge(self.log_namespace);
+
+        if matches!(self.data_type, DataTypeConfig::Slowlog) {
+            return vec![slowlog::output(log_namespace)];
+        }
 
         let redis_key_path = self
             .redis_key
@@ -634,6 +667,7 @@ mod integration_test {
 
         // Now run the source and make sure we get all three events.
         let config = RedisSourceConfig {
+            slowlog: None,
             data_type: DataTypeConfig::List,
             list: Some(ListOption {
                 method: Method::Rpop,
@@ -676,6 +710,7 @@ mod integration_test {
 
         // Now run the source and make sure we get all three events.
         let config = RedisSourceConfig {
+            slowlog: None,
             data_type: DataTypeConfig::List,
             list: Some(ListOption {
                 method: Method::Rpop,
@@ -718,6 +753,7 @@ mod integration_test {
 
         // Now run the source and make sure we get all three events.
         let config = RedisSourceConfig {
+            slowlog: None,
             data_type: DataTypeConfig::List,
             list: Some(ListOption {
                 method: Method::Lpop,
@@ -757,6 +793,7 @@ mod integration_test {
         }
 
         let config = RedisSourceConfig {
+            slowlog: None,
             data_type: DataTypeConfig::List,
             list: Some(ListOption {
                 method,
@@ -807,6 +844,7 @@ mod integration_test {
 
         let proxy = freezable_redis_proxy().await;
         let config = RedisSourceConfig {
+            slowlog: None,
             data_type: DataTypeConfig::List,
             list: Some(ListOption {
                 method,
@@ -892,6 +930,7 @@ mod integration_test {
 
         let proxy = freezable_redis_proxy().await;
         let config = RedisSourceConfig {
+            slowlog: None,
             data_type: DataTypeConfig::List,
             list: Some(ListOption {
                 method: Method::Lpop,
@@ -973,6 +1012,7 @@ mod integration_test {
 
         let proxy = freezable_redis_proxy().await;
         let config = RedisSourceConfig {
+            slowlog: None,
             data_type: DataTypeConfig::List,
             list: Some(ListOption {
                 method: Method::Lpop,
@@ -1094,6 +1134,7 @@ mod integration_test {
     async fn assert_shutdown_is_bounded_when_replies_stop(batch_size: usize) {
         let proxy = freezable_redis_proxy().await;
         let config = RedisSourceConfig {
+            slowlog: None,
             data_type: DataTypeConfig::List,
             list: Some(ListOption {
                 method: Method::Lpop,
@@ -1148,6 +1189,7 @@ mod integration_test {
 
         // Create the source and spawn it in the background, so that we're already listening before we publish any messages.
         let config = RedisSourceConfig {
+            slowlog: None,
             data_type: DataTypeConfig::Channel,
             list: None,
             url: redis_url(),
