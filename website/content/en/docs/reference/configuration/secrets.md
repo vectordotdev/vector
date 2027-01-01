@@ -103,6 +103,34 @@ The corresponding request uses protocol version `1.1` and includes the configure
 }
 ```
 
+#### Refreshable bearer tokens
+
+An exec backend can include optional RFC 3339 timestamps in a secret response.
+Set the entire `auth.token` field of an HTTP or OpenTelemetry HTTP sink to a
+secret reference with `auth.strategy: bearer` to use these timestamps.
+
+```json
+{
+  "access_token": {
+    "value": "example-access-token",
+    "error": null,
+    "expires_at": "2026-12-21T13:00:00Z"
+  }
+}
+```
+
+`expires_at` is the hard deadline for using the token.
+`refresh_at` optionally specifies when Vector should fetch a replacement.
+With only an expiry, Vector refreshes five minutes before expiry or after
+90% of the remaining lifetime, whichever puts the refresh closer to expiry.
+If the helper supplies neither timestamp, Vector uses the value retrieved
+during configuration loading.
+
+Sinks sharing the same backend and key share a refresh worker. Each request
+attempt uses the current token. Vector retries failed refreshes and uses the
+previous token while it is valid. If the token expires, requests wait for a
+replacement within their request timeout.
+
 ### File backend
 
 The `file` backend retrieves secrets from a UTF-8 JSON file:

@@ -4,8 +4,9 @@ use super::{
     ComponentHint, deserialize_component_map, deserialize_config_map, ignored_fields,
     loader::{ConfigLoader, ConfigScope, LoadMode, ParsedInputs},
     representation::ConfigMap,
+    secret::ResolvedSecrets,
 };
-use crate::config::ConfigBuilder;
+use crate::{config::ConfigBuilder, signal};
 
 #[derive(Debug)]
 pub struct ConfigBuilderLoader {
@@ -79,6 +80,33 @@ impl ConfigBuilderLoader {
     ) -> Result<ConfigBuilder, Vec<String>> {
         inputs.load_into(&mut self)?;
         Ok(self.builder)
+    }
+
+    pub(super) fn load_with_resolved_secrets(
+        self,
+        mut inputs: ParsedInputs,
+        mut secrets: ResolvedSecrets,
+        signals: &signal::SignalHandler,
+    ) -> Result<ConfigBuilder, Vec<String>> {
+        if secrets.has_refreshable() {
+            inputs.remember_secret_references();
+        }
+        inputs.substitute_secrets(&secrets.values);
+        let mut builder = self.load_prepared(&inputs)?;
+
+        if secrets.has_refreshable() {
+            let nodes = inputs.component_nodes(ComponentHint::Sink);
+            for (id, sink) in &mut builder.sinks {
+                if let Some(node) = nodes.get(id.id()) {
+                    sink.secret_generation = secrets
+                        .bind_component(node, signals, |bindings| sink.inner.bind_secrets(bindings))
+                        .map_err(|error| {
+                            vec![format!("Sink {id} could not bind secrets: {error}")]
+                        })?;
+                }
+            }
+        }
+        Ok(builder)
     }
 }
 

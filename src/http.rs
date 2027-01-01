@@ -37,6 +37,28 @@ use crate::internal_events::{
     HttpServerAcceptError, HttpServerRequestReceived, HttpServerResponseSent,
 };
 
+#[cfg_attr(
+    not(feature = "sinks-http"),
+    allow(
+        dead_code,
+        reason = "Only the HTTP sink constructs prepared bearer tokens."
+    )
+)]
+#[derive(Clone, Debug)]
+pub(crate) enum BearerToken {
+    Fixed(http::HeaderValue),
+    Live(crate::secrets::SecretSubscription<http::HeaderValue>),
+}
+
+impl BearerToken {
+    pub(crate) async fn header(&self) -> crate::Result<http::HeaderValue> {
+        match self {
+            Self::Fixed(header) => Ok(header.clone()),
+            Self::Live(secret) => secret.value().await,
+        }
+    }
+}
+
 pub mod status {
     pub const FORBIDDEN: u16 = 403;
     pub const NOT_FOUND: u16 = 404;

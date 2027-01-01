@@ -88,6 +88,7 @@ where
                     measure_cpu_usage: false,
                     inner: sink,
                     validated: self.validated.clone(),
+                    secret_generation: None,
                 },
             )
         })

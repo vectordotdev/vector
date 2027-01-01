@@ -11,7 +11,10 @@ pub(super) enum ConfigNode {
     Object(IndexMap<String, Self>),
     Array(Vec<Self>),
     /// Nonempty, in merge order. These are definitions of one scalar, not an array.
-    Scalar(Vec<Value>),
+    Scalar {
+        values: Vec<Value>,
+        secret_reference: Option<String>,
+    },
 }
 
 impl From<Value> for ConfigNode {
@@ -23,7 +26,10 @@ impl From<Value> for ConfigNode {
                     .collect(),
             ),
             Value::Array(values) => Self::Array(values.into_iter().map(Self::from).collect()),
-            value => Self::Scalar(vec![value]),
+            value => Self::Scalar {
+                values: vec![value],
+                secret_reference: None,
+            },
         }
     }
 }
@@ -41,6 +47,49 @@ impl ConfigNode {
         match self {
             Self::Object(fields) => fields,
             _ => unreachable!("configuration documents are objects"),
+        }
+    }
+
+    pub(super) fn get(&self, key: &str) -> Option<&Self> {
+        match self {
+            Self::Object(fields) => fields.get(key),
+            Self::Array(values) => values.get(key.parse::<usize>().ok()?),
+            Self::Scalar { .. } => None,
+        }
+    }
+
+    pub(super) fn secret_reference(&self) -> Option<&str> {
+        match self {
+            Self::Scalar {
+                secret_reference, ..
+            } => secret_reference.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Records whole-value references before interpolation replaces their text.
+    /// Only the last contribution to a merged scalar supplies its provenance.
+    pub(super) fn remember_secret_references(
+        &mut self,
+        reference: impl Fn(&str) -> Option<&str> + Copy,
+    ) {
+        match self {
+            Self::Object(fields) => fields
+                .values_mut()
+                .for_each(|node| node.remember_secret_references(reference)),
+            Self::Array(values) => values
+                .iter_mut()
+                .for_each(|node| node.remember_secret_references(reference)),
+            Self::Scalar {
+                values,
+                secret_reference,
+            } => {
+                *secret_reference = values
+                    .last()
+                    .and_then(Value::as_str)
+                    .and_then(reference)
+                    .map(str::to_owned);
+            }
         }
     }
 
@@ -78,13 +127,23 @@ impl ConfigNode {
                 values.extend(other);
                 Ok(())
             }
-            (Self::Scalar(values), Self::Scalar(other)) => {
+            (
+                Self::Scalar {
+                    values,
+                    secret_reference,
+                },
+                Self::Scalar {
+                    values: other,
+                    secret_reference: next_reference,
+                },
+            ) => {
                 let previous = values.last().expect("scalar has a contribution");
                 let next = other.first().expect("scalar has a contribution");
                 if !previous.is_string() && !next.is_string() && kind(previous) != kind(next) {
                     return Err(incompatible(path, previous, next));
                 }
                 values.extend(other);
+                *secret_reference = next_reference;
                 Ok(())
             }
             (left, right) => Err(incompatible(path, &left.latest(), &right.latest())),
@@ -101,7 +160,9 @@ impl ConfigNode {
                     .collect(),
             ),
             Self::Array(values) => Value::Array(values.iter().map(Self::latest).collect()),
-            Self::Scalar(values) => values.last().expect("scalar has a contribution").clone(),
+            Self::Scalar { values, .. } => {
+                values.last().expect("scalar has a contribution").clone()
+            }
         }
     }
 
@@ -134,7 +195,7 @@ impl ConfigNode {
                     result?;
                 }
             }
-            Self::Scalar(values) => {
+            Self::Scalar { values, .. } => {
                 for pair in values.windows(2) {
                     if kind(&pair[0]) != kind(&pair[1]) {
                         return Err(incompatible(path, &pair[0], &pair[1]));
@@ -152,7 +213,7 @@ impl ConfigNode {
                 .parse::<usize>()
                 .ok()
                 .and_then(|index| values.get_mut(index)),
-            Self::Scalar(_) => None,
+            Self::Scalar { .. } => None,
         })
     }
 
@@ -164,7 +225,7 @@ impl ConfigNode {
         path: &[String],
         mut convert: impl FnMut(&mut Value) -> Result<(), String>,
     ) -> Result<(), String> {
-        let Self::Scalar(values) = self else {
+        let Self::Scalar { values, .. } = self else {
             return Ok(());
         };
         if values.len() < 2 || !values.iter().any(Value::is_string) {
@@ -196,7 +257,7 @@ impl ConfigNode {
         match self {
             Self::Object(fields) => fields.values().for_each(|node| node.visit_strings(visit)),
             Self::Array(values) => values.iter().for_each(|node| node.visit_strings(visit)),
-            Self::Scalar(values) => values.iter().filter_map(Value::as_str).for_each(visit),
+            Self::Scalar { values, .. } => values.iter().filter_map(Value::as_str).for_each(visit),
         }
     }
 
@@ -216,7 +277,7 @@ impl ConfigNode {
                 ConfigNode::Array(values) => values
                     .iter_mut()
                     .for_each(|node| visit(node, interpolate, errors)),
-                ConfigNode::Scalar(values) => {
+                ConfigNode::Scalar { values, .. } => {
                     for value in values {
                         if let Value::String(value) = value {
                             match interpolate(value) {

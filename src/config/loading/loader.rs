@@ -18,7 +18,7 @@ use super::{
 
 /// Provides a hint to the loading system of the type of components that should be found
 /// when traversing an explicitly named directory.
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum ComponentHint {
     Source,
     Transform,
@@ -119,6 +119,32 @@ impl ParsedInputs {
             let vars = environment_variables();
             self.interpolate_strings(|value| interpolation::interpolate(value, &vars));
         }
+    }
+
+    pub(super) fn remember_secret_references(&mut self) {
+        for batch in self.inputs.iter_mut().flatten() {
+            if let Ok(tree) = &mut batch.tree {
+                tree.remember_secret_references(secret::whole_reference);
+            }
+        }
+    }
+
+    /// Returns the original fields of the surviving component definitions.
+    /// Component directory entries replace whole definitions at batch boundaries.
+    pub(super) fn component_nodes(&self, hint: ComponentHint) -> HashMap<&str, &ConfigNode> {
+        let mut components = HashMap::new();
+        for batch in self.inputs.iter().flatten() {
+            let Ok(tree) = &batch.tree else { continue };
+            let nodes = match batch.scope {
+                ConfigScope::Root => tree.get(hint.as_component_field()),
+                ConfigScope::Component(scope) if scope == hint => Some(tree),
+                ConfigScope::Component(_) => None,
+            };
+            if let Some(ConfigNode::Object(nodes)) = nodes {
+                components.extend(nodes.iter().map(|(id, node)| (id.as_str(), node)));
+            }
+        }
+        components
     }
 
     pub(crate) fn substitute_secrets(&mut self, secrets: &HashMap<String, String>) {

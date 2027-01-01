@@ -782,8 +782,9 @@ generated: configuration: {
 
 					If an error occurred while reading the file or retrieving the secrets, Vector logs the error and exits.
 
-					Secrets are loaded when Vector starts or if Vector receives a `SIGHUP` signal triggering its
-					configuration reload process.
+					Secrets are loaded at startup and on configuration reload. An exec response for a whole-value
+					`SECRET[...]` reference in an HTTP or OTLP/HTTP bearer token can include optional RFC 3339
+					`refresh_at` and `expires_at` timestamps. Vector refreshes those tokens at runtime.
 					"""
 				required: true
 			}

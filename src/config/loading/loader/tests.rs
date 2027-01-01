@@ -2,7 +2,54 @@ use indoc::indoc;
 
 use serde_json::{Value, json};
 
-use super::{ConfigLoader, ConfigMap, ConfigPath, ConfigScope, Format, LoadMode, ParsedInputs};
+use super::{
+    ComponentHint, ConfigLoader, ConfigMap, ConfigPath, ConfigScope, Format, LoadMode, ParsedInputs,
+};
+
+#[test]
+fn secret_references_follow_merged_and_replaced_component_fields() {
+    let temp = tempfile::tempdir().unwrap();
+    let transforms = temp.path().join("transforms");
+    std::fs::create_dir(&transforms).unwrap();
+    std::fs::write(
+        temp.path().join("first.yaml"),
+        indoc! {"
+            transforms:
+              merged:
+                secret: SECRET[backend.key]
+                embedded: prefix-SECRET[backend.key]
+              replaced:
+                secret: SECRET[backend.key]
+        "},
+    )
+    .unwrap();
+    std::fs::write(
+        temp.path().join("second.yaml"),
+        "transforms: {merged: {literal: fetched-value}}",
+    )
+    .unwrap();
+    std::fs::write(transforms.join("replaced.yaml"), "secret: fetched-value").unwrap();
+    std::fs::write(
+        transforms.join("scoped.yaml"),
+        "options: ['SECRET[backend.key]']",
+    )
+    .unwrap();
+
+    let mut parsed = ParsedInputs::from_paths(&[ConfigPath::Dir(temp.path().to_owned())]);
+    parsed.remember_secret_references();
+    parsed.substitute_secrets(&[("backend.key".into(), "fetched-value".into())].into());
+    let components = parsed.component_nodes(ComponentHint::Transform);
+    let reference = |id, path: &[&str]| {
+        path.iter()
+            .try_fold(components[id], |node, field| node.get(field))
+            .and_then(super::ConfigNode::secret_reference)
+    };
+    assert_eq!(reference("merged", &["secret"]), Some("backend.key"));
+    assert_eq!(reference("merged", &["literal"]), None);
+    assert_eq!(reference("merged", &["embedded"]), None);
+    assert_eq!(reference("replaced", &["secret"]), None);
+    assert_eq!(reference("scoped", &["options", "0"]), Some("backend.key"));
+}
 
 #[derive(Default)]
 struct RecordingLoader {
@@ -224,7 +271,7 @@ fn contributions_at(parsed: &ParsedInputs, path: &[&str]) -> usize {
                 })
         })
         .map(|node| match node {
-            super::ConfigNode::Scalar(values) => values.len(),
+            super::ConfigNode::Scalar { values, .. } => values.len(),
             _ => panic!("expected scalar contribution"),
         })
         .sum()
