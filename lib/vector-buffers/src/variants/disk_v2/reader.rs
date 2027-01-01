@@ -122,6 +122,25 @@ where
     /// writing logic of the buffer, or a record that does not use a symmetrical encoding scheme,
     /// which is also not supported.
     EmptyRecord,
+
+    /// The durable reader record checkpoint cannot be located at a reliable record boundary.
+    ///
+    /// Startup recovery only rewinds the reader file checkpoint when the durable record checkpoint
+    /// is an exact record boundary in an existing data file. Missing files, checkpoints that fall
+    /// inside a record, and checkpoints before an existing file require operator inspection rather
+    /// than a guessed recovery position.
+    #[snafu(display(
+        "cannot recover disk buffer checkpoint: reader record checkpoint {reader_last_record_id} is not a valid record boundary in data file {data_file_id} ({data_file_path}); persisted reader file {reader_file_id}, writer file {writer_file_id}, writer next record {writer_next_record_id}: {reason}"
+    ))]
+    UnrecoverableReaderCheckpoint {
+        reader_file_id: u16,
+        writer_file_id: u16,
+        reader_last_record_id: u64,
+        writer_next_record_id: u64,
+        data_file_id: u16,
+        data_file_path: String,
+        reason: String,
+    },
 }
 
 impl<T> ReaderError<T>
@@ -157,6 +176,7 @@ where
             ReaderError::Incompatible { .. } => "incompatible_record_version",
             ReaderError::PartialWrite => "partial_write",
             ReaderError::EmptyRecord => "empty_record",
+            ReaderError::UnrecoverableReaderCheckpoint { .. } => "unrecoverable_reader_checkpoint",
         }
     }
 
@@ -165,7 +185,9 @@ where
         let error_code = self.as_error_code();
 
         match self {
-            ReaderError::Io { .. } | ReaderError::EmptyRecord => None,
+            ReaderError::Io { .. }
+            | ReaderError::EmptyRecord
+            | ReaderError::UnrecoverableReaderCheckpoint { .. } => None,
             ReaderError::Deserialization { .. }
             | ReaderError::Checksum { .. }
             | ReaderError::Decode { .. }
@@ -210,6 +232,30 @@ impl<T: Bufferable> PartialEq for ReaderError<T> {
             (Self::Decode { .. }, Self::Decode { .. }) => true,
             (Self::Incompatible { reason: l_reason }, Self::Incompatible { reason: r_reason }) => {
                 l_reason == r_reason
+            }
+            (
+                Self::UnrecoverableReaderCheckpoint {
+                    reader_file_id: l_reader_file_id,
+                    writer_file_id: l_writer_file_id,
+                    reader_last_record_id: l_reader_last_record_id,
+                    data_file_id: l_data_file_id,
+                    reason: l_reason,
+                    ..
+                },
+                Self::UnrecoverableReaderCheckpoint {
+                    reader_file_id: r_reader_file_id,
+                    writer_file_id: r_writer_file_id,
+                    reader_last_record_id: r_reader_last_record_id,
+                    data_file_id: r_data_file_id,
+                    reason: r_reason,
+                    ..
+                },
+            ) => {
+                l_reader_file_id == r_reader_file_id
+                    && l_writer_file_id == r_writer_file_id
+                    && l_reader_last_record_id == r_reader_last_record_id
+                    && l_data_file_id == r_data_file_id
+                    && l_reason == r_reason
             }
             _ => core::mem::discriminant(self) == core::mem::discriminant(other),
         }

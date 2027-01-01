@@ -1,12 +1,22 @@
-use std::time::Duration;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use tokio::time::timeout;
 use tracing::Instrument;
 
 use crate::{
     assert_reader_last_writer_next_positions,
-    test::{SizedRecord, acknowledge, install_tracing_helpers, with_temp_dir},
-    variants::disk_v2::tests::{create_default_buffer_v2, read_next_some, set_file_length},
+    buffer_usage_data::BufferUsageHandle,
+    test::{MultiEventRecord, SizedRecord, acknowledge, install_tracing_helpers, with_temp_dir},
+    variants::disk_v2::{
+        Buffer, BufferError, BufferReader, BufferWriter, DiskBufferConfig, DiskBufferConfigBuilder,
+        Filesystem, Ledger, ProductionFilesystem,
+        tests::{create_default_buffer_v2, read_next_some, set_file_length},
+        writer::RecordWriter,
+    },
 };
 
 #[tokio::test]
@@ -321,4 +331,324 @@ async fn reader_does_not_acknowledge_records_replayed_during_initialization() {
 
     let parent = trace_span!("reader_does_not_acknowledge_records_replayed_during_initialization");
     fut.instrument(parent.or_current()).await;
+}
+
+// The disk-v2 unit-test build caps `MAX_FILE_ID` at 6, so the 67/68 file IDs reported in
+// https://github.com/vectordotdev/vector/issues/27326 are modeled as writer file 1 / reader file 2.
+// The record IDs are the reported ones.
+const WRITER_FILE_ID: u16 = 1;
+const READER_FILE_ID: u16 = 2;
+const REPORTED_READER_LAST: u64 = 944_257_192_911;
+const REPORTED_WRITER_NEXT: u64 = 944_257_287_375;
+const REPORTED_RECORDS: [(u64, u32); 3] = [
+    (REPORTED_READER_LAST, 1),
+    (REPORTED_READER_LAST + 1, 90_000),
+    (REPORTED_READER_LAST + 90_001, 4_463),
+];
+
+fn reader_ahead_config(data_dir: PathBuf) -> DiskBufferConfig<ProductionFilesystem> {
+    DiskBufferConfigBuilder::from_path(data_dir)
+        .max_data_file_size(250_000)
+        .max_record_size(250_000)
+        .build()
+        .expect("creating buffer config should not fail")
+}
+
+async fn file_len(path: &Path) -> u64 {
+    tokio::fs::metadata(path)
+        .await
+        .expect("metadata should load")
+        .len()
+}
+
+/// Persists a ledger whose reader file ID is one ahead of the writer file ID, with `records`, given
+/// as `(record ID, event count)`, in the writer file. The reader file is never created, and neither
+/// is the writer file when `records` is empty. Returns the writer file path and its size after each
+/// record.
+async fn prepare_reader_ahead_state(
+    data_dir: PathBuf,
+    records: &[(u64, u32)],
+    reader_last_record_id: u64,
+    writer_next_record_id: u64,
+) -> (PathBuf, Vec<u64>) {
+    let ledger = Ledger::load_or_create(reader_ahead_config(data_dir), BufferUsageHandle::noop())
+        .await
+        .expect("ledger should load");
+    for _ in 0..WRITER_FILE_ID {
+        ledger.state().increment_writer_file_id();
+    }
+    for _ in 0..READER_FILE_ID {
+        ledger.increment_acked_reader_file_id();
+    }
+    // SAFETY: The test exclusively owns the ledger.
+    unsafe {
+        ledger
+            .state()
+            .unsafe_set_writer_next_record_id(writer_next_record_id);
+    }
+    ledger
+        .state()
+        .increment_last_reader_record_id(reader_last_record_id);
+    ledger.flush().expect("ledger flush should not fail");
+
+    let writer_path = ledger.get_data_file_path(WRITER_FILE_ID);
+    let mut record_ends = Vec::new();
+    if !records.is_empty() {
+        let data_file = ledger
+            .filesystem()
+            .open_file_writable_atomic(&writer_path)
+            .await
+            .expect("data file should be created");
+        let mut writer = RecordWriter::new(
+            data_file,
+            0,
+            ledger.config().write_buffer_size,
+            ledger.config().max_data_file_size,
+            ledger.config().max_record_size,
+        );
+        let mut file_size = 0;
+        for &(record_id, events) in records {
+            let (written, _) = writer
+                .write_record(record_id, MultiEventRecord::new(events))
+                .await
+                .expect("record write should not fail");
+            file_size += written as u64;
+            record_ends.push(file_size);
+        }
+        writer.flush().await.expect("flush should not fail");
+        writer.sync_all().await.expect("sync should not fail");
+    }
+
+    (writer_path, record_ends)
+}
+
+type MultiEventBuffer = (
+    BufferWriter<MultiEventRecord, ProductionFilesystem>,
+    BufferReader<MultiEventRecord, ProductionFilesystem>,
+    Arc<Ledger<ProductionFilesystem>>,
+);
+
+async fn start_reader_ahead_buffer(
+    data_dir: PathBuf,
+) -> Result<MultiEventBuffer, BufferError<MultiEventRecord>> {
+    timeout(
+        Duration::from_secs(5),
+        Buffer::from_config_inner(reader_ahead_config(data_dir), BufferUsageHandle::noop()),
+    )
+    .await
+    .expect("startup must not hang")
+}
+
+#[tokio::test]
+async fn reader_ahead_recovers_reported_state() {
+    let _a = install_tracing_helpers();
+
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let (writer_path, record_ends) = prepare_reader_ahead_state(
+                data_dir.clone(),
+                &REPORTED_RECORDS,
+                REPORTED_READER_LAST,
+                REPORTED_WRITER_NEXT,
+            )
+            .await;
+            let [_, second, third] = REPORTED_RECORDS.map(|(_, n)| MultiEventRecord::new(n));
+
+            // Read both unread records, then stop without acknowledging them, as a crash would.
+            let (writer, mut reader, ledger) = start_reader_ahead_buffer(data_dir.clone())
+                .await
+                .expect("startup should succeed");
+            assert_eq!(WRITER_FILE_ID, ledger.get_current_reader_file_id());
+            assert_eq!(WRITER_FILE_ID, ledger.get_current_writer_file_id());
+            assert_eq!(
+                record_ends[2] - record_ends[0],
+                ledger.get_total_buffer_size()
+            );
+            assert_eq!(record_ends[2], file_len(&writer_path).await);
+            tokio::task::yield_now().await;
+            assert_eq!(second, read_next_some(&mut reader).await);
+            assert_eq!(third, read_next_some(&mut reader).await);
+            assert_reader_last_writer_next_positions!(
+                ledger,
+                REPORTED_READER_LAST,
+                REPORTED_WRITER_NEXT
+            );
+            ledger.flush().expect("ledger flush should not fail");
+            drop(reader);
+            drop(writer);
+            drop(ledger);
+
+            // The rewound checkpoint was persisted, and both records are still unread.
+            let (mut writer, mut reader, ledger) = start_reader_ahead_buffer(data_dir)
+                .await
+                .expect("restart should succeed");
+            assert_eq!(WRITER_FILE_ID, ledger.get_current_reader_file_id());
+            let record = read_next_some(&mut reader).await;
+            assert_eq!(second, record);
+            acknowledge(record).await;
+            let record = read_next_some(&mut reader).await;
+            assert_eq!(third, record);
+            assert_reader_last_writer_next_positions!(
+                ledger,
+                REPORTED_READER_LAST + 90_000,
+                REPORTED_WRITER_NEXT
+            );
+            acknowledge(record).await;
+
+            // The writer then rolls over to the file that the reader was waiting for.
+            let rollover = MultiEventRecord::new(180_000);
+            writer
+                .write_record(rollover.clone())
+                .await
+                .expect("write should not fail");
+            writer.flush().await.expect("flush should not fail");
+            assert_eq!(READER_FILE_ID, ledger.get_current_writer_file_id());
+            assert_eq!(rollover, read_next_some(&mut reader).await);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn reader_ahead_recovers_checkpoint_just_before_first_record() {
+    let _a = install_tracing_helpers();
+
+    // The checkpoint is either zero or at the end of an earlier, already deleted file.
+    for reader_last in [0, 5] {
+        with_temp_dir(|dir| {
+            let data_dir = dir.to_path_buf();
+
+            async move {
+                let first = reader_last + 1;
+                prepare_reader_ahead_state(data_dir.clone(), &[(first, 2)], reader_last, first + 2)
+                    .await;
+
+                let (_writer, mut reader, ledger) = start_reader_ahead_buffer(data_dir)
+                    .await
+                    .expect("startup should succeed");
+                assert_eq!(WRITER_FILE_ID, ledger.get_current_reader_file_id());
+                let record = timeout(Duration::from_secs(5), read_next_some(&mut reader))
+                    .await
+                    .expect("read must not hang");
+                assert_eq!(MultiEventRecord::new(2), record);
+                assert_reader_last_writer_next_positions!(ledger, reader_last, first + 2);
+            }
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn reader_ahead_traverses_corrupt_acknowledged_record() {
+    let _a = install_tracing_helpers();
+
+    with_temp_dir(|dir| {
+        let data_dir = dir.to_path_buf();
+
+        async move {
+            let records = [(1, 1), (2, 1), (3, 2), (5, 3)];
+            let (writer_path, _) =
+                prepare_reader_ahead_state(data_dir.clone(), &records, 2, 8).await;
+
+            // Flip a payload byte of record 1, which follows its 8-byte length delimiter. The frame
+            // stays complete, but its checksum no longer matches.
+            let mut data = tokio::fs::read(&writer_path)
+                .await
+                .expect("read should not fail");
+            data[8] ^= 1;
+            tokio::fs::write(&writer_path, data)
+                .await
+                .expect("write should not fail");
+
+            let (_writer, mut reader, ledger) = start_reader_ahead_buffer(data_dir)
+                .await
+                .expect("startup should succeed");
+            assert_eq!(MultiEventRecord::new(2), read_next_some(&mut reader).await);
+            assert_eq!(MultiEventRecord::new(3), read_next_some(&mut reader).await);
+            assert_reader_last_writer_next_positions!(ledger, 2, 8);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn reader_ahead_fails_when_unread_records_cannot_be_located() {
+    let _a = install_tracing_helpers();
+
+    let missing = "required writer data file is missing";
+    let unrecoverable = "contained no recoverable unread records after writer validation";
+    // Records, reader last ID, writer next ID, whether the last record is torn, expected reason.
+    let cases = [
+        // The checkpoint falls inside a multi-event record.
+        (
+            &[(1, 1), (2, 4)][..],
+            3,
+            6,
+            false,
+            "falls inside record 2..=5",
+        ),
+        // Records between the checkpoint and the first retained record are gone.
+        (
+            &[(5, 2)][..],
+            2,
+            7,
+            false,
+            "precedes the next valid record (5)",
+        ),
+        (
+            &[(5, 2)][..],
+            0,
+            7,
+            false,
+            "precedes the next valid record (5)",
+        ),
+        // The writer file does not exist. Writer validation creates it before recovery runs.
+        (&[][..], 1, 6, false, missing),
+        // Writer validation truncates the only unread record.
+        (&[(2, 4)][..], 1, 6, true, unrecoverable),
+        (&[(1, 1), (2, 4)][..], 1, 6, true, unrecoverable),
+    ];
+
+    for (records, reader_last, writer_next, torn, reason) in cases {
+        with_temp_dir(|dir| {
+            let data_dir = dir.to_path_buf();
+
+            async move {
+                let (writer_path, mut record_ends) =
+                    prepare_reader_ahead_state(data_dir.clone(), records, reader_last, writer_next)
+                        .await;
+                if torn {
+                    let full_len = record_ends.pop().expect("a torn case needs a record");
+                    set_file_length(&writer_path, full_len, full_len - 8)
+                        .await
+                        .expect("truncation should not fail");
+                }
+
+                let Err(error) = start_reader_ahead_buffer(data_dir.clone()).await else {
+                    panic!("startup should fail: {reason}");
+                };
+                let message = error.to_string();
+                assert!(message.contains(reason), "{message}");
+
+                // Every complete record and the durable checkpoint are left as they were.
+                assert_eq!(
+                    record_ends.last().copied().unwrap_or(0),
+                    file_len(&writer_path).await,
+                    "{message}"
+                );
+                let ledger = Ledger::load_or_create(
+                    reader_ahead_config(data_dir),
+                    BufferUsageHandle::noop(),
+                )
+                .await
+                .expect("ledger should load");
+                assert_eq!(READER_FILE_ID, ledger.get_current_reader_file_id());
+                assert_eq!(WRITER_FILE_ID, ledger.get_current_writer_file_id());
+                assert_reader_last_writer_next_positions!(ledger, reader_last, writer_next);
+            }
+        })
+        .await;
+    }
 }
