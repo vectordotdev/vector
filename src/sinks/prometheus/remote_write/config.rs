@@ -96,7 +96,8 @@ pub(crate) struct RemoteWriteConfig {
     /// The amount of time, in seconds, that incremental metrics will persist in the internal metrics cache
     /// after having not been updated before they expire and are removed.
     ///
-    /// If unset, sending unique incremental metrics to this sink will cause indefinite memory growth.
+    /// Counters accumulate separately for each tenant. If unset, sending unique combinations
+    /// of tenants and incremental metric series can cause indefinite memory growth.
     #[serde(skip_serializing_if = "crate::serde::is_default")]
     pub expire_metrics_secs: Option<f64>,
 

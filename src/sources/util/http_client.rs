@@ -11,7 +11,7 @@
 // Okta source only imports defaults but doesn't use the rest of the client
 #![cfg_attr(feature = "sources-okta", allow(dead_code))]
 
-use std::{collections::HashMap, future::ready, time::Duration};
+use std::{collections::HashMap, time::Duration};
 
 use bytes::Bytes;
 use futures_util::{FutureExt, Stream, StreamExt, stream, stream::BoxStream};
@@ -253,17 +253,29 @@ pub(crate) async fn call<
 pub(crate) async fn run<S, C>(
     requests: S,
     options: RequestOptions,
-    mut out: SourceSender,
+    out: SourceSender,
 ) -> vector_lib::source_sender::SendResult
 where
     S: Stream<Item = (Uri, C)> + Send,
     C: HttpClientContext + Send + 'static,
 {
-    let mut stream = requests
-        .map(move |(url, context)| send_request(&options, url, context))
+    let stream = requests
+        .map(move |(url, context)| {
+            send_request(&options, url, context)
+                .into_stream()
+                .flat_map(stream::iter)
+                .boxed()
+        })
         .flatten_unordered(None)
         .boxed();
 
+    forward(stream, out).await
+}
+
+pub(crate) async fn forward(
+    mut stream: BoxStream<'_, Event>,
+    mut out: SourceSender,
+) -> vector_lib::source_sender::SendResult {
     match out.send_event_stream(&mut stream).await {
         Ok(()) => {
             debug!("Finished sending.");
@@ -277,12 +289,12 @@ where
     }
 }
 
-/// Sends one request and returns the events that `context` produces from the response.
-fn send_request<C: HttpClientContext + Send + 'static>(
+/// Returns one enriched batch per request. Failures emit diagnostics and return an empty batch.
+pub(crate) fn send_request<C: HttpClientContext + Send + 'static>(
     options: &RequestOptions,
     base_url: Uri,
     mut context: C,
-) -> BoxStream<'static, Event> {
+) -> impl Future<Output = Vec<Event>> + Send + use<C> {
     let client = options.client.clone();
     let timeout = options.timeout;
     let endpoint = base_url.to_string();
@@ -351,9 +363,8 @@ fn send_request<C: HttpClientContext + Send + 'static>(
                 Err(format!("Timeout error: request exceeded {}s", timeout.as_secs_f64()).into())
             }
         })
-        .into_stream()
-        .filter_map(move |response| {
-            ready(match response {
+        .map(move |response| {
+            match response {
                 Ok((header, body)) if header.status == StatusCode::OK => {
                     context.on_response(&url, &header, &body).map(|mut events| {
                         let byte_size = if events.is_empty() {
@@ -380,7 +391,7 @@ fn send_request<C: HttpClientContext + Send + 'static>(
                         // that the byte sizes are accurate.
                         context.enrich_events(&mut events);
 
-                        stream::iter(events)
+                        events
                     })
                 }
                 Ok((header, _)) => {
@@ -398,10 +409,9 @@ fn send_request<C: HttpClientContext + Send + 'static>(
                     });
                     None
                 }
-            })
+            }
+            .unwrap_or_default()
         })
-        .flatten()
-        .boxed()
 }
 
 #[cfg(test)]

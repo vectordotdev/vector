@@ -132,6 +132,38 @@ generated: components: sources: prometheus_scrape: configuration: {
 			unit:    "seconds"
 		}
 	}
+	send_stale_markers: {
+		description: """
+			Emit Prometheus stale markers for gauges and counters from static targets.
+
+			A missing series gets one marker on the next scrape. A failed scrape marks all
+			previously seen series for that target stale. Shutdown and reload discard state.
+			Discovered Kubernetes targets, histograms and summaries get no markers. Untyped
+			samples are parsed as gauges. Use one sample per series per scrape.
+
+			Scrapes of each target run sequentially. All samples use scrape time instead
+			of exporter timestamps. Separate timestamp groups for the same histogram or
+			summary receive consecutive milliseconds in event order. The next scrape
+			starts after the latest assigned timestamp, even if the clock moves backward.
+			Memory use scales with the scrape size. Ensure targets have distinct labels, for example
+			with `endpoint_tag` and `honor_labels: false`.
+
+			For `prometheus_remote_write`, set `batch.aggregate: false` to retain every sample
+			and `request.concurrency: 1` to preserve request order. Transforms must preserve
+			the exact NaN bits and series labels.
+
+			Empty and absent labels match during scraping. Markers retain the last sample's
+			original labels for tenant routing. After routing, the remote-write sink
+			omits empty label values before grouping samples into series.
+
+			A histogram or summary suppresses markers for matching component series.
+			Route these metrics to the same tenant as their earlier scalar samples.
+			Remote write evaluates tenant templates before expanding aggregates, so a
+			name-based template can leave the old tenant without a marker.
+			"""
+		required: false
+		type: bool: default: false
+	}
 	targets: {
 		description: """
 			Targets to scrape metrics from: fixed URLs, or Pods discovered automatically in Kubernetes.
