@@ -567,6 +567,8 @@ h2 = { version = "0.4.11", default-features = false }
 itertools.workspace = true
 libc.workspace = true
 proptest.workspace = true
+# The `http` sink OTLP trace tests decode request bodies.
+prost.workspace = true
 quickcheck.workspace = true
 rstest = { version = "0.26.1" }
 rustls.workspace = true

@@ -30,6 +30,22 @@ pub(super) struct HttpEncoder {
 }
 
 impl HttpEncoder {
+    /// Whether this encoder serializes with the `otlp` codec.
+    #[cfg_attr(not(feature = "codecs-opentelemetry"), expect(clippy::unused_self))]
+    pub(super) const fn is_otlp(&self) -> bool {
+        #[cfg(feature = "codecs-opentelemetry")]
+        {
+            matches!(
+                self.encoder.serializer(),
+                vector_lib::codecs::encoding::Serializer::Otlp(_)
+            )
+        }
+        #[cfg(not(feature = "codecs-opentelemetry"))]
+        {
+            false
+        }
+    }
+
     /// Creates a new `HttpEncoder`.
     pub(super) const fn new(
         encoder: Encoder<Framer>,
@@ -70,20 +86,69 @@ impl SinkEncoder<Vec<Event>> for HttpEncoder {
             body.put_u8(b'[');
         }
 
+        // An OTLP trace whose spans were all rejected encodes to nothing, and the codec
+        // already counted its spans as discarded. Other codecs can also write zero bytes
+        // without reporting a discard, so they stay in the sent count.
+        #[cfg(all(feature = "codecs-opentelemetry", feature = "typed-trace"))]
+        if self.is_otlp() {
+            encoder.set_allow_empty_otlp_trace_output(true);
+        }
+        let skip_empty_otlp = cfg!(feature = "typed-trace") && self.is_otlp();
+        let has_traces = self.group_native_otlp_logs
+            && skip_empty_otlp
+            && events.iter().any(|event| matches!(event, Event::Trace(_)));
         let mut events = events.into_iter().map(|mut event| {
             self.transformer.transform(&mut event);
-            byte_size.add_event(&event, event.estimated_json_encoded_size_of());
             event
         });
         encoder
             .encode_batch_with(n_events, |encoder| {
-                if self.group_native_otlp_logs {
+                if has_traces {
+                    // Encode non-trace events through `encode_batch_into` so adjacent native logs
+                    // still group, while measuring `Event::Trace` individually so rejected traces
+                    // that write zero bytes are omitted from the sent and metadata event counts.
+                    let mut pending = Vec::new();
+                    for event in events {
+                        if matches!(event, Event::Trace(_)) {
+                            if !pending.is_empty() {
+                                encoder.encode_batch_into(pending.drain(..), &mut body)?;
+                            }
+                            let json_size = event.estimated_json_encoded_size_of();
+                            let tags = byte_size.event_tags(&event);
+                            let body_len = body.len();
+                            encoder.encode_into(event, &mut body)?;
+                            if body.len() > body_len {
+                                byte_size.add_event_tags(tags, json_size);
+                            }
+                        } else {
+                            byte_size.add_event(&event, event.estimated_json_encoded_size_of());
+                            pending.push(event);
+                        }
+                    }
+                    if !pending.is_empty() {
+                        encoder.encode_batch_into(pending, &mut body)?;
+                    }
+                    Ok(())
+                } else if self.group_native_otlp_logs {
+                    let events = events.inspect(|event| {
+                        byte_size.add_event(event, event.estimated_json_encoded_size_of());
+                    });
                     encoder.encode_batch_into(events, &mut body)
                 } else {
-                    events.try_for_each(|event| encoder.encode_into(event, &mut body))
+                    events.try_for_each(|event| {
+                        let is_trace = matches!(event, Event::Trace(_));
+                        let json_size = event.estimated_json_encoded_size_of();
+                        let tags = byte_size.event_tags(&event);
+                        let body_len = body.len();
+                        encoder.encode_into(event, &mut body)?;
+                        if !skip_empty_otlp || !is_trace || body.len() > body_len {
+                            byte_size.add_event_tags(tags, json_size);
+                        }
+                        Ok(())
+                    })
                 }
             })
-            .map_err(|_| io::Error::other("unable to encode event"))?;
+            .map_err(io::Error::other)?;
 
         match (self.encoder.serializer(), self.encoder.framer()) {
             (Json(_), NewlineDelimited(_)) if !body.is_empty() => {

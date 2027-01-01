@@ -73,6 +73,11 @@ impl OtlpSerializerConfig {
 /// Native Vector logs and metrics are converted to `ExportLogsServiceRequest` and
 /// `ExportMetricsServiceRequest`. The conversions are the inverse of what the `opentelemetry`
 /// source does when decoding, ensuring round-trip compatibility.
+///
+/// When the `typed-trace` feature is enabled, trace events, including native traces (one
+/// flattened span from the `opentelemetry` source without `use_otlp_decoding`), are converted
+/// through the typed trace model. Callers that opt in via [`Self::set_allow_empty_trace_output`]
+/// receive zero bytes when every span is rejected; other callers receive an encode error.
 #[derive(Debug, Clone)]
 #[allow(dead_code)] // Fields will be used once encoding is implemented
 pub struct OtlpSerializer {
@@ -82,6 +87,8 @@ pub struct OtlpSerializer {
     options: Options,
     #[cfg(feature = "typed-trace")]
     trace_reporter: OtlpTraceReporter,
+    #[cfg(feature = "typed-trace")]
+    allow_empty_trace_output: bool,
 }
 
 impl OtlpSerializer {
@@ -122,7 +129,20 @@ impl OtlpSerializer {
             options,
             #[cfg(feature = "typed-trace")]
             trace_reporter: OtlpTraceReporter::default(),
+            #[cfg(feature = "typed-trace")]
+            allow_empty_trace_output: false,
         })
+    }
+
+    /// Allows a trace whose spans are all rejected to encode to zero bytes instead of returning
+    /// an error.
+    ///
+    /// Temporary RFC 25329 Stage 2 scaffolding: only batching sinks that skip empty bodies and
+    /// adjust their counts (currently `http`) should opt in; other sinks get an encode error so
+    /// they never publish empty records. Removed once Stage 3/4 moves conversion before batching.
+    #[cfg(feature = "typed-trace")]
+    pub const fn set_allow_empty_trace_output(&mut self, allow: bool) {
+        self.allow_empty_trace_output = allow;
     }
 
     #[cfg(feature = "typed-trace")]
@@ -193,7 +213,12 @@ impl Encoder<Event> for OtlpSerializer {
                 }
             }
             #[cfg(feature = "typed-trace")]
-            Event::Trace(trace) => encode_typed_trace(trace, buffer, &mut self.trace_reporter),
+            Event::Trace(trace) => encode_typed_trace(
+                trace,
+                buffer,
+                &mut self.trace_reporter,
+                self.allow_empty_trace_output,
+            ),
             #[cfg(not(feature = "typed-trace"))]
             Event::Trace(trace) => {
                 if trace.contains(event_path!(RESOURCE_SPANS_JSON_FIELD)) {
@@ -215,21 +240,35 @@ impl Encoder<Event> for OtlpSerializer {
 
 /// Encodes a trace through the typed model (RFC 25329).
 ///
-/// Reported conversion issues do not fail the event: accepted spans are still encoded. The
-/// error return is reserved for a conversion that cannot interpret the legacy layout.
+/// Reported conversion issues do not fail the event while accepted spans remain. When every span
+/// is rejected, callers that opted in via `allow_empty_trace_output` receive `Ok(())` with zero
+/// bytes written (and span discards recorded here); other callers receive an `Err` without
+/// recording span discards so `Encoder`'s `EncoderSerializeError` counts the dropped event once.
 #[cfg(feature = "typed-trace")]
 fn encode_typed_trace(
     trace: vector_core::event::TraceEvent,
     buffer: &mut BytesMut,
     reporter: &mut OtlpTraceReporter,
+    allow_empty_trace_output: bool,
 ) -> vector_common::Result<()> {
     use opentelemetry_proto::{
         proto::collector::trace::v1::ExportTraceServiceRequest, typed_trace::legacy_to_typed,
     };
 
-    let events = legacy_to_typed(trace, reporter)?;
+    let mut event_reporter = EventTraceReporter::default();
+    let events = legacy_to_typed(trace, &mut event_reporter)?;
+    if events.is_empty() {
+        if allow_empty_trace_output {
+            reporter.record_discards(event_reporter.discards);
+            return Ok(());
+        }
+        // Returning Err lets `EncoderSerializeError` emit the single dropped-event metric.
+        return Err("Trace event has no spans that can be encoded as OTLP.".into());
+    }
     // Sinks take finalizers before encoding, so dropping these releases nothing early.
-    let (request, _finalizers) = ExportTraceServiceRequest::from_events(events, reporter);
+    let (request, _finalizers) =
+        ExportTraceServiceRequest::from_events(events, &mut event_reporter);
+    reporter.record_discards(event_reporter.discards);
     request.encode(buffer).map_err(Into::into)
 }
 
@@ -241,16 +280,33 @@ struct OtlpTraceReporter {
 }
 
 #[cfg(feature = "typed-trace")]
-impl vector_core::event::typed_trace::TraceConversionReporter for OtlpTraceReporter {
-    fn report(&mut self, issue: vector_core::event::typed_trace::TraceConversionIssue<'_>) {
-        let discarded = drops_span(&issue);
-        emit(OtlpTraceConversionError { issue });
-        if discarded {
-            match &mut self.deferred_discards {
-                Some(count) => *count += 1,
-                None => emit_span_discards(1),
-            }
+impl OtlpTraceReporter {
+    fn record_discards(&mut self, count: usize) {
+        if count == 0 {
+            return;
         }
+        match &mut self.deferred_discards {
+            Some(total) => *total += count,
+            None => emit_span_discards(count),
+        }
+    }
+}
+
+/// Per-event reporter that emits error metrics immediately and buffers span-discard counts until
+/// `encode_typed_trace` knows whether the event will return `Ok` or `Err`.
+#[cfg(feature = "typed-trace")]
+#[derive(Default)]
+struct EventTraceReporter {
+    discards: usize,
+}
+
+#[cfg(feature = "typed-trace")]
+impl vector_core::event::typed_trace::TraceConversionReporter for EventTraceReporter {
+    fn report(&mut self, issue: vector_core::event::typed_trace::TraceConversionIssue<'_>) {
+        if drops_span(&issue) {
+            self.discards += 1;
+        }
+        emit(OtlpTraceConversionError { issue });
     }
 }
 
@@ -477,6 +533,204 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[cfg(feature = "typed-trace")]
+    mod native_traces {
+        use opentelemetry_proto::proto::collector::trace::v1::ExportTraceServiceRequest;
+        use opentelemetry_proto::proto::{
+            common::v1::{AnyValue, KeyValue, any_value::Value as PBValue},
+            resource::v1::Resource,
+            trace::v1::{ResourceSpans, ScopeSpans, Span},
+        };
+
+        use super::*;
+        use crate::encoding::{
+            Encoder as CodecEncoder, Framer, LengthDelimitedEncoder, Serializer,
+        };
+
+        const TRACE_ID: [u8; 16] = [1; 16];
+        const SPAN_ID: [u8; 8] = [2; 8];
+
+        /// Decode one span the way the `opentelemetry` source does without
+        /// `use_otlp_decoding`, giving a flattened native trace event.
+        fn flattened_trace(trace_id: &[u8], end_time_unix_nano: u64) -> Event {
+            let resource_spans = ResourceSpans {
+                resource: Some(Resource {
+                    attributes: vec![KeyValue {
+                        key: "service.name".into(),
+                        value: Some(AnyValue {
+                            value: Some(PBValue::StringValue("checkout".into())),
+                        }),
+                    }],
+                    ..Default::default()
+                }),
+                scope_spans: vec![ScopeSpans {
+                    scope: None,
+                    spans: vec![Span {
+                        trace_id: trace_id.to_vec(),
+                        span_id: SPAN_ID.to_vec(),
+                        name: "GET /cart".into(),
+                        kind: 2,
+                        start_time_unix_nano: 1_000,
+                        end_time_unix_nano,
+                        ..Default::default()
+                    }],
+                    schema_url: String::new(),
+                }],
+                schema_url: String::new(),
+            };
+            let mut events: Vec<Event> = resource_spans.into_event_iter().collect();
+            assert_eq!(events.len(), 1);
+            events.remove(0)
+        }
+
+        fn capture_metrics(encode: impl FnOnce()) -> Vec<vector_core::event::Metric> {
+            vector_core::metrics::init_test();
+            let controller = vector_core::metrics::Controller::get().unwrap();
+            controller.reset();
+            encode();
+            controller.capture_metrics()
+        }
+
+        #[test]
+        fn flattened_trace_is_converted() {
+            let mut buffer = BytesMut::new();
+            OtlpSerializer::new()
+                .unwrap()
+                .encode(flattened_trace(&TRACE_ID, 2_000), &mut buffer)
+                .expect("native trace must be converted, not rejected");
+
+            let request = ExportTraceServiceRequest::decode(buffer.freeze()).unwrap();
+            assert_eq!(request.resource_spans.len(), 1);
+            let resource_spans = &request.resource_spans[0];
+            let resource = resource_spans.resource.as_ref().unwrap();
+            assert_eq!(resource.attributes[0].key, "service.name");
+            let spans = &resource_spans.scope_spans[0].spans;
+            assert_eq!(spans.len(), 1);
+            assert_eq!(spans[0].trace_id, TRACE_ID);
+            assert_eq!(spans[0].span_id, SPAN_ID);
+            assert_eq!(spans[0].name, "GET /cart");
+            assert_eq!(spans[0].kind, 2);
+            assert_eq!(spans[0].start_time_unix_nano, 1_000);
+            assert_eq!(spans[0].end_time_unix_nano, 2_000);
+        }
+
+        #[test]
+        fn trace_with_only_rejected_spans_encodes_nothing_when_opted_in() {
+            let mut buffer = BytesMut::new();
+            let metrics = capture_metrics(|| {
+                let mut serializer = OtlpSerializer::new().unwrap();
+                serializer.set_allow_empty_trace_output(true);
+                serializer
+                    .encode(flattened_trace(&[0; 16], 2_000), &mut buffer)
+                    .expect("rejected spans are omitted when caller opts in");
+            });
+            assert!(buffer.is_empty());
+            assert!(
+                metrics.iter().any(|metric| {
+                    metric.name() == "component_errors_total"
+                        && metric.tag_matches("error_code", "invalid_trace_id")
+                }),
+                "expected invalid_trace_id in {metrics:?}"
+            );
+            assert!(
+                metrics.iter().any(|metric| {
+                    metric.name() == "component_discarded_events_total"
+                        && metric.tag_matches("intentional", "false")
+                }),
+                "expected the empty trace to count as a discarded event in {metrics:?}"
+            );
+        }
+
+        #[test]
+        fn trace_with_only_rejected_spans_errors_by_default_and_counts_discard_once() {
+            let mut encoder =
+                CodecEncoder::<()>::new(Serializer::Otlp(OtlpSerializer::new().unwrap()));
+            let mut buffer = BytesMut::new();
+            let metrics = capture_metrics(|| {
+                let err = encoder
+                    .encode(flattened_trace(&[0; 16], 2_000), &mut buffer)
+                    .expect_err("callers that do not opt in must get an encode error");
+                assert!(err.to_string().contains("no spans"), "{err}");
+            });
+            assert!(buffer.is_empty());
+            let discarded: f64 = metrics
+                .iter()
+                .filter(|metric| metric.name() == "component_discarded_events_total")
+                .map(|metric| match metric.value() {
+                    vector_core::event::MetricValue::Counter { value } => *value,
+                    other => panic!("unexpected metric value {other:?}"),
+                })
+                .sum();
+            assert_eq!(
+                discarded, 1.0,
+                "expected exactly one discard from EncoderSerializeError, got {metrics:?}"
+            );
+        }
+
+        #[test]
+        fn length_delimited_framing_is_skipped_when_opted_in_trace_encodes_nothing() {
+            let mut encoder = CodecEncoder::<Framer>::new(
+                Framer::LengthDelimited(LengthDelimitedEncoder::default()),
+                Serializer::Otlp(OtlpSerializer::new().unwrap()),
+            );
+            encoder.set_allow_empty_otlp_trace_output(true);
+
+            let mut buffer = BytesMut::new();
+            encoder
+                .encode(flattened_trace(&[0; 16], 2_000), &mut buffer)
+                .expect("opted-in empty trace succeeds");
+            assert!(
+                buffer.is_empty(),
+                "framer must not emit a zero-length prefix for empty OTLP output"
+            );
+
+            // Non-trace events that serialize to zero bytes (e.g. an empty `resourceLogs`
+            // envelope) must still be framed normally.
+            let mut empty_log = vector_core::event::LogEvent::default();
+            empty_log.insert(
+                event_path!(RESOURCE_LOGS_JSON_FIELD),
+                vrl::value::Value::Array(Vec::new()),
+            );
+            encoder
+                .encode(Event::Log(empty_log), &mut buffer)
+                .expect("empty resourceLogs envelope succeeds");
+            assert_eq!(
+                buffer.as_ref(),
+                &[0, 0, 0, 0],
+                "empty OTLP log envelope must keep its length-delimited frame"
+            );
+        }
+
+        #[test]
+        fn reversed_timestamps_are_reported_and_the_span_is_still_encoded() {
+            let mut buffer = BytesMut::new();
+            let metrics = capture_metrics(|| {
+                OtlpSerializer::new()
+                    .unwrap()
+                    .encode(flattened_trace(&TRACE_ID, 500), &mut buffer)
+                    .expect("a clamped span is still encoded");
+            });
+
+            let request = ExportTraceServiceRequest::decode(buffer.freeze()).unwrap();
+            let span = &request.resource_spans[0].scope_spans[0].spans[0];
+            assert_eq!(span.start_time_unix_nano, 1_000);
+            assert_eq!(span.end_time_unix_nano, 1_000);
+            assert!(
+                metrics.iter().any(|metric| {
+                    metric.name() == "component_errors_total"
+                        && metric.tag_matches("error_code", "reversed_span_timestamps")
+                }),
+                "expected reversed_span_timestamps in {metrics:?}"
+            );
+            assert!(
+                metrics
+                    .iter()
+                    .all(|metric| metric.name() != "component_discarded_events_total"),
+                "a delivered span is not a discarded event: {metrics:?}"
+            );
+        }
+    }
 }
 
 /// A rejected span must not fail encoding of its accepted siblings.
@@ -633,10 +887,22 @@ mod typed_trace_tests {
     }
 
     #[test]
-    fn returns_ok_when_every_span_is_rejected() {
-        let request = encode(envelope(vec![span("dropped", 0, 1)]))
-            .expect("rejecting every span consumes the event without failing it");
-        assert_eq!(span_names(&request), Vec::<&str>::new());
+    fn returns_ok_when_every_span_is_rejected_and_opted_in() {
+        let mut serializer = OtlpSerializer::new().unwrap();
+        serializer.set_allow_empty_trace_output(true);
+        let mut buffer = BytesMut::new();
+        serializer
+            .encode(
+                Event::Trace(envelope(vec![span("dropped", 0, 1)])),
+                &mut buffer,
+            )
+            .expect("rejecting every span consumes the event without failing when opted in");
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn returns_err_when_every_span_is_rejected_without_opt_in() {
+        assert!(encode(envelope(vec![span("dropped", 0, 1)])).is_err());
     }
 
     #[test]
@@ -645,6 +911,15 @@ mod typed_trace_tests {
         event.metadata_mut().set_trace_layout(TraceLayout::Datadog);
         event.insert(event_path!("trace_id"), Value::from("1"));
 
-        assert!(encode(event).is_err());
+        let mut buffer = BytesMut::new();
+        let error = OtlpSerializer::new()
+            .unwrap()
+            .encode(Event::Trace(event), &mut buffer)
+            .expect_err("a Datadog trace is not an OTLP layout");
+        assert!(
+            error.to_string().contains("not a recognized OTLP layout"),
+            "{error}"
+        );
+        assert!(buffer.is_empty());
     }
 }
