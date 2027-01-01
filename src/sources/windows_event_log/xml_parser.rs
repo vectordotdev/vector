@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use metrics::counter;
-use quick_xml::{Reader, escape::unescape, events::Event as XmlEvent};
+use quick_xml::{Reader, escape::unescape, events::BytesRef, events::Event as XmlEvent};
 
 use super::config::WindowsEventLogConfig;
 use super::error::WindowsEventLogError;
@@ -127,7 +127,6 @@ pub(super) fn parse_system_section(xml: &str) -> SystemFields {
 
     let mut fields = SystemFields::default();
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut in_system = false;
     let mut text_target = TextTarget::None;
@@ -139,9 +138,16 @@ pub(super) fn parse_system_section(xml: &str) -> SystemFields {
         if iterations >= MAX_ITERATIONS {
             break;
         }
-        iterations += 1;
 
-        match reader.read_event() {
+        let event = reader.read_event();
+        // Reader trimming is off, so quick-xml now hands over whitespace-only text
+        // (indentation between elements) that it skipped while `trim_text` was set.
+        // Process such events without spending iteration budget on them.
+        if !matches!(&event, Ok(XmlEvent::Text(text)) if text.chars().all(is_xml_whitespace)) {
+            iterations += 1;
+        }
+
+        match event {
             Ok(XmlEvent::Start(e)) => {
                 let local = e.name().local_name();
                 let local = local.as_ref();
@@ -202,6 +208,19 @@ pub(super) fn parse_system_section(xml: &str) -> SystemFields {
                     }
                 }
             }
+            Ok(XmlEvent::GeneralRef(e)) => {
+                // quick-xml splits element text around entity references and hands each
+                // reference over as its own event, so they must be expanded here or every
+                // `&amp;`-style reference would be silently dropped from the value.
+                if in_system
+                    && text_target != TextTarget::None
+                    && let Some(text) = expand_entity_ref(&e)
+                {
+                    if text_buf.len() + text.len() <= 4096 {
+                        text_buf.push_str(&text);
+                    }
+                }
+            }
             Ok(XmlEvent::End(e)) => {
                 let local = e.name().local_name();
                 let local = local.as_ref();
@@ -249,6 +268,32 @@ fn parse_keywords_hex(s: &str) -> u64 {
         .and_then(|hex| u64::from_str_radix(hex, 16).ok())
         .or_else(|| s.parse::<u64>().ok())
         .unwrap_or(0)
+}
+
+/// Whether `c` is XML whitespace — the exact character set quick-xml's
+/// `trim_text(true)` used to strip before trimming was disabled here. Unlike
+/// `str::trim()` this leaves non-XML Unicode whitespace, such as U+00A0, in place.
+fn is_xml_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n')
+}
+
+/// Expand an XML entity reference such as `&amp;` or `&#x3C;` to its text.
+///
+/// Numeric character references are resolved with quick-xml's own resolver; the five
+/// predefined entities are expanded here. Unknown named references return `None` and are
+/// dropped, matching how `unescape` fails on them for text events.
+fn expand_entity_ref(reference: &BytesRef<'_>) -> Option<String> {
+    if reference.is_char_ref() {
+        return reference.resolve_char_ref().ok()?.map(|c| c.to_string());
+    }
+    match reference.as_ref() {
+        "lt" => Some("<".to_string()),
+        "gt" => Some(">".to_string()),
+        "amp" => Some("&".to_string()),
+        "quot" => Some("\"".to_string()),
+        "apos" => Some("'".to_string()),
+        _ => None,
+    }
 }
 
 fn extract_provider_attrs(e: &quick_xml::events::BytesStart<'_>, fields: &mut SystemFields) {
@@ -484,7 +529,6 @@ fn parse_section(
     const MAX_ITERATIONS: usize = 500;
 
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut inside_section = false;
     let mut inside_data = false;
@@ -499,9 +543,18 @@ fn parse_section(
         {
             break;
         }
-        iterations += 1;
 
-        match reader.read_event() {
+        let event = reader.read_event();
+        // Reader trimming is off, so quick-xml now hands over whitespace-only text —
+        // indentation between elements and the spaces around entity references inside
+        // a value. Process such events without charging the iteration guard, which was
+        // sized while they were still skipped, or long reference chains and indented
+        // sections lose their trailing fields.
+        if !matches!(&event, Ok(XmlEvent::Text(text)) if text.chars().all(is_xml_whitespace)) {
+            iterations += 1;
+        }
+
+        match event {
             Ok(XmlEvent::Start(e)) => {
                 let name = e.name();
                 if name.as_ref() == section_name {
@@ -529,10 +582,11 @@ fn parse_section(
                 } else if name.as_ref() == "Data" && inside_data {
                     inside_data = false;
 
+                    let value = current_data_value.trim_matches(is_xml_whitespace);
                     if !current_data_name.is_empty() {
-                        named_data.insert(current_data_name.clone(), current_data_value.clone());
+                        named_data.insert(current_data_name.clone(), value.to_string());
                     } else if section_name == "EventData" && inserts.len() < MAX_FIELDS {
-                        inserts.push(current_data_value.clone());
+                        inserts.push(value.to_string());
                     }
                 }
             }
@@ -540,6 +594,20 @@ fn parse_section(
                 if inside_section
                     && inside_data
                     && let Ok(text) = unescape(&e)
+                {
+                    const MAX_VALUE_SIZE: usize = 1024 * 1024;
+                    if current_data_value.len() + text.len() <= MAX_VALUE_SIZE {
+                        current_data_value.push_str(&text);
+                    }
+                }
+            }
+            Ok(XmlEvent::GeneralRef(e)) => {
+                // quick-xml splits element text around entity references and hands each
+                // reference over as its own event, so they must be expanded here or every
+                // `&amp;`-style reference would be silently dropped from the value.
+                if inside_section
+                    && inside_data
+                    && let Some(text) = expand_entity_ref(&e)
                 {
                     const MAX_VALUE_SIZE: usize = 1024 * 1024;
                     if current_data_value.len() + text.len() <= MAX_VALUE_SIZE {
