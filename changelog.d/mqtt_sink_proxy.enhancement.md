@@ -1,0 +1,3 @@
+The `mqtt` sink can now connect to the broker through an HTTP `CONNECT` proxy. Set `use_proxy: true` to apply the standard `proxy` settings (component, global, and the `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` environment variables) the same way the `http` sink does: the `https` proxy is used when `tls` is enabled, the `http` proxy otherwise. An `https://` proxy is verified against the new `proxy_ca_file` option when set, the system root certificates otherwise; the `tls` settings only apply to the broker. `use_proxy` defaults to `false`, so existing sinks keep connecting directly.
+
+authors: frank-hivewatch

@@ -490,7 +490,7 @@ redis = { version = "0.32.4", default-features = false, features = ["connection-
 regex.workspace = true
 roaring = { version = "0.11.2", default-features = false, features = ["std"], optional = true }
 # Select MQTT's provider explicitly because VRL also enables Rustls's AWS-LC provider.
-rumqttc = { package = "rumqttc-v4-next", version = "0.34.0", default-features = false, features = ["use-rustls-ring"], optional = true }
+rumqttc = { package = "rumqttc-v4-next", version = "0.34.0", default-features = false, features = ["use-rustls-ring", "proxy"], optional = true }
 seahash = { version = "4.1.0", default-features = false }
 sha2 = { version = "0.10.9", default-features = false, optional = true }
 smallvec = { version = "1", default-features = false, features = ["union", "serde"] }

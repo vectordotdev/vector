@@ -11,6 +11,8 @@ sinks:
     keep_alive: 60
     max_packet_size: 10240
     port: 1883
+    proxy_ca_file: /path/to/proxy_ca.pem
     quality_of_service: atleastonce
     retain: false
     topic: my-topic
+    use_proxy: false
