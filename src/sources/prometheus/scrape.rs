@@ -138,8 +138,10 @@ pub struct PrometheusScrapeConfig {
     /// samples are parsed as gauges. Use one sample per series per scrape.
     ///
     /// Scrapes of each target run sequentially. All samples use scrape time instead
-    /// of exporter timestamps so markers and returning samples stay ordered. Memory use
-    /// scales with the previous scrape. Ensure targets have distinct labels, for example
+    /// of exporter timestamps. Separate timestamp groups for the same histogram or
+    /// summary receive consecutive milliseconds in event order. The next scrape
+    /// starts after the latest assigned timestamp, even if the clock moves backward.
+    /// Memory use scales with the scrape size. Ensure targets have distinct labels, for example
     /// with `endpoint_tag` and `honor_labels: false`.
     ///
     /// For `prometheus_remote_write`, set `batch.aggregate: false` to retain every sample
@@ -623,18 +625,27 @@ impl ScrapeHistory {
         let time = self.last.map_or(now, |last| {
             now.max(last + chrono::Duration::milliseconds(1))
         });
-        self.last = Some(time);
+        let mut latest = time;
+        let mut aggregate_times = HashMap::new();
         let mut current = HashMap::new();
         for event in &mut events {
             let metric = event.as_mut_metric();
-            // Aggregate components can replace scalars even after a stale marker
-            // has cleared their history. Keep both representations on one clock.
-            metric.data_mut().time.timestamp = Some(time);
             let scalar = match metric.value() {
                 MetricValue::Gauge { .. } => ScalarType::Gauge,
                 MetricValue::Counter { .. } => ScalarType::Counter,
-                _ => continue,
+                _ => {
+                    // Each parsed timestamp group can emit the same component
+                    // series. Advance only that aggregate, in emission order.
+                    let assigned = aggregate_times
+                        .entry(history_key(metric.series()).into_owned())
+                        .and_modify(|last| *last += chrono::Duration::milliseconds(1))
+                        .or_insert(time);
+                    latest = latest.max(*assigned);
+                    metric.data_mut().time.timestamp = Some(*assigned);
+                    continue;
+                }
             };
+            metric.data_mut().time.timestamp = Some(time);
             let key = history_key(metric.series());
             let original = match &key {
                 Cow::Borrowed(_) => None,
@@ -647,6 +658,7 @@ impl ScrapeHistory {
             current.insert(series, TrackedScalar { scalar, original });
         }
 
+        self.last = Some(latest);
         for event in &events {
             if self.previous.is_empty() {
                 break;
@@ -659,7 +671,7 @@ impl ScrapeHistory {
             let value = f64::from_bits(0x7ff0_0000_0000_0002);
             let data = MetricData {
                 time: MetricTime {
-                    timestamp: Some(time),
+                    timestamp: Some(latest),
                     interval_ms: None,
                 },
                 kind: MetricKind::Absolute,
@@ -1018,6 +1030,66 @@ mod validation_tests {
         assert_eq!(marker.name(), "duration_sum");
         assert!(marker.tag_matches("job", "b"));
         assert!(marker.tag_matches("zone", ""));
+    }
+
+    #[test]
+    fn split_summary_suppresses_only_live_components_on_a_frozen_clock() {
+        let now = DateTime::from_timestamp_millis(2000).unwrap();
+        let mut history = ScrapeHistory::default();
+        let before = parser::parse_text("latency_count 1\nother 2\n").unwrap();
+        assert_eq!(history.update(before, now).len(), 2);
+        let summary = parser::parse_text(
+            "# TYPE latency summary\nlatency_sum 2 1000\nlatency_count 1 1001\n",
+        )
+        .unwrap();
+        let output = history.update(summary, now);
+        assert_eq!(output.len(), 3);
+        let millis = |event: &Event| event.as_metric().timestamp().unwrap().timestamp_millis();
+        assert_eq!(millis(&output[0]), 2001);
+        assert_eq!(millis(&output[1]), 2002);
+        assert_eq!(output[2].as_metric().name(), "other");
+        assert_eq!(millis(&output[2]), 2002);
+        let next = history.update(parser::parse_text("latency_count 2\n").unwrap(), now);
+        assert_eq!(millis(&next[0]), 2003);
+    }
+
+    #[test]
+    fn aggregate_groups_stay_between_stale_markers_and_returning_scalars() {
+        let now = DateTime::from_timestamp_millis(2000).unwrap();
+        let earlier = now - chrono::Duration::seconds(1);
+        let mut history = ScrapeHistory::default();
+        let scalars = "latency_count 1\nduration_count 1\n";
+        let before = parser::parse_text(scalars).unwrap();
+        assert_eq!(history.update(before, now).len(), 2);
+        let markers = history.update(Vec::new(), now);
+        assert_eq!(markers.len(), 2);
+        let millis = |event: &Event| event.as_metric().timestamp().unwrap().timestamp_millis();
+        assert!(markers.iter().all(|event| millis(event) == 2001));
+
+        let events = parser::parse_text(
+            r#"
+            # TYPE latency summary
+            latency_sum 2 1000
+            latency_count 1 1001
+            # TYPE duration histogram
+            duration_bucket{le="+Inf"} 1 1000
+            duration_sum 2 1000
+            duration_count 1 1001
+            "#,
+        )
+        .unwrap();
+        let output = history.update(events, earlier);
+        for name in ["latency", "duration"] {
+            let times = output
+                .iter()
+                .filter(|event| event.as_metric().name() == name)
+                .map(millis)
+                .collect::<Vec<_>>();
+            assert_eq!(times, [2002, 2003], "{name}");
+        }
+        let returned = history.update(parser::parse_text(scalars).unwrap(), earlier);
+        assert_eq!(returned.len(), 2);
+        assert!(returned.iter().all(|event| millis(event) == 2004));
     }
 
     #[test]

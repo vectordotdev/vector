@@ -142,8 +142,10 @@ generated: components: sources: prometheus_scrape: configuration: {
 			samples are parsed as gauges. Use one sample per series per scrape.
 
 			Scrapes of each target run sequentially. All samples use scrape time instead
-			of exporter timestamps so markers and returning samples stay ordered. Memory use
-			scales with the previous scrape. Ensure targets have distinct labels, for example
+			of exporter timestamps. Separate timestamp groups for the same histogram or
+			summary receive consecutive milliseconds in event order. The next scrape
+			starts after the latest assigned timestamp, even if the clock moves backward.
+			Memory use scales with the scrape size. Ensure targets have distinct labels, for example
 			with `endpoint_tag` and `honor_labels: false`.
 
 			For `prometheus_remote_write`, set `batch.aggregate: false` to retain every sample
