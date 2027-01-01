@@ -4,5 +4,8 @@ pub mod encoder;
 mod integration_tests;
 mod request_builder;
 mod sink;
+
+#[cfg(feature = "splunk-hec-benches")]
+pub use sink::HecLogsProcessedEventMetadata;
 #[cfg(test)]
 mod tests;
