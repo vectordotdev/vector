@@ -22,7 +22,10 @@ generated: components: sources: redis: configuration: {
 					overlapping IDs can go undetected and cause missed entries. Entries outside the
 					requested window or evicted by Redis between polls are lost.
 
-					Each log contains `id`, `timestamp`, `duration_us` and the `command` name.
+					Each poll has a 30-second deadline. On timeout the next poll reconnects.
+					Each event includes `id`, `duration_us` and the `command` name. The Redis entry
+					time is stored in `timestamp` in the Vector namespace. In the legacy namespace
+					it uses `log_schema.timestamp_key` and is omitted if that key is disabled.
 					Arguments, keys and client details are discarded. The `key`, `redis_key`,
 					`framing` and `decoding` options do not apply.
 					"""

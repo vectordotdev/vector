@@ -62,7 +62,10 @@ pub enum DataTypeConfig {
     /// overlapping IDs can go undetected and cause missed entries. Entries outside the
     /// requested window or evicted by Redis between polls are lost.
     ///
-    /// Each log contains `id`, `timestamp`, `duration_us` and the `command` name.
+    /// Each poll has a 30-second deadline. On timeout the next poll reconnects.
+    /// Each event includes `id`, `duration_us` and the `command` name. The Redis entry
+    /// time is stored in `timestamp` in the Vector namespace. In the legacy namespace
+    /// it uses `log_schema.timestamp_key` and is omitted if that key is disabled.
     /// Arguments, keys and client details are discarded. The `key`, `redis_key`,
     /// `framing` and `decoding` options do not apply.
     Slowlog,
@@ -199,7 +202,16 @@ impl GenerateConfig for RedisSourceConfig {
 #[async_trait::async_trait]
 #[typetag::serde(name = "redis")]
 impl SourceConfig for RedisSourceConfig {
+    fn validate_structure(&self) -> Result<(), Vec<String>> {
+        if !matches!(self.data_type, DataTypeConfig::Slowlog) && self.key.is_empty() {
+            return Err(vec!["`key` cannot be empty.".to_owned()]);
+        }
+        Ok(())
+    }
+
     async fn build(&self, cx: SourceContext) -> crate::Result<super::Source> {
+        self.validate_structure()
+            .map_err(|errors| errors.join(", "))?;
         let log_namespace = cx.log_namespace(self.log_namespace);
 
         if matches!(self.data_type, DataTypeConfig::Slowlog) {
@@ -213,9 +225,6 @@ impl SourceConfig for RedisSourceConfig {
             ));
         }
 
-        if self.key.is_empty() {
-            return Err("`key` cannot be empty.".into());
-        }
         let redis_key = self.redis_key.clone().and_then(|k| k.path);
 
         let client = redis::Client::open(self.url.as_str()).context(ClientSnafu {})?;

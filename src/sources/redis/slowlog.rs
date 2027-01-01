@@ -9,7 +9,7 @@ use vector_lib::{
     internal_event::{
         ByteSize, BytesReceived, CountByteSize, InternalEventHandle as _, Protocol, emit, register,
     },
-    lookup::{event_path, owned_value_path},
+    lookup::{OwnedValuePath, PathPrefix, event_path, owned_value_path},
     schema::Definition,
     source_sender::chunk_size_events,
 };
@@ -17,11 +17,13 @@ use vrl::value::{Kind, kind::Collection};
 
 use super::{ConnectionInfo, RedisSourceConfig};
 use crate::{
-    config::{DataType, SourceContext, SourceOutput},
+    config::{DataType, SourceContext, SourceOutput, log_schema},
     event::{Event, LogEvent},
     internal_events::{EventsReceived, RedisReceiveEventError, StreamClosedError},
     sources::Source,
 };
+
+const POLL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Options for the Redis `slowlog` data type.
 #[configurable_component]
@@ -44,19 +46,29 @@ impl Default for SlowlogOptions {
     }
 }
 
+fn timestamp_path(
+    namespace: LogNamespace,
+    legacy: Option<&OwnedValuePath>,
+) -> Option<OwnedValuePath> {
+    match namespace {
+        LogNamespace::Legacy => legacy.cloned(),
+        LogNamespace::Vector => Some(owned_value_path!("timestamp")),
+    }
+}
+
 pub(super) fn output(namespace: LogNamespace) -> SourceOutput {
-    let definition =
+    let mut definition =
         Definition::new_with_default_metadata(Kind::object(Collection::empty()), [namespace])
             .with_event_field(&owned_value_path!("id"), Kind::integer(), None)
-            .with_event_field(
-                &owned_value_path!("timestamp"),
-                Kind::timestamp(),
-                Some("timestamp"),
-            )
             .with_event_field(&owned_value_path!("duration_us"), Kind::integer(), None)
-            .with_event_field(&owned_value_path!("command"), Kind::bytes(), None)
-            .with_standard_vector_source_metadata();
-    SourceOutput::new_maybe_logs(DataType::Log, definition)
+            .with_event_field(&owned_value_path!("command"), Kind::bytes(), None);
+    if let Some(path) = timestamp_path(namespace, log_schema().timestamp_key()) {
+        definition = definition.with_event_field(&path, Kind::timestamp(), Some("timestamp"));
+    }
+    SourceOutput::new_maybe_logs(
+        DataType::Log,
+        definition.with_standard_vector_source_metadata(),
+    )
 }
 
 struct Entry {
@@ -97,12 +109,19 @@ impl Entry {
         })
     }
 
-    fn event(self, namespace: LogNamespace) -> Event {
+    fn into_log(self, timestamp: Option<&OwnedValuePath>) -> LogEvent {
         let mut log = LogEvent::default();
         log.insert(event_path!("id"), self.id);
-        log.insert(event_path!("timestamp"), self.timestamp);
+        if let Some(path) = timestamp {
+            log.insert((PathPrefix::Event, path), self.timestamp);
+        }
         log.insert(event_path!("duration_us"), self.duration_us);
         log.insert(event_path!("command"), self.command);
+        log
+    }
+
+    fn event(self, namespace: LogNamespace, timestamp: Option<&OwnedValuePath>) -> Event {
+        let mut log = self.into_log(timestamp);
         namespace.insert_standard_vector_source_metadata(
             &mut log,
             RedisSourceConfig::NAME,
@@ -182,14 +201,15 @@ pub(super) fn source(
     let protocol = ConnectionInfo::from(client.get_connection_info()).protocol;
     let bytes_received = register(BytesReceived::from(Protocol::from(protocol)));
     let events_received = register(EventsReceived);
+    let timestamp = timestamp_path(namespace, log_schema().timestamp_key());
     let mut out = cx.out;
     Box::pin(async move {
         let mut cursor = Cursor::default();
         let mut connection = None;
         let run = async {
             loop {
-                if let Ok(Value::Array(rows)) = read(&client, &mut connection, options.count).await
-                {
+                let poll = read(&client, &mut connection, options.count);
+                if let Ok(Ok(Value::Array(rows))) = tokio::time::timeout(POLL_TIMEOUT, poll).await {
                     bytes_received.emit(ByteSize(rows.iter().map(payload_size).sum()));
                     let entries = cursor.new_entries(&rows);
                     drop(rows);
@@ -199,7 +219,7 @@ pub(super) fn source(
                         let events: Vec<_> = entries
                             .by_ref()
                             .take(chunk_size)
-                            .map(|entry| entry.event(namespace))
+                            .map(|entry| entry.event(namespace, timestamp.as_ref()))
                             .collect();
                         let count = events.len();
                         events_received.emit(CountByteSize(
@@ -312,10 +332,35 @@ mod tests {
     const CONFIG: &str = "url: redis://localhost\ndata_type: slowlog\n";
 
     #[test]
+    fn entry_time_respects_nested_and_disabled_legacy_keys() {
+        let custom = owned_value_path!("redis", "time");
+        let path = timestamp_path(LogNamespace::Legacy, Some(&custom));
+        let entry = Entry::parse(&row(9)).unwrap();
+        let expected = entry.timestamp;
+        let log = entry.into_log(path.as_ref());
+        assert_eq!(
+            log.get(event_path!("redis", "time")),
+            Some(&expected.into())
+        );
+        assert!(log.get(event_path!("timestamp")).is_none());
+
+        let disabled = timestamp_path(LogNamespace::Legacy, None);
+        let log = Entry::parse(&row(9)).unwrap().into_log(disabled.as_ref());
+        assert!(log.get(event_path!("timestamp")).is_none());
+        assert_eq!(
+            timestamp_path(LogNamespace::Vector, Some(&custom)),
+            Some(owned_value_path!("timestamp"))
+        );
+    }
+
+    #[test]
     fn events_match_schema_and_omit_arguments_and_clients() {
         let config: RedisSourceConfig = serde_yaml::from_str(CONFIG).unwrap();
         for namespace in [LogNamespace::Legacy, LogNamespace::Vector] {
-            let event = Entry::parse(&row(9)).unwrap().event(namespace);
+            let timestamp = timestamp_path(namespace, log_schema().timestamp_key());
+            let event = Entry::parse(&row(9))
+                .unwrap()
+                .event(namespace, timestamp.as_ref());
             config.outputs(namespace)[0]
                 .schema_definition(true)
                 .unwrap()
@@ -352,6 +397,7 @@ mod tests {
                     "url: redis://localhost\ndata_type: {kind}\n{key}"
                 ))
                 .unwrap();
+                assert!(config.validate_structure().unwrap_err()[0].contains("key"));
                 let (tx, _rx) = SourceSender::new_test();
                 assert!(
                     matches!(config.build(SourceContext::new_test(tx, None)).await,
@@ -360,6 +406,7 @@ mod tests {
             }
         }
         let config: RedisSourceConfig = serde_yaml::from_str(CONFIG).unwrap();
+        config.validate_structure().unwrap();
         let (tx, _rx) = SourceSender::new_test();
         assert!(
             config
@@ -378,6 +425,36 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn stalled_poll_reconnects_after_timeout() {
+        use tokio::{net::TcpListener, time};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config: RedisSourceConfig = serde_yaml::from_str(&format!(
+            "url: redis://{}\ndata_type: slowlog\nslowlog:\n  interval_secs: 1",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let (tx, _rx) = SourceSender::new_test();
+        let (cx, shutdown) =
+            SourceContext::new_shutdown(&crate::config::ComponentKey::from("redis"), tx);
+        let task = tokio::spawn(config.build(cx).await.unwrap());
+        let (_stalled, _) = time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        time::pause();
+        time::advance(POLL_TIMEOUT).await;
+        time::resume();
+        time::timeout(Duration::from_secs(3), async {
+            let (_retry, _) = listener.accept().await.unwrap();
+            shutdown.shutdown_all(None).await;
+            task.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
