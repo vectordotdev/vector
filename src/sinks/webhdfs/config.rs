@@ -28,6 +28,11 @@ fn default_endpoint() -> HttpEndpoint {
         .expect("static default endpoint should be a valid http(s) URL")
 }
 
+/// The default key prefix, used when `prefix` is not configured.
+fn default_prefix() -> Template {
+    Template::try_from("").expect("static default prefix should be a valid template")
+}
+
 /// Configuration for the `webhdfs` sink.
 #[configurable_component(sink("webhdfs", "WebHDFS."))]
 #[derive(Clone, Debug)]
@@ -48,9 +53,8 @@ pub struct WebHdfsConfig {
     /// in `/` to act as a directory path. A trailing `/` is **not** automatically added.
     ///
     /// The final file path is in the format of `{root}/{prefix}{suffix}`.
-    #[serde(default)]
-    #[configurable(metadata(docs::templateable))]
-    pub prefix: String,
+    #[serde(default = "default_prefix")]
+    pub prefix: Template,
 
     /// An HDFS cluster consists of a single NameNode, a master server that manages the file system namespace and regulates access to files by clients.
     ///
@@ -90,7 +94,7 @@ impl GenerateConfig for WebHdfsConfig {
     fn generate_config() -> serde_json::Value {
         serde_json::to_value(Self {
             root: "/".to_string(),
-            prefix: "%F/".to_string(),
+            prefix: Template::try_from("%F/").expect("static prefix should be a valid template"),
             endpoint: default_endpoint(),
 
             encoding: (
@@ -218,8 +222,9 @@ impl WebHdfsConfig {
     }
 
     fn confined_prefix(&self) -> crate::Result<ConfinedTemplate> {
-        let prefix: Template = self.prefix.clone().try_into()?;
-        prefix.confine(&self.confinement, Self::NAME, "prefix")
+        self.prefix
+            .clone()
+            .confine(&self.confinement, Self::NAME, "prefix")
     }
 
     /// Builds the partitioner from the configured prefix.
@@ -255,7 +260,7 @@ mod tests {
     fn base_config() -> WebHdfsConfig {
         WebHdfsConfig {
             root: "/tmp/test/".into(),
-            prefix: String::new(),
+            prefix: default_prefix(),
             endpoint: HttpEndpoint::parse("http://127.0.0.1:9870").unwrap(),
             encoding: (
                 None::<vector_lib::codecs::encoding::FramingConfig>,
@@ -270,10 +275,38 @@ mod tests {
         }
     }
 
+    fn parse_config(prefix_line: &str) -> Result<WebHdfsConfig, toml::de::Error> {
+        toml::from_str(&format!("{prefix_line}\nencoding.codec = \"json\"\n"))
+    }
+
+    #[test]
+    fn prefix_defaults_to_empty_template() {
+        let config = parse_config("").unwrap();
+        assert_eq!(config.prefix, default_prefix());
+        assert!(config.prefix.is_empty());
+        assert!(!config.prefix.is_dynamic());
+    }
+
+    #[test]
+    fn prefix_valid_template_parses() {
+        let config = parse_config(r#"prefix = "logs/%F/""#).unwrap();
+        assert_eq!(config.prefix.get_ref(), "logs/%F/");
+    }
+
+    #[test]
+    fn prefix_invalid_template_fails_at_parse_time() {
+        let err = parse_config(r#"prefix = "logs/%E/""#)
+            .expect_err("invalid strftime specifier should be rejected while parsing the config");
+        assert!(
+            err.to_string().contains("Invalid strftime item"),
+            "unexpected error: {err}"
+        );
+    }
+
     #[test]
     fn confinement_rejects_unconfined_prefix() {
         let config = WebHdfsConfig {
-            prefix: "{{ tenant }}".into(),
+            prefix: "{{ tenant }}".try_into().unwrap(),
             ..base_config()
         };
         match config.key_partitioner() {
@@ -288,7 +321,7 @@ mod tests {
     #[test]
     fn confinement_opt_out_allows_unconfined_prefix() {
         let config = WebHdfsConfig {
-            prefix: "{{ tenant }}".into(),
+            prefix: "{{ tenant }}".try_into().unwrap(),
             confinement: ConfinementConfig {
                 dangerously_allow_unconfined_template_resolution: true,
             },
@@ -305,7 +338,7 @@ mod tests {
         use vrl::event_path;
 
         let config = WebHdfsConfig {
-            prefix: "safe/{{ tenant }}/".into(),
+            prefix: "safe/{{ tenant }}/".try_into().unwrap(),
             ..base_config()
         };
         let partitioner = config.key_partitioner().unwrap();
@@ -324,7 +357,7 @@ mod tests {
         use crate::config::ValidatedSink;
 
         let config = WebHdfsConfig {
-            prefix: "%F/".into(),
+            prefix: "%F/".try_into().unwrap(),
             ..base_config()
         };
         let validated = config.validate().expect("validation should succeed");

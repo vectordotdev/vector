@@ -49,7 +49,7 @@ async fn hdfs_rotate_files_after_the_buffer_size_is_reached() {
     let mut config = config(&webhdfs_endpoint(), 10);
     // Include event batch id in prefix to make sure the generated files are
     // in order.
-    config.prefix = "logs/%F-{{ .i }}-".to_string();
+    config.prefix = "logs/%F-{{ .i }}-".try_into().unwrap();
 
     let op = config.build_operator().unwrap();
     let validated = config.validate().unwrap();
@@ -114,7 +114,7 @@ fn config(endpoint: &str, batch_size: usize) -> WebHdfsConfig {
     WebHdfsConfig {
         // Write test file in local with random_string.
         root: format!("/tmp/{}/", random_string(10)),
-        prefix: "%F-".to_string(),
+        prefix: "%F-".try_into().unwrap(),
         endpoint: HttpEndpoint::parse(endpoint).unwrap(),
 
         encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
