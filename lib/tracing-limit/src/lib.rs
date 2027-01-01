@@ -200,7 +200,9 @@ where
             if extensions.get_mut::<RateLimitedSpanKeys>().is_none() {
                 let mut fields = RateLimitedSpanKeys::default();
                 attrs.record(&mut fields);
-                extensions.insert(fields);
+                if fields.component_id.is_some() {
+                    extensions.insert(fields);
+                }
             }
         }
         self.inner.on_new_span(attrs, id, ctx);
@@ -217,7 +219,9 @@ where
             } else {
                 let mut fields = RateLimitedSpanKeys::default();
                 values.record(&mut fields);
-                extensions.insert(fields);
+                if fields.component_id.is_some() {
+                    extensions.insert(fields);
+                }
             }
         }
         self.inner.on_record(id, values, ctx);
@@ -229,51 +233,37 @@ where
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-        // Visit the event, grabbing the limit status if one is defined. Rate limiting is ON by default
-        // unless explicitly disabled by setting `internal_log_rate_limit = false`.
-        let mut limit_visitor = LimitVisitor::default();
-        event.record(&mut limit_visitor);
+        // Visit the event once to collect rate limit controls and event-level grouping keys.
+        // Rate limiting is ON by default unless explicitly disabled by setting
+        // `internal_log_rate_limit = false`.
+        let mut event_visitor = EventVisitor::default();
+        event.record(&mut event_visitor);
 
-        let limit_exists = limit_visitor.limit.unwrap_or(true);
+        let limit_exists = event_visitor.limit.unwrap_or(true);
         if !limit_exists {
             return self.inner.on_event(event, ctx);
         }
 
-        let limit = match limit_visitor.limit_secs {
+        let limit = match event_visitor.limit_secs {
             Some(limit_secs) => limit_secs, // override the cli limit
             None => self.internal_log_rate_limit,
         };
 
         // Build a composite key from event fields and span context to determine the rate limit group.
-        // This multi-step process ensures we capture all relevant contextual information:
-        //
-        // 1. Start with event-level fields (e.g., fields directly on the log macro call)
-        // 2. Walk up the span hierarchy from root to current span
-        // 3. Merge in fields from each span, with child spans taking precedence
-        //
-        // This means an event's rate limit group is determined by the combination of:
-        // - Its callsite (handled separately via RateKeyIdentifier)
-        // - All contextual fields from both the event and its span ancestry
-        //
-        // Example: The same `info!("msg")` callsite in different component contexts becomes
-        // distinct rate limit groups, allowing fine-grained control over log flooding.
-        let rate_limit_key_values = {
-            let mut keys = RateLimitedSpanKeys::default();
-            // Capture fields directly on this event
-            event.record(&mut keys);
-
-            // Walk span hierarchy and merge in contextual fields
-            ctx.lookup_current()
-                .into_iter()
-                .flat_map(|span| span.scope().from_root())
-                .fold(keys, |mut keys, span| {
-                    let extensions = span.extensions();
-                    if let Some(span_keys) = extensions.get::<RateLimitedSpanKeys>() {
-                        keys.merge(span_keys);
-                    }
-                    keys
-                })
-        };
+        // Walk from the current span up to the root so the innermost span's component_id takes
+        // precedence without reversing the scope or cloning ancestor values.
+        let mut rate_limit_key_values = event_visitor.keys;
+        if let Some(span) = ctx.lookup_current() {
+            for span in span.scope() {
+                let extensions = span.extensions();
+                if let Some(span_keys) = extensions.get::<RateLimitedSpanKeys>()
+                    && span_keys.component_id.is_some()
+                {
+                    rate_limit_key_values.merge(span_keys);
+                    break;
+                }
+            }
+        }
 
         // Build the key to represent this event, given its span fields, and see if we're already rate limiting it. If
         // not, we'll initialize an entry for it.
@@ -493,12 +483,6 @@ struct RateLimitedSpanKeys {
 }
 
 impl RateLimitedSpanKeys {
-    fn record(&mut self, field: &Field, value: TraceValue) {
-        if field.name() == COMPONENT_ID_FIELD {
-            self.component_id = Some(value);
-        }
-    }
-
     fn merge(&mut self, other: &Self) {
         if let Some(component_id) = &other.component_id {
             self.component_id = Some(component_id.clone());
@@ -508,36 +492,49 @@ impl RateLimitedSpanKeys {
 
 impl Visit for RateLimitedSpanKeys {
     fn record_i64(&mut self, field: &Field, value: i64) {
-        self.record(field, value.into());
+        if field.name() == COMPONENT_ID_FIELD {
+            self.component_id = Some(value.into());
+        }
     }
 
     fn record_u64(&mut self, field: &Field, value: u64) {
-        self.record(field, value.into());
+        if field.name() == COMPONENT_ID_FIELD {
+            self.component_id = Some(value.into());
+        }
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {
-        self.record(field, value.into());
+        if field.name() == COMPONENT_ID_FIELD {
+            self.component_id = Some(value.into());
+        }
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
-        self.record(field, value.to_owned().into());
+        if field.name() == COMPONENT_ID_FIELD {
+            self.component_id = Some(value.to_owned().into());
+        }
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        self.record(field, format!("{value:?}").into());
+        if field.name() == COMPONENT_ID_FIELD {
+            self.component_id = Some(format!("{value:?}").into());
+        }
     }
 }
 
 #[derive(Default)]
-struct LimitVisitor {
+struct EventVisitor {
     pub limit: Option<bool>,
     pub limit_secs: Option<u64>,
+    pub keys: RateLimitedSpanKeys,
 }
 
-impl Visit for LimitVisitor {
+impl Visit for EventVisitor {
     fn record_bool(&mut self, field: &Field, value: bool) {
         if field.name() == RATE_LIMIT_FIELD {
             self.limit = Some(value);
+        } else {
+            self.keys.record_bool(field, value);
         }
     }
 
@@ -545,6 +542,8 @@ impl Visit for LimitVisitor {
         if field.name() == RATE_LIMIT_SECS_FIELD {
             self.limit = Some(true); // limit if we have this field
             self.limit_secs = Some(u64::try_from(value).unwrap_or_default()); // override the cli passed limit
+        } else {
+            self.keys.record_i64(field, value);
         }
     }
 
@@ -552,10 +551,18 @@ impl Visit for LimitVisitor {
         if field.name() == RATE_LIMIT_SECS_FIELD {
             self.limit = Some(true); // limit if we have this field
             self.limit_secs = Some(value); // override the cli passed limit
+        } else {
+            self.keys.record_u64(field, value);
         }
     }
 
-    fn record_debug(&mut self, _field: &Field, _value: &dyn fmt::Debug) {}
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.keys.record_str(field, value);
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        self.keys.record_debug(field, value);
+    }
 }
 
 #[derive(Default)]
@@ -1053,6 +1060,38 @@ mod test {
             vec![
                 event!("", component_id: "test_component", utilization: "0.85"),
                 event!("", component_id: "test_component", utilization: "0.85"),
+            ]
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn span_record_component_id_after_creation() {
+        let (events, sub) = setup_test(1);
+        tracing::subscriber::with_default(sub, || {
+            let emit = || {
+                info!(message = "Recorded later");
+            };
+
+            let span_a = info_span!("span_a", component_id = tracing::field::Empty);
+            span_a.record("component_id", "comp_a");
+            let guard_a = span_a.enter();
+            emit();
+            drop(guard_a);
+
+            let span_b = info_span!("span_b", component_id = tracing::field::Empty);
+            span_b.record("component_id", "comp_b");
+            let guard_b = span_b.enter();
+            emit();
+            drop(guard_b);
+        });
+
+        let events = events.lock().unwrap();
+        assert_eq!(
+            *events,
+            vec![
+                event!("Recorded later", component_id: "comp_a"),
+                event!("Recorded later", component_id: "comp_b"),
             ]
         );
     }
