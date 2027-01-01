@@ -671,7 +671,8 @@ impl ScrapeHistory {
             let value = f64::from_bits(0x7ff0_0000_0000_0002);
             let data = MetricData {
                 time: MetricTime {
-                    timestamp: Some(latest),
+                    // Unrelated aggregate groups must not change time-based routing.
+                    timestamp: Some(time),
                     interval_ms: None,
                 },
                 kind: MetricKind::Absolute,
@@ -1034,7 +1035,8 @@ mod validation_tests {
 
     #[test]
     fn split_summary_suppresses_only_live_components_on_a_frozen_clock() {
-        let now = DateTime::from_timestamp_millis(2000).unwrap();
+        // The second summary group crosses midnight. The scalar marker must not.
+        let now = DateTime::from_timestamp_millis(86_399_998).unwrap();
         let mut history = ScrapeHistory::default();
         let before = parser::parse_text("latency_count 1\nother 2\n").unwrap();
         assert_eq!(history.update(before, now).len(), 2);
@@ -1045,12 +1047,12 @@ mod validation_tests {
         let output = history.update(summary, now);
         assert_eq!(output.len(), 3);
         let millis = |event: &Event| event.as_metric().timestamp().unwrap().timestamp_millis();
-        assert_eq!(millis(&output[0]), 2001);
-        assert_eq!(millis(&output[1]), 2002);
+        assert_eq!(millis(&output[0]), 86_399_999);
+        assert_eq!(millis(&output[1]), 86_400_000);
         assert_eq!(output[2].as_metric().name(), "other");
-        assert_eq!(millis(&output[2]), 2002);
+        assert_eq!(millis(&output[2]), 86_399_999);
         let next = history.update(parser::parse_text("latency_count 2\n").unwrap(), now);
-        assert_eq!(millis(&next[0]), 2003);
+        assert_eq!(millis(&next[0]), 86_400_001);
     }
 
     #[test]
