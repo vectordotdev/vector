@@ -71,6 +71,10 @@ components: sinks: splunk_hec_logs: {
 
 	configuration: generated.components.sinks.splunk_hec_logs.configuration & {
 		default_token: type: string: examples: ["SECRET[splunk_secrets.token]"]
+		indexed_fields: type: object: examples: [{
+			location: "MYLOCATION"
+			region:   "{{ site.region }}"
+		}]
 	}
 
 	input: {

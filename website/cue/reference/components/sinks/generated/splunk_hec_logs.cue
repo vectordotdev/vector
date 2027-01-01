@@ -162,14 +162,27 @@ generated: components: sinks: splunk_hec_logs: configuration: {
 	}
 	indexed_fields: {
 		description: """
-			Fields to be [added to Splunk index][splunk_field_index_docs].
+			[Indexed fields][splunk_field_index_docs] sent alongside the event on the event endpoint.
 
-			[splunk_field_index_docs]: https://docs.splunk.com/Documentation/Splunk/8.0.0/Data/IFXandHEC
+			A list of event paths copies values with their original types. A map assigns strings
+			to literal output names, for example `location: MYLOCATION` or `region: "{{ site.region }}"`.
+			Values containing both `{{` and `}}` use Vector template syntax. Other text,
+			including percent signs and unmatched delimiters, is literal.
+			Missing fields are skipped. Copying a field does not remove it from the event.
+
+			[splunk_field_index_docs]: https://help.splunk.com/en/data-management/collect-http-event-data/use-hec-in-splunk-enterprise/automate-indexed-field-extractions-with-http-event-collector#add-a-fields-property-at-the-top-json-level-0
 			"""
 		required: false
-		type: array: {
-			default: []
-			items: type: string: examples: ["field1", "field2"]
+		type: {
+			array: {
+				default: []
+				items: type: string: {}
+			}
+			object: options: "*": {
+				description: "Text or an event template used as an indexed field value."
+				required:    true
+				type: string: {}
+			}
 		}
 	}
 	request: {

@@ -2221,7 +2221,7 @@ mod tests {
             default_token: TOKEN.to_owned().into(),
             endpoint: HttpEndpoint::parse(&format!("http://{address}")).unwrap(),
             host_key: None,
-            indexed_fields: vec![],
+            indexed_fields: Default::default(),
             index: None,
             sourcetype: None,
             source: None,

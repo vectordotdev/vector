@@ -81,6 +81,11 @@ impl ParsedStrftime {
 pub(super) fn parse_literal(src: &str) -> Result<Part, TemplateParseError> {
     let parsed = ParsedStrftime::parse(src)?;
     Ok(if parsed.is_dynamic() {
+        // Chrono accepts parse-only directives such as %#z that panic in to_string().
+        DateTime::<Utc>::UNIX_EPOCH
+            .format_with_items(parsed.as_items())
+            .write_to(&mut String::new())
+            .map_err(|_| TemplateParseError::StrftimeError)?;
         Part::Strftime(parsed)
     } else {
         Part::Literal(src.to_string())
