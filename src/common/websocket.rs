@@ -163,7 +163,10 @@ impl WebSocketConnector {
         self.tls.connect(&host, &addr).await.context(ConnectSnafu)
     }
 
-    async fn connect(&self) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, WebSocketError> {
+    async fn connect(
+        &self,
+        ws_config: WebSocketConfig,
+    ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, WebSocketError> {
         let mut request = (&self.uri)
             .into_client_request()
             .context(CreateFailedSnafu)?;
@@ -176,8 +179,6 @@ impl WebSocketConnector {
 
         let maybe_tls = self.tls_connect().await?;
 
-        let ws_config = WebSocketConfig::default();
-
         let (ws_stream, _response) = client_async_with_config(request, maybe_tls, Some(ws_config))
             .await
             .context(CreateFailedSnafu)?;
@@ -186,11 +187,20 @@ impl WebSocketConnector {
     }
 
     #[cfg(feature = "sinks-websocket")]
+    async fn connect_sink(
+        &self,
+    ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, WebSocketError> {
+        // The sink reads mainly control frames. Keep the larger default for source payloads.
+        self.connect(WebSocketConfig::default().read_buffer_size(4096))
+            .await
+    }
+
+    #[cfg(feature = "sinks-websocket")]
     pub(crate) async fn connect_backoff(&self) -> WebSocketStream<MaybeTlsStream<TcpStream>> {
         let mut backoff = ExponentialBackoff::default();
 
         loop {
-            match self.connect().await {
+            match self.connect_sink().await {
                 Ok(ws_stream) => {
                     emit(WebSocketConnectionEstablished {});
                     return ws_stream;
@@ -215,7 +225,7 @@ impl WebSocketConnector {
         let mut backoff = ExponentialBackoff::default();
 
         loop {
-            match time::timeout(timeout_duration, self.connect()).await {
+            match time::timeout(timeout_duration, self.connect(WebSocketConfig::default())).await {
                 Ok(Ok(ws_stream)) => {
                     emit(WebSocketConnectionEstablished {});
                     return ws_stream;
@@ -243,7 +253,7 @@ impl WebSocketConnector {
 
     #[cfg(feature = "sinks-websocket")]
     pub(crate) async fn healthcheck(&self) -> crate::Result<()> {
-        self.connect().await.map(|_| ()).map_err(Into::into)
+        self.connect_sink().await.map(|_| ()).map_err(Into::into)
     }
 }
 
@@ -378,6 +388,37 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "sinks-websocket")]
+    #[tokio::test]
+    async fn sink_uses_a_small_read_buffer_without_limiting_frames() {
+        use futures::SinkExt;
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("ws://{}", listener.local_addr().unwrap());
+        let connector = WebSocketConnector::from_validated(
+            WebSocketConnector::parse_uri(&uri).unwrap(),
+            MaybeTls::Raw(()),
+            None,
+            HeaderMap::new(),
+        );
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            ws.send(Message::binary(vec![42; 8192])).await.unwrap();
+        });
+
+        let mut client = time::timeout(Duration::from_secs(5), connector.connect_backoff())
+            .await
+            .unwrap();
+        assert_eq!(client.get_config().read_buffer_size, 4096);
+        assert_eq!(
+            client.next().await.unwrap().unwrap(),
+            Message::binary(vec![42; 8192])
+        );
+        server.await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn connector_sends_custom_headers_in_connection_request() {
         // Start server
@@ -419,7 +460,7 @@ mod tests {
             )]))
             .unwrap(),
         )
-        .connect()
+        .connect(WebSocketConfig::default())
         .await
         .expect("connection should succeed");
     }
