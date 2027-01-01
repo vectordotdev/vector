@@ -142,6 +142,16 @@ generated: components: sinks: aws_s3: configuration: {
 					}
 				}
 			}
+			max_row_group_size: {
+				description: """
+					Maximum number of rows per Parquet row group. Must be greater than zero.
+
+					Smaller groups let readers skip more rows using column statistics, but add
+					metadata overhead. If omitted, the Parquet writer defaults to 1,048,576 rows.
+					"""
+				required: false
+				type: uint: {}
+			}
 			schema_file: {
 				description: """
 					Path to a native Parquet schema file (`.schema`).
