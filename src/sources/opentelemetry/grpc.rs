@@ -2,6 +2,7 @@ use futures::TryFutureExt;
 use prost::Message;
 use smallvec::SmallVec;
 use tonic::{Request, Response, Status, body::Body as TonicBody};
+use vector_lib::opentelemetry::proto::logs::v1::ResourceLogs;
 use vector_lib::opentelemetry::proto::metrics::v1::ResourceMetrics;
 use vector_lib::opentelemetry::proto::trace::v1::ResourceSpans;
 use vector_lib::{
@@ -27,15 +28,23 @@ use vector_lib::{
 
 use crate::{
     SourceSender,
-    internal_events::{EventsReceived, StreamClosedError},
+    internal_events::{EventsReceived, GrpcError, StreamClosedError},
     sources::opentelemetry::{
         config::{LOGS, METRICS, TRACES},
+        expansion::{ExpansionLimitExceeded, check_expansion},
         request_control::{
             AcknowledgementFailure, MiddlewareError, PendingAcknowledgement,
             SharedPendingAcknowledgement,
         },
     },
 };
+
+fn expansion_error_status(error: &ExpansionLimitExceeded) -> Status {
+    // gRPC errors are sent with HTTP status 200, so log and count the rejection here as the HTTP
+    // handler does.
+    emit(GrpcError { error });
+    Status::resource_exhausted(error.to_string())
+}
 
 pub(crate) fn middleware_error_response(error: MiddlewareError) -> http::Response<TonicBody> {
     Status::unavailable(error.message()).into_http()
@@ -64,8 +73,15 @@ impl TraceService for Service {
                 .map_err(|e| Status::invalid_argument(e.to_string()))
                 .map(SmallVec::into_vec)?
         } else {
+            let request = request.into_inner();
+            check_expansion(
+                request
+                    .resource_spans
+                    .iter()
+                    .map(ResourceSpans::expanded_metadata_size),
+            )
+            .map_err(|error| expansion_error_status(&error))?;
             request
-                .into_inner()
                 .resource_spans
                 .into_iter()
                 .flat_map(ResourceSpans::into_event_iter)
@@ -96,8 +112,15 @@ impl LogsService for Service {
                 .map_err(|e| Status::invalid_argument(e.to_string()))
                 .map(SmallVec::into_vec)?
         } else {
+            let request = request.into_inner();
+            check_expansion(
+                request
+                    .resource_logs
+                    .iter()
+                    .map(ResourceLogs::expanded_metadata_size),
+            )
+            .map_err(|error| expansion_error_status(&error))?;
             request
-                .into_inner()
                 .resource_logs
                 .into_iter()
                 .flat_map(|v| v.into_event_iter(self.log_namespace))
@@ -129,8 +152,15 @@ impl MetricsService for Service {
                 .map_err(|e| Status::invalid_argument(e.to_string()))
                 .map(SmallVec::into_vec)?
         } else {
+            let request = request.into_inner();
+            check_expansion(
+                request
+                    .resource_metrics
+                    .iter()
+                    .map(ResourceMetrics::expanded_metadata_size),
+            )
+            .map_err(|error| expansion_error_status(&error))?;
             request
-                .into_inner()
                 .resource_metrics
                 .into_iter()
                 .flat_map(ResourceMetrics::into_event_iter)

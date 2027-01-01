@@ -6,7 +6,7 @@ use vrl::{
 };
 
 use super::{
-    common::{kv_list_into_value, to_hex},
+    common::{duplicated_size, encoded_len_or_zero, kv_list_into_value, to_hex},
     proto::{
         resource::v1::Resource,
         trace::v1::{
@@ -23,6 +23,22 @@ pub const RESOURCE_KEY: &str = "resources";
 pub const ATTRIBUTES_KEY: &str = "attributes";
 
 impl ResourceSpans {
+    /// Returns the encoded bytes of resource data that [`Self::into_event_iter`] copies into its
+    /// events.
+    ///
+    /// OTLP encodes the resource once per group, but each span event receives its own copy.
+    /// Compare this against a limit before conversion.
+    #[must_use]
+    pub fn expanded_metadata_size(&self) -> usize {
+        let span_count = self
+            .scope_spans
+            .iter()
+            .fold(0, |total: usize, scope_spans| {
+                total.saturating_add(scope_spans.spans.len())
+            });
+        duplicated_size(encoded_len_or_zero(self.resource.as_ref()), span_count)
+    }
+
     pub fn into_event_iter(self) -> impl Iterator<Item = Event> {
         let resource = self.resource;
         let now = Utc::now();
@@ -171,5 +187,46 @@ impl From<SpanStatus> for Value {
         obj.insert("message".into(), status.message.into());
         obj.insert("code".into(), status.code.into());
         Value::Object(obj)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+
+    use super::*;
+    use crate::proto::{
+        common::v1::{AnyValue, KeyValue, any_value::Value as PBValue},
+        trace::v1::ScopeSpans,
+    };
+
+    #[test]
+    fn expanded_metadata_size_counts_resource_per_span() {
+        let resource = Resource {
+            attributes: vec![KeyValue {
+                key: "host".to_owned(),
+                value: Some(AnyValue {
+                    value: Some(PBValue::StringValue("x".repeat(1024))),
+                }),
+            }],
+            ..Default::default()
+        };
+        let resource_len = resource.encoded_len();
+        let resource_spans = ResourceSpans {
+            resource: Some(resource),
+            scope_spans: vec![
+                ScopeSpans {
+                    spans: vec![Span::default(); 2],
+                    ..Default::default()
+                },
+                ScopeSpans {
+                    spans: vec![Span::default(); 3],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(resource_spans.expanded_metadata_size(), 5 * resource_len);
     }
 }

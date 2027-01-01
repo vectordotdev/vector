@@ -130,6 +130,16 @@ pub fn to_hex(d: &[u8]) -> String {
     hex::encode(d)
 }
 
+/// Encoded size of an optional shared message, such as a resource or instrumentation scope.
+pub(crate) fn encoded_len_or_zero<M: prost::Message>(message: Option<&M>) -> usize {
+    message.map_or(0, prost::Message::encoded_len)
+}
+
+/// Bytes of shared metadata copied into `item_count` events.
+pub(crate) fn duplicated_size(shared_len: usize, item_count: usize) -> usize {
+    shared_len.saturating_mul(item_count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
