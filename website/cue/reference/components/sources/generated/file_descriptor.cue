@@ -7,7 +7,7 @@ generated: components: sources: file_descriptor: configuration: {
 			type (log, metric, trace).
 			"""
 		required: false
-		type:     _schemaDefinitions["derived::codecs::decoding::DeserializerConfig::185fc3d66caef78f8b28ff32"]
+		type:     _schemaDefinitions["derived::codecs::decoding::DeserializerConfig::57fc0f97ad57921096709c64"]
 	}
 	fd: {
 		description: "The file descriptor number to read from."

@@ -362,6 +362,53 @@ async fn parser_or_delivery_failure_stops_processing_and_preserves_receipt() {
 }
 
 #[tokio::test]
+async fn ocf_acknowledgement_requires_successful_end_of_object() {
+    let schema = apache_avro::Schema::parse_str(
+        r#"{"type":"record","name":"Log","fields":[{"name":"value","type":"long"}]}"#,
+    )
+    .unwrap();
+    let mut writer = apache_avro::Writer::new(&schema, Vec::new()).unwrap();
+    for value in 1..=2 {
+        writer
+            .append_value(apache_avro::types::Value::Record(vec![(
+                "value".into(),
+                apache_avro::types::Value::Long(value),
+            )]))
+            .unwrap();
+        writer.flush().unwrap();
+    }
+    let object = writer.into_inner().unwrap();
+
+    for (length, count, deletes) in [(object.len(), 2, 1), (object.len() - 1, 1, 0), (0, 0, 1)] {
+        let fixture = Fixture::new(vec![custom_body(&["events.avro"], None)]).await;
+        Mock::given(method("GET"))
+            .and(path("/synthetic/events.avro"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(object[..length].to_vec()))
+            .mount(&fixture.server)
+            .await;
+        let mut config = fixture.config(false);
+        config.decoding = serde_json::from_value(serde_json::json!({
+            "codec": "avro", "avro": {
+                "schema": "", "strip_schema_id_prefix": false,
+                "encoding": "object_container_file"
+            }
+        }))
+        .unwrap();
+        let events = fixture
+            .process(&config, Some(Arc::new(TestParser)), EventStatus::Delivered)
+            .await;
+        assert_eq!(events.len(), count);
+        if let Some(first) = events.first() {
+            assert_eq!(first.as_log()["value"], 1.into());
+        }
+        assert_eq!(
+            fixture.calls("AmazonSQS.DeleteMessageBatch").await.len(),
+            deletes
+        );
+    }
+}
+
+#[tokio::test]
 async fn failed_object_stops_remaining_files_and_preserves_receipt() {
     let fixture = Fixture::new(vec![custom_body(
         &["one.gz", "missing.gz", "three.gz"],
