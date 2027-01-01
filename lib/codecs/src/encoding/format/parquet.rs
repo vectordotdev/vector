@@ -5,6 +5,7 @@
 //! then writes the batch as a complete Parquet file using `ArrowWriter`.
 
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -115,6 +116,13 @@ pub struct ParquetSerializerConfig {
     /// Compression codec applied per column page inside the Parquet file.
     #[serde(default)]
     pub compression: ParquetCompression,
+
+    /// Maximum number of rows per Parquet row group. Must be greater than zero.
+    ///
+    /// Smaller groups let readers skip more rows using column statistics, but add
+    /// metadata overhead. If omitted, the Parquet writer defaults to 1,048,576 rows.
+    #[serde(default)]
+    pub max_row_group_size: Option<NonZeroUsize>,
 
     /// Controls how events with fields not present in the schema are handled.
     #[serde(default)]
@@ -265,15 +273,15 @@ impl ParquetSerializer {
             .map(|f| f.name().clone())
             .collect::<HashSet<_>>();
 
-        let writer_props = Arc::new(
-            WriterProperties::builder()
-                .set_compression(config.compression.try_into()?)
-                .build(),
-        );
+        let mut builder =
+            WriterProperties::builder().set_compression(config.compression.try_into()?);
+        if let Some(size) = config.max_row_group_size {
+            builder = builder.set_max_row_group_row_count(Some(size.get()));
+        }
 
         Ok(Self {
             schema: schema_ref,
-            writer_props,
+            writer_props: Arc::new(builder.build()),
             schema_mode: config.schema_mode,
             schema_field_names,
             events_dropped_handle: register(EventsDroppedError::from(
@@ -655,6 +663,64 @@ mod tests {
             .expect("Empty events should succeed");
 
         assert!(buffer.is_empty(), "Buffer should be empty for empty events");
+    }
+
+    #[test]
+    fn test_parquet_max_row_group_size() {
+        use parquet::file::metadata::RowGroupMetaData;
+
+        let schema_path = write_temp_schema(
+            "row_groups",
+            "message logs { required binary name (STRING); }",
+        );
+        for config in [
+            serde_json::json!({"schema_mode": "auto_infer", "max_row_group_size": 2}),
+            serde_json::json!({"schema_file": schema_path, "max_row_group_size": 2}),
+        ] {
+            let mut serializer =
+                ParquetSerializer::new(serde_json::from_value(config).unwrap()).unwrap();
+            let events = vec![create_event(vec![("name", "alice")]); 5];
+            let mut buffer = BytesMut::new();
+            serializer.encode(events, &mut buffer).unwrap();
+
+            let reader = SerializedFileReader::new(buffer.freeze()).unwrap();
+            let groups = reader.metadata().row_groups();
+            let rows: Vec<_> = groups.iter().map(RowGroupMetaData::num_rows).collect();
+            assert_eq!(rows, [2, 2, 1]);
+            for group in groups {
+                assert_eq!(
+                    group.column(0).compression(),
+                    ParquetCodecCompression::SNAPPY
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_parquet_default_row_group_size() {
+        let config =
+            serde_json::from_value(serde_json::json!({"schema_mode": "auto_infer"})).unwrap();
+        let mut serializer = ParquetSerializer::new(config).unwrap();
+        assert_eq!(
+            serializer.writer_props.max_row_group_row_count(),
+            WriterProperties::default().max_row_group_row_count()
+        );
+
+        let mut buffer = BytesMut::new();
+        let events = vec![create_event(vec![("name", "alice")]); 5];
+        serializer.encode(events, &mut buffer).unwrap();
+        let reader = SerializedFileReader::new(buffer.freeze()).unwrap();
+        assert_eq!(reader.num_row_groups(), 1);
+        assert_eq!(reader.metadata().row_group(0).num_rows(), 5);
+    }
+
+    #[test]
+    fn test_parquet_rejects_non_positive_row_group_size() {
+        for limit in [0, -1] {
+            let config =
+                serde_json::json!({"schema_mode": "auto_infer", "max_row_group_size": limit});
+            assert!(serde_json::from_value::<ParquetSerializerConfig>(config).is_err());
+        }
     }
 
     #[test]
