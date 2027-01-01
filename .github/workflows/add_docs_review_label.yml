@@ -7,10 +7,10 @@
 #
 # Design is intentionally best-effort. Edge cases such as an approval being later
 # dismissed without a new commit are accepted — the label corrects itself on the
-# next push. add and check/remove use separate concurrency groups (pr-labels-add-*
-# vs pr-labels-check-*) so a new push cannot cancel a pending approval-check run.
-# Each workflow independently checks state before acting, so concurrent runs
-# across groups are safe.
+# next push. add and remove share the pr-labels-* concurrency group with the PR
+# labeler, queued with `queue: max`, so their label changes never overlap and no
+# pending run is cancelled. check uses pr-labels-check-* so a new push cannot delay
+# an approval check. Each workflow independently checks state before acting.
 #
 # Currently dedicated to the docs review flow. If a second use case appears, promote
 # this into a reusable workflow (`workflow_call`) with the label as an input.
@@ -31,8 +31,9 @@ on:
       - "website/cue/reference/**"
 
 concurrency:
-  group: pr-labels-add-${{ github.event.pull_request.number }}
+  group: pr-labels-${{ github.event.pull_request.number }}
   cancel-in-progress: false
+  queue: max
 
 env:
   LABEL_NAME: "docs review on hold"

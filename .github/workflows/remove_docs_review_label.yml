@@ -53,6 +53,7 @@ jobs:
     concurrency:
       group: pr-labels-${{ needs.download.outputs.pr_number }}
       cancel-in-progress: false
+      queue: max
     permissions:
       issues: write
       pull-requests: write
