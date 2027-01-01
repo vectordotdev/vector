@@ -35,6 +35,9 @@ use vrl::value::Value;
 
 use crate::event::LogEvent;
 
+pub(crate) mod time;
+use time::LogTimer;
+
 #[cfg(feature = "sources-socket")]
 tokio::task_local! {
     /// Peer address for internal logs emitted while decoding a UDP datagram.
@@ -74,6 +77,24 @@ pub fn init(
     levels: &str,
     internal_log_rate_limit: u64,
     broadcast_rate_limit: Option<std::num::NonZeroU64>,
+) {
+    init_with_timer(
+        color,
+        json,
+        levels,
+        internal_log_rate_limit,
+        broadcast_rate_limit,
+        LogTimer::default(),
+    );
+}
+
+pub(crate) fn init_with_timer(
+    color: bool,
+    json: bool,
+    levels: &str,
+    internal_log_rate_limit: u64,
+    broadcast_rate_limit: Option<std::num::NonZeroU64>,
+    timer: LogTimer,
 ) {
     let fmt_filter = tracing_subscriber::filter::Targets::from_str(levels).expect(
         "logging filter targets were not formatted correctly or did not specify a valid level",
@@ -126,7 +147,10 @@ pub fn init(
     };
 
     if json {
-        let formatter = tracing_subscriber::fmt::layer().json().flatten_event(true);
+        let formatter = tracing_subscriber::fmt::layer()
+            .json()
+            .flatten_event(true)
+            .with_timer(timer);
 
         #[cfg(test)]
         let formatter = formatter.with_test_writer();
@@ -138,6 +162,7 @@ pub fn init(
         _ = subscriber.try_init();
     } else {
         let formatter = tracing_subscriber::fmt::layer()
+            .with_timer(timer)
             .with_ansi(color)
             .with_writer(std::io::stderr);
 

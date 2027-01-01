@@ -14,6 +14,7 @@ use crate::tap;
 #[cfg(feature = "top")]
 use crate::top;
 
+pub use crate::trace::time::LogTimeFormat;
 use crate::{
     completion, config, convert_config, generate, generate_schema, get_version, graph, list,
     signal, unit_test, validate,
@@ -173,6 +174,16 @@ pub struct RootOpts {
     /// Set the logging format
     #[arg(long, default_value = "text", env = "VECTOR_LOG_FORMAT")]
     pub log_format: LogFormat,
+
+    /// Set the application log timezone to local, UTC (default), or an IANA name
+    /// such as Asia/Shanghai. With no custom format, show the numeric UTC offset.
+    #[arg(long, env = "VECTOR_LOG_TIMEZONE", value_parser = crate::trace::time::parse_timezone)]
+    pub log_timezone: Option<vector_lib::TimeZone>,
+
+    /// Format application log timestamps using Chrono strftime, e.g. "%F %T%.6f %Z".
+    /// Applies to text and JSON output from startup, without changing `internal_logs` events.
+    #[arg(long, env = "VECTOR_LOG_TIME_FORMAT")]
+    pub log_time_format: Option<LogTimeFormat>,
 
     /// Control when ANSI terminal formatting is used.
     ///

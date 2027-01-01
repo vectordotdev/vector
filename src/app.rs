@@ -229,12 +229,13 @@ impl Application {
 
         let color = opts.root.color.use_color();
 
-        init_logging(
+        init_logging_with_timer(
             color,
             opts.root.log_format,
             opts.log_level(),
             opts.root.internal_log_rate_limit,
             opts.root.internal_logs_source_rate_limit,
+            trace::time::LogTimer::new(opts.root.log_timezone, opts.root.log_time_format.clone()),
         );
 
         #[cfg(unix)]
@@ -753,18 +754,37 @@ pub fn init_logging(
     internal_log_rate_limit_secs: u64,
     internal_logs_source_rate_limit_secs: Option<NonZeroU64>,
 ) {
+    init_logging_with_timer(
+        color,
+        format,
+        log_level,
+        internal_log_rate_limit_secs,
+        internal_logs_source_rate_limit_secs,
+        trace::time::LogTimer::default(),
+    );
+}
+
+fn init_logging_with_timer(
+    color: bool,
+    format: LogFormat,
+    log_level: &str,
+    internal_log_rate_limit_secs: u64,
+    internal_logs_source_rate_limit_secs: Option<NonZeroU64>,
+    timer: trace::time::LogTimer,
+) {
     let level = get_log_levels(log_level);
     let json = match format {
         LogFormat::Text => false,
         LogFormat::Json => true,
     };
 
-    trace::init(
+    trace::init_with_timer(
         color,
         json,
         &level,
         internal_log_rate_limit_secs,
         internal_logs_source_rate_limit_secs,
+        timer,
     );
     debug!(
         message = "Internal log rate limit configured.",
