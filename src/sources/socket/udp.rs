@@ -33,7 +33,7 @@ use crate::{
     sources::{
         Source,
         socket::SocketConfig,
-        util::net::{SocketListenAddr, try_bind_udp_socket},
+        util::net::{SocketListenAddr, UdpSocketReceiver, try_bind_udp_socket},
     },
     trace::UDP_DATAGRAM_PEER_ADDR,
 };
@@ -236,6 +236,8 @@ pub(super) fn udp(
             max_length = std::cmp::min(max_length, receive_buffer_bytes);
         }
 
+        let mut receiver = UdpSocketReceiver::new(socket);
+
         let bytes_received = register(BytesReceived::from(Protocol::UDP));
 
         info!(message = "Listening.", address = %config.address);
@@ -244,7 +246,7 @@ pub(super) fn udp(
         loop {
             buf.resize(max_length + 1, 0);
             tokio::select! {
-                recv = socket.recv_from(&mut buf) => {
+                recv = receiver.recv_from(&mut buf) => {
                     let (byte_size, address) = match recv {
                         Ok(res) => res,
                         Err(error) => {

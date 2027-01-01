@@ -180,6 +180,28 @@ impl<E: std::fmt::Display> InternalEvent for SocketMulticastGroupJoinError<E> {
 }
 
 #[derive(Debug, NamedInternalEvent)]
+pub struct SocketPacketsDropped {
+    pub mode: SocketMode,
+    pub count: u64,
+}
+
+impl InternalEvent for SocketPacketsDropped {
+    fn emit(self) {
+        let mode = self.mode.as_str();
+        warn!(
+            message = "Kernel dropped packets on the socket before they could be read (typically due to receive buffer overflow or checksum errors). Check `receive_buffer_bytes` and host socket buffer settings (`net.core.rmem_max`).",
+            count = self.count,
+            %mode,
+        );
+        counter!(
+            CounterName::SocketDroppedPacketsTotal,
+            "mode" => mode,
+        )
+        .increment(self.count);
+    }
+}
+
+#[derive(Debug, NamedInternalEvent)]
 pub struct SocketReceiveError<E> {
     pub mode: SocketMode,
     pub error: E,
