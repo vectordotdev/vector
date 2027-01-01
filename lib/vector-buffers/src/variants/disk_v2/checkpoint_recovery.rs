@@ -31,11 +31,11 @@
 //!   prove that the reader had already acknowledged it.
 //!
 //! This code does not guess a new checkpoint or move the writer. When the persisted reader file
-//! checkpoint is exactly one file ahead of the writer while unread records remain in the writer's
-//! current file, recovery validates that the durable record checkpoint is an exact record boundary
-//! in that file and rewinds the durable reader file checkpoint to it. Otherwise it only trims data
-//! that is provably beyond the durable writer checkpoint and calculates the unread byte count used
-//! to initialize buffer occupancy; an unlocatable or ambiguous record checkpoint fails explicitly.
+//! checkpoint is exactly one file ahead of the writer while unread records remain, recovery
+//! validates that the durable record checkpoint is a record boundary in the first file with unread
+//! records and rewinds the durable reader file checkpoint to it. Otherwise it only trims data that
+//! is provably beyond the durable writer checkpoint and calculates the unread byte count used to
+//! initialize buffer occupancy; an unlocatable or ambiguous record checkpoint fails explicitly.
 
 use std::{
     io::{self, ErrorKind},
@@ -303,12 +303,12 @@ where
         // reader file means that the reader is ahead of the writer.
         let reader_data_file_path = self.ledger().get_data_file_path(reader_file_id);
         let is_reader_ahead_recovery = reader_file_id == self.ledger().get_next_writer_file_id()
-            && effective_reader_file_id == writer_file_id
             && self
                 .data_file_size(&reader_data_file_path)
                 .await?
                 .is_none_or(|size| size == 0);
         let reader_ahead_expects_unread_records = is_reader_ahead_recovery
+            && effective_reader_file_id == writer_file_id
             && reader_last_record_id.saturating_add(1) < writer_next_record_id;
         let writer_data_file_path = self.ledger().get_data_file_path(writer_file_id);
         let writer_file_had_data_before_validation =
@@ -376,17 +376,17 @@ where
             ));
         }
 
-        // A reader file checkpoint one file ahead of the writer is only valid when the writer's
-        // current file has no unread records left (the empty reader-ahead case handled by the
-        // writer alignment). When unread records remain, the durable record checkpoint is the
-        // source of truth: verify it is an exact record boundary in the writer's current file,
-        // then persist the rewound reader file checkpoint before the normal seek resumes at that
-        // record. This preserves every unread record instead of waiting for a file the initialized
-        // writer will not create until rollover.
+        // A reader file checkpoint one file ahead of the writer is only valid when no unread records
+        // remain (the empty reader-ahead case handled by the writer alignment). When they do remain,
+        // the durable record checkpoint is the source of truth: verify that it is a record boundary
+        // in the first file with unread records, which is usually the writer's current file, then
+        // persist the rewound reader file checkpoint before the normal seek resumes there. This
+        // preserves every unread record instead of waiting for a file the initialized writer will
+        // not create until rollover.
         if is_reader_ahead_recovery && unread_buffer_size > 0 {
             self.validate_reader_checkpoint_boundary(
-                writer_file_id,
-                &writer_data_file_path,
+                effective_reader_file_id,
+                &self.ledger().get_data_file_path(effective_reader_file_id),
                 reader_last_record_id,
             )
             .await?;
@@ -1582,6 +1582,27 @@ mod tests {
 
                 assert_eq!(record_bytes[1], fixture.recover_unread_bytes().await);
                 assert_eq!(1, fixture.ledger.get_current_reader_file_id());
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn reader_ahead_rewinds_to_an_older_file_with_unread_records() {
+        with_temp_dir(|dir| {
+            let data_dir = dir.to_path_buf();
+
+            async move {
+                let fixture = RecoveryFixture::<SizedRecord>::new(&data_dir).await;
+                let older_bytes = fixture.write_sized_records(0, &[(1, 64), (2, 65)]).await;
+                let writer_bytes = fixture.write_sized_records(1, &[(3, 66)]).await;
+                fixture.set_checkpoint(2, 1, 1, 4);
+
+                assert_eq!(
+                    older_bytes[1] + writer_bytes[0],
+                    fixture.recover_unread_bytes().await
+                );
+                assert_eq!(0, fixture.ledger.get_current_reader_file_id());
             }
         })
         .await;
