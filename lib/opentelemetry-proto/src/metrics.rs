@@ -366,7 +366,9 @@ impl ExpHistogramMetric {
         let mut buckets = Vec::new();
 
         if let Some(negative_buckets) = self.point.negative {
-            for (i, &count) in negative_buckets.bucket_counts.iter().enumerate() {
+            // A higher index holds more negative values, so the buckets go in reverse to keep the
+            // upper limits increasing.
+            for (i, &count) in negative_buckets.bucket_counts.iter().enumerate().rev() {
                 // https://github.com/vectordotdev/vector/issues/23659
                 #[allow(
                     clippy::cast_possible_truncation,

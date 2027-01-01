@@ -2,7 +2,7 @@ use std::{collections::HashMap, num::NonZeroUsize, time::Duration};
 
 use indexmap::IndexMap;
 use serde_with::serde_as;
-use vector_lib::configurable::configurable_component;
+use vector_lib::{configurable::configurable_component, lookup::lookup_v2::ConfigTargetPath};
 use vrl::{
     path::{OwnedSegment, PathPrefix, parse_target_path},
     prelude::{Collection, KeyString, Kind},
@@ -72,7 +72,7 @@ pub struct ReduceConfig {
         docs::examples = "user_id",
         docs::examples = "transaction_id",
     ))]
-    pub group_by: Vec<String>,
+    pub group_by: Vec<ConfigTargetPath>,
 
     /// A map of field names to custom merge strategies.
     ///
@@ -280,6 +280,20 @@ impl TransformConfig for ReduceConfig {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn validates_group_by_paths() {
+        let valid = serde_yaml::from_str::<ReduceConfig>(
+            "group_by:\n  - .request_id\n  - \"%metadata[0]\"\n",
+        );
+        assert!(valid.is_ok());
+
+        let invalid = serde_yaml::from_str::<ReduceConfig>("group_by:\n  - .request_id.\n");
+        assert!(invalid.is_err());
+
+        let empty = serde_yaml::from_str::<ReduceConfig>("{}").unwrap();
+        assert_eq!(empty.group_by, Vec::new());
+    }
 
     #[test]
     fn generate_config() {

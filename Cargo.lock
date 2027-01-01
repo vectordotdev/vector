@@ -5445,9 +5445,7 @@ version = "0.1.0-rc.1"
 source = "git+https://github.com/vectordotdev/heim.git?branch=update-deps#b62e0420231552ef079e86ecff1e6b98def6a553"
 dependencies = [
  "heim-common",
- "heim-cpu",
  "heim-disk",
- "heim-host",
  "heim-memory",
  "heim-net",
  "heim-runtime",
@@ -5472,24 +5470,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "heim-cpu"
-version = "0.1.0-rc.1"
-source = "git+https://github.com/vectordotdev/heim.git?branch=update-deps#b62e0420231552ef079e86ecff1e6b98def6a553"
-dependencies = [
- "cfg-if",
- "futures",
- "glob",
- "heim-common",
- "heim-runtime",
- "lazy_static",
- "libc",
- "mach2",
- "ntapi 0.3.7",
- "smol",
- "winapi",
-]
-
-[[package]]
 name = "heim-disk"
 version = "0.1.0-rc.1"
 source = "git+https://github.com/vectordotdev/heim.git?branch=update-deps#b62e0420231552ef079e86ecff1e6b98def6a553"
@@ -5502,23 +5482,6 @@ dependencies = [
  "libc",
  "mach2",
  "widestring 0.4.3",
- "winapi",
-]
-
-[[package]]
-name = "heim-host"
-version = "0.1.0-rc.1"
-source = "git+https://github.com/vectordotdev/heim.git?branch=update-deps#b62e0420231552ef079e86ecff1e6b98def6a553"
-dependencies = [
- "cfg-if",
- "heim-common",
- "heim-runtime",
- "lazy_static",
- "libc",
- "log",
- "mach2",
- "ntapi 0.3.7",
- "platforms",
  "winapi",
 ]
 
@@ -7320,15 +7283,13 @@ dependencies = [
 
 [[package]]
 name = "maxminddb"
-version = "0.28.1"
+version = "0.35.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "faf6467428ad055b71e588bcedcbaf2ff605b3251deb0c52be4a04b674c546dd"
+checksum = "719d3ddcd12b502ef7c2727abc032f91a63e15c07f24a0ddb17a122a5a6d7be8"
 dependencies = [
  "ipnetwork",
- "log",
  "memchr",
  "serde",
- "simdutf8",
  "thiserror 2.0.18",
 ]
 
@@ -7860,14 +7821,6 @@ name = "notify-types"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5e0826a989adedc2a244799e823aece04662b66609d96af8dff7ac6df9a8925d"
-
-[[package]]
-name = "ntapi"
-version = "0.3.7"
-source = "git+https://github.com/MSxDOS/ntapi.git?rev=24fc1e47677fc9f6e38e5f154e6011dc9b270da6#24fc1e47677fc9f6e38e5f154e6011dc9b270da6"
-dependencies = [
- "winapi",
-]
 
 [[package]]
 name = "ntapi"
@@ -8927,12 +8880,6 @@ name = "plain"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
-
-[[package]]
-name = "platforms"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "989d43012e2ca1c4a02507c67282691a0a3207f9dc67cec596b43fe925b3d325"
 
 [[package]]
 name = "plotters"
@@ -12040,7 +11987,7 @@ checksum = "92ab6a2f8bfe508deb3c6406578252e491d299cbbf3bc0529ecc3313aee4a52f"
 dependencies = [
  "libc",
  "memchr",
- "ntapi 0.4.1",
+ "ntapi",
  "objc2-core-foundation",
  "objc2-io-kit",
  "windows 0.62.2",
@@ -13347,7 +13294,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "vdev"
-version = "0.3.51"
+version = "0.3.52"
 dependencies = [
  "anyhow",
  "aws-config",
@@ -13507,6 +13454,7 @@ dependencies = [
  "listenfd",
  "loki-logproto",
  "lru",
+ "mach2",
  "maxminddb",
  "md-5 0.10.6",
  "metrics",
@@ -13891,10 +13839,12 @@ dependencies = [
  "hyper",
  "hyper-openssl",
  "hyper-util",
+ "hyperlocal",
  "openssl",
  "percent-encoding",
  "rand 0.10.3",
  "socket2 0.6.5",
+ "tempfile",
  "tokio",
  "tower",
  "tracing 0.1.44",

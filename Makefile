@@ -286,6 +286,14 @@ else
 	@echo "Skipping windows-event-log integration tests (Windows only)"
 endif
 
+.PHONY: test-integration-windows-service
+test-integration-windows-service: ## Runs Windows service SCM integration tests (Windows only)
+ifeq ($(OS),Windows_NT)
+	cargo test -p vector --no-default-features --features sources-demo_logs,sinks-blackhole --test integration windows::service -- --ignored --test-threads=1
+else
+	@echo "Skipping windows-service integration tests (Windows only)"
+endif
+
 .PHONY: test-e2e-kubernetes
 test-e2e-kubernetes: ## Runs Kubernetes E2E tests
 	$(VDEV) e2e kubernetes

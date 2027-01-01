@@ -202,7 +202,7 @@ use self::ledger::Ledger;
 pub use self::{
     common::{DiskBufferConfig, DiskBufferConfigBuilder},
     io::{Filesystem, ProductionFilesystem},
-    ledger::LedgerLoadCreateError,
+    ledger::{LedgerLoadCreateError, wait_for_disk_buffer_lock_release},
     reader::{BufferReader, ReaderError},
     writer::{BufferWriter, TryWriteOutcome, WriterError},
 };
@@ -290,28 +290,19 @@ where
             .await
             .context(WriterSeekFailedSnafu)?;
 
-        let mut recovered = reader
+        let mut unread_buffer_size = reader
             .reconcile_checkpoint_window(writer_file_size_before_validation)
             .await
             .context(ReaderSeekFailedSnafu)?;
-        let mut unread_buffer_size = recovered.unread_buffer_size;
         if writer
             .align_with_reader_ahead_checkpoint(unread_buffer_size)
             .await
             .context(WriterSeekFailedSnafu)?
         {
-            recovered = reader
+            unread_buffer_size = reader
                 .reconcile_checkpoint_window(writer_file_size_before_validation)
                 .await
                 .context(ReaderSeekFailedSnafu)?;
-            unread_buffer_size = recovered.unread_buffer_size;
-        }
-        writer
-            .refresh_current_data_file_size()
-            .await
-            .context(WriterSeekFailedSnafu)?;
-        if recovered.reader_starts_after_checkpoint {
-            reader.mark_startup_after_durable_checkpoint();
         }
         reader
             .seek_to_next_record()

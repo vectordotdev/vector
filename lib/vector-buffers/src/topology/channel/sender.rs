@@ -3,9 +3,12 @@ use std::{sync::Arc, time::Instant};
 use async_recursion::async_recursion;
 use tokio::sync::Mutex;
 use tracing::Span;
-use vector_common::internal_event::{InternalEventHandle, Registered, register};
+use vector_common::{
+    finalization::EventStatus,
+    internal_event::{InternalEventHandle, Registered, register},
+};
 
-use super::limited_queue::LimitedSender;
+use super::limited_queue::{LimitedSender, SendError, TrySendError};
 use crate::{
     BufferInstrumentation, Bufferable, WhenFull,
     buffer_usage_data::BufferUsageHandle,
@@ -61,7 +64,10 @@ where
                 .send(item)
                 .await
                 .map(|()| TryWriteOutcome::Written)
-                .map_err(Into::into),
+                .map_err(|SendError(mut item)| {
+                    item.take_finalizers().update_status(EventStatus::Errored);
+                    SendError(()).into()
+                }),
             Self::DiskV2(writer) => {
                 let mut writer = writer.lock().await;
                 let Some(item) = filter_disk_item(&writer, item) else {
@@ -77,10 +83,21 @@ where
 
     pub(crate) async fn try_send(&mut self, item: T) -> crate::Result<TryWriteOutcome<T>> {
         match self {
-            Self::InMemory(tx) => tx
-                .try_send(item)
-                .map(|()| TryWriteOutcome::Written)
-                .or_else(|e| Ok(TryWriteOutcome::Full(e.into_inner()))),
+            Self::InMemory(tx) => match tx.try_send(item) {
+                Ok(()) => Ok(TryWriteOutcome::Written),
+                Err(TrySendError::InsufficientCapacity(item)) => Ok(TryWriteOutcome::Full(item)),
+                // Match `disk_write_failed`: report a closed receiver as dropped rather than an
+                // error so detached senders during reload do not abort the topology, while
+                // marking finalizers errored so acking sources do not falsely confirm delivery.
+                Err(TrySendError::Disconnected(mut item)) => {
+                    item.take_finalizers().update_status(EventStatus::Errored);
+                    warn!(
+                        message = "In-memory buffer receiver closed while attempting to send. Dropping events.",
+                        count = item.event_count(),
+                    );
+                    Ok(TryWriteOutcome::Dropped)
+                }
+            },
             Self::DiskV2(writer) => {
                 let mut writer = writer.lock().await;
 
@@ -196,7 +213,7 @@ fn disk_write_failed<T: Bufferable>(
 
 enum UsageAccounting {
     Accepted,
-    DroppedNewest,
+    Dropped { intentional: bool },
     NotAccepted,
 }
 
@@ -205,7 +222,7 @@ impl UsageAccounting {
         match self {
             Self::Accepted => instrumentation
                 .increment_received_event_count_and_byte_size(item_count as u64, item_size as u64),
-            Self::DroppedNewest => {
+            Self::Dropped { intentional } => {
                 instrumentation.increment_received_event_count_and_byte_size(
                     item_count as u64,
                     item_size as u64,
@@ -213,7 +230,7 @@ impl UsageAccounting {
                 instrumentation.increment_dropped_event_count_and_byte_size(
                     item_count as u64,
                     item_size as u64,
-                    true,
+                    intentional,
                 );
             }
             Self::NotAccepted => {}
@@ -365,9 +382,9 @@ impl<T: Bufferable> BufferSender<T> {
                     if item_sizing.is_some() {
                         item_sizing = Some((rest.event_count(), rest.size_of()));
                     }
-                    UsageAccounting::DroppedNewest
+                    UsageAccounting::Dropped { intentional: true }
                 }
-                TryWriteOutcome::Dropped => UsageAccounting::NotAccepted,
+                TryWriteOutcome::Dropped => UsageAccounting::Dropped { intentional: false },
             },
             WhenFull::Overflow => {
                 // An item the base stage can never encode is routed to the overflow stage
@@ -399,7 +416,7 @@ impl<T: Bufferable> BufferSender<T> {
                                 .await?;
                             UsageAccounting::NotAccepted
                         }
-                        TryWriteOutcome::Dropped => UsageAccounting::NotAccepted,
+                        TryWriteOutcome::Dropped => UsageAccounting::Dropped { intentional: false },
                     }
                 }
             }

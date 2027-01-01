@@ -41,21 +41,18 @@ impl Opts {
     #[must_use]
     pub const fn log_level(&self) -> &'static str {
         let (quiet_level, verbose_level) = match self.sub_command {
+            Some(SubCommand::Validate(_)) => match self.root.log_format {
+                LogFormat::Json => self.default_levels(),
+                LogFormat::Text => self.quieter_levels(),
+            },
             Some(
-                SubCommand::Validate(_)
-                | SubCommand::Graph(_)
+                SubCommand::Graph(_)
                 | SubCommand::Generate(_)
                 | SubCommand::ConvertConfig(_)
                 | SubCommand::List(_)
                 | SubCommand::Test(_),
-            ) => {
-                if self.root.verbose == 0 {
-                    (self.root.quiet + 1, self.root.verbose)
-                } else {
-                    (self.root.quiet, self.root.verbose - 1)
-                }
-            }
-            _ => (self.root.quiet, self.root.verbose),
+            ) => self.quieter_levels(),
+            _ => self.default_levels(),
         };
         match quiet_level {
             0 => match verbose_level {
@@ -67,6 +64,18 @@ impl Opts {
             2 => "error",
             3..=255 => "off",
         }
+    }
+
+    const fn quieter_levels(&self) -> (u8, u8) {
+        if self.root.verbose == 0 {
+            (self.root.quiet + 1, self.root.verbose)
+        } else {
+            (self.root.quiet, self.root.verbose - 1)
+        }
+    }
+
+    const fn default_levels(&self) -> (u8, u8) {
+        (self.root.quiet, self.root.verbose)
     }
 }
 
@@ -511,6 +520,7 @@ impl SubCommand {
         &self,
         mut signals: signal::SignalPair,
         color: bool,
+        log_format: LogFormat,
     ) -> exitcode::ExitCode {
         match self {
             Self::Completion(s) => completion::cmd(s),
@@ -526,7 +536,9 @@ impl SubCommand {
             Self::Test(t) => unit_test::cmd(t, &mut signals.handler).await,
             #[cfg(feature = "top")]
             Self::Top(t) => top::cmd(t).await,
-            Self::Validate(v) => validate::validate(v, &mut signals.handler, color).await,
+            Self::Validate(v) => {
+                validate::validate(v, &mut signals.handler, color, log_format).await
+            }
             Self::Vrl(s) => vrl::cli::cmd::cmd(s, vector_vrl_functions::all()),
         }
     }

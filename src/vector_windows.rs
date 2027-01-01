@@ -1,5 +1,9 @@
 #![allow(missing_docs)]
-use std::{ffi::OsString, time::Duration};
+use std::{
+    ffi::OsString,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use windows_service::{
     Result, define_windows_service,
@@ -7,7 +11,7 @@ use windows_service::{
         ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus,
         ServiceType,
     },
-    service_control_handler::ServiceControlHandlerResult,
+    service_control_handler::{ServiceControlHandlerResult, ServiceStatusHandle},
     service_dispatcher,
 };
 
@@ -269,7 +273,9 @@ pub mod service_control {
 
         let service_status = service.query_status().context(ServiceSnafu)?;
         if service_status.current_state != ServiceState::Stopped {
-            service.stop().context(ServiceSnafu)?;
+            if service_status.current_state != ServiceState::StopPending {
+                service.stop().context(ServiceSnafu)?;
+            }
             emit(WindowsServiceStop {
                 name: &*service_def.name.to_string_lossy(),
                 already_stopped: false,
@@ -390,10 +396,24 @@ pub fn run() -> Result<i32> {
     // Always returns 0 exit code as errors are handled by the service dispatcher.
 }
 
+fn stop_wait_hint(graceful_shutdown_duration: Option<Duration>) -> Duration {
+    let longest = Duration::from_millis(u32::MAX.into());
+    graceful_shutdown_duration.map_or(longest, |limit| limit.min(longest))
+}
+
 fn run_service(_arguments: Vec<OsString>) -> Result<()> {
     match Application::prepare_start(ExtraContext::default()) {
         Ok((runtime, app)) => {
             let signal_tx = app.signals.handler.clone_tx();
+            let stop_wait_hint = stop_wait_hint(
+                app.topology_controller
+                    .blocking_lock()
+                    .topology
+                    .config
+                    .graceful_shutdown_duration,
+            );
+            let registered_handle = Arc::new(Mutex::new(None::<ServiceStatusHandle>));
+            let handler_status_handle = Arc::clone(&registered_handle);
             let event_handler = move |control_event| -> ServiceControlHandlerResult {
                 match control_event {
                     // Notifies a service to report its current status information to the service
@@ -402,6 +422,19 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
 
                     // Handle stop
                     ServiceControl::Stop => {
+                        if let Ok(guard) = handler_status_handle.lock()
+                            && let Some(status_handle) = *guard
+                        {
+                            _ = status_handle.set_service_status(ServiceStatus {
+                                service_type: SERVICE_TYPE,
+                                current_state: ServiceState::StopPending,
+                                controls_accepted: ServiceControlAccept::empty(),
+                                exit_code: ServiceExitCode::Win32(NO_ERROR),
+                                checkpoint: 1,
+                                wait_hint: stop_wait_hint,
+                                process_id: None,
+                            });
+                        }
                         while signal_tx.send(SignalTo::Shutdown(None)).is_err() {}
                         ServiceControlHandlerResult::NoError
                     }
@@ -412,6 +445,9 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
 
             let status_handle =
                 windows_service::service_control_handler::register(SERVICE_NAME, event_handler)?;
+            if let Ok(mut guard) = registered_handle.lock() {
+                *guard = Some(status_handle);
+            }
 
             status_handle.set_service_status(ServiceStatus {
                 service_type: SERVICE_TYPE,
@@ -426,25 +462,53 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
             let program_completion_status = runtime.block_on(app.run());
 
             // Tell the system that service has stopped.
+            if let Ok(mut guard) = registered_handle.lock()
+                && let Some(status_handle) = guard.take()
+            {
+                status_handle.set_service_status(ServiceStatus {
+                    service_type: SERVICE_TYPE,
+                    current_state: ServiceState::Stopped,
+                    controls_accepted: ServiceControlAccept::empty(),
+                    exit_code: {
+                        if program_completion_status.success() {
+                            ServiceExitCode::Win32(NO_ERROR)
+                        } else {
+                            // we didn't gracefully shutdown within grace period.
+                            ServiceExitCode::Win32(ERROR)
+                        }
+                    },
+                    checkpoint: 0,
+                    wait_hint: Duration::default(),
+                    process_id: None,
+                })?;
+            }
+
+            Ok(())
+        }
+        Err(exit_code) => {
+            // Startup did not run the service: either it failed (for example, an invalid
+            // configuration) or a subcommand such as `validate` ran and returned its exit
+            // code. Register a control handler and report SERVICE_STOPPED: if ServiceMain
+            // returns without ever reporting a status, the service is left stuck in the
+            // START_PENDING state and configured recovery actions never run. A zero exit
+            // code is a clean stop, so recovery does not rerun a command that succeeded.
+            let event_handler = move |_control_event| ServiceControlHandlerResult::NoError;
+            let status_handle =
+                windows_service::service_control_handler::register(SERVICE_NAME, event_handler)?;
             status_handle.set_service_status(ServiceStatus {
                 service_type: SERVICE_TYPE,
                 current_state: ServiceState::Stopped,
                 controls_accepted: ServiceControlAccept::empty(),
-                exit_code: {
-                    if program_completion_status.success() {
-                        ServiceExitCode::Win32(NO_ERROR)
-                    } else {
-                        // we didn't gracefully shutdown within grace period.
-                        ServiceExitCode::Win32(ERROR)
-                    }
+                exit_code: if exit_code == 0 {
+                    ServiceExitCode::Win32(NO_ERROR)
+                } else {
+                    ServiceExitCode::ServiceSpecific(exit_code.unsigned_abs())
                 },
                 checkpoint: 0,
                 wait_hint: Duration::default(),
                 process_id: None,
             })?;
-
             Ok(())
         }
-        _ => Ok(()),
     }
 }

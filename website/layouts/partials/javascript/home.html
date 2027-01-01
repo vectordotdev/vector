@@ -6,4 +6,5 @@
   "sourceMap" (cond $development "inline" "none") }}
 {{ $babelOpts := dict "noComments" true "compact" (not $development) }}
 {{ $compiled := resources.Get $homeJs | js.Build $jsOpts | babel $babelOpts | fingerprint "sha256" }}
-<script defer src="{{ $compiled.RelPermalink }}"></script>
+<script defer src="{{ $compiled.RelPermalink }}"
+  onerror="document.getElementById('diagram').hidden = true; document.getElementById('globe').hidden = true;"></script>
