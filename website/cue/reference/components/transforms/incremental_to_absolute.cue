@@ -161,6 +161,15 @@ components: transforms: incremental_to_absolute: {
 	]
 
 	how_it_works: {
+		cache_capacity: {
+			title: "Cache Capacity and Performance"
+			body: """
+				Setting `cache.max_events` or `cache.max_bytes` enables capacity-based LRU eviction. Every metric lookup then performs
+				LRU bookkeeping, which adds CPU overhead compared with the default unbounded `IndexMap` storage. `cache.time_to_live`
+				controls expiration only; by itself it does not enable LRU eviction or this additional per-lookup cost.
+				"""
+		}
+
 		advantages: {
 			title: "Advantages of Use"
 			body: """
