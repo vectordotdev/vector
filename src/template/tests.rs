@@ -1183,16 +1183,11 @@ fn uri_template_confine_accepts_strftime_only_path() {
 }
 
 #[test]
-fn uri_template_strftime_directive_hash_not_fragment() {
-    // `%#z` is one chrono directive (alternate timezone offset form), not a
-    // `%` followed by a URI fragment. Field-free strftime templates build
-    // with no runtime checker (nothing event-controlled to confine), so the
-    // directive is never treated as a fragment delimiter. Note chrono 0.4
-    // supports `%#z` for parsing only — rendering it panics — so this test
-    // pins build behavior only, exactly like the `%Y/%m` case above.
-    let config = ConfinementConfig::default();
-    let tpl = UriTemplate::try_from("https://logs.example.com/%#z").unwrap();
-    assert!(tpl.confine(&config, "http", "uri").is_ok());
+fn uri_template_rejects_parse_only_strftime_directive() {
+    assert_eq!(
+        UriTemplate::try_from("https://logs.example.com/%#z").unwrap_err(),
+        TemplateParseError::StrftimeError
+    );
 }
 
 #[rstest]

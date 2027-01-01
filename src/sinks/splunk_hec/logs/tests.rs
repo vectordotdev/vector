@@ -194,6 +194,12 @@ fn encode_with_indexed_fields(config: &serde_json::Value) -> serde_json::Value {
 }
 
 #[test]
+fn indexed_fields_map_rejects_parse_only_strftime_directive() {
+    let config = serde_json::json!({"offset": "{{ nested.field }}%#z"});
+    assert!(serde_json::from_value::<IndexedFields>(config).is_err());
+}
+
+#[test]
 fn indexed_fields_map_renders_each_value_independently() {
     let fields = encode_with_indexed_fields(&serde_json::json!({
         "location": "MYLOCATION",
@@ -204,6 +210,8 @@ fn indexed_fields_map_renders_each_value_independently() {
         "close": "literal }}",
         "progress": "{{ nested.field }}%%",
         "percent": "100%",
+        "literal": "%#z",
+        "offset": "{{ nested.field }} %%#z %z",
         "year": "%Y"
     }));
     assert_eq!(
@@ -217,6 +225,8 @@ fn indexed_fields_map_renders_each_value_independently() {
             // Without a time directive Vector preserves the literal segment verbatim.
             "progress": "42%%",
             "percent": "100%",
+            "literal": "%#z",
+            "offset": "42 %#z +0000",
             "year": "%Y"
         })
     );
