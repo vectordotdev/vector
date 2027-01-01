@@ -1,9 +1,10 @@
-# Cleanup GHCR Images
+# Cleanup Container Images
 #
 # Weekly cleanup: keep five test-runner versions and remove dated nightlies
-# older than 14 days, including their unreferenced multi-platform children.
+# older than 14 days from GHCR and Docker Hub. GHCR cleanup also removes
+# their unreferenced multi-platform children.
 
-name: Cleanup GHCR Images
+name: Cleanup Container Images
 
 on:
   schedule:
@@ -51,3 +52,40 @@ jobs:
           delete-tags: nightly-????-??-??-*
           older-than: 14 days
           dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+
+  cleanup-dockerhub-nightlies:
+    if: ${{ github.repository == 'vectordotdev/vector' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:
+      group: dockerhub-nightly-cleanup
+      cancel-in-progress: false
+    steps:
+      - name: Checkout Vector
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test Docker Hub cleanup
+        run: node --test .github/scripts/cleanup-dockerhub-images.test.js
+      - name: Delete Docker Hub nightly tags older than 14 days
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          DOCKER_USERNAME: ${{ secrets.CI_DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.CI_DOCKER_PASSWORD }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        with:
+          script: |
+            const cleanup = require('./.github/scripts/cleanup-dockerhub-images.js');
+            const result = await cleanup({
+              username: process.env.DOCKER_USERNAME,
+              password: process.env.DOCKER_PASSWORD,
+              dryRun: process.env.DRY_RUN !== 'false',
+              log: core.info,
+            });
+            await core.summary
+              .addHeading('Docker Hub nightly cleanup')
+              .addTable([
+                [{ data: 'Candidates', header: true }, { data: 'Deleted', header: true }, { data: 'Changed or missing', header: true }],
+                [String(result.candidates), String(result.deleted), String(result.skipped)],
+              ])
+              .write();
