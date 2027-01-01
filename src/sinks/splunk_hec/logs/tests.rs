@@ -12,7 +12,10 @@ use vector_lib::{
 };
 use vrl::{event_path, metadata_path, owned_value_path, path::OwnedTargetPath, value::Kind};
 
-use super::sink::{HecLogsProcessedEventMetadata, HecProcessedEvent};
+use super::{
+    config::IndexedFields,
+    sink::{HecLogsProcessedEventMetadata, HecProcessedEvent},
+};
 use crate::{
     codecs::{Encoder, EncodingConfig},
     config::{SinkConfig, SinkContext},
@@ -121,10 +124,7 @@ fn get_processed_event_timestamp(
     let sourcetype = Some(confined("{{ event_sourcetype }}"));
     let source = Some(confined("{{ event_source }}"));
     let index = Some(confined("{{ event_index }}"));
-    let indexed_fields = vec![
-        owned_value_path!("event_field1"),
-        owned_value_path!("event_field2"),
-    ];
+    let indexed_fields = IndexedFields::Paths(vec!["event_field1".into(), "event_field2".into()]);
     let timestamp_nanos_key = Some(String::from("ts_nanos_key"));
 
     process_log(
@@ -136,7 +136,7 @@ fn get_processed_event_timestamp(
             host_key: Some(OptionalTargetPath {
                 path: Some(OwnedTargetPath::event(owned_value_path!("host_key"))),
             }),
-            indexed_fields: indexed_fields.as_slice(),
+            indexed_fields: &indexed_fields,
             timestamp_nanos_key: timestamp_nanos_key.as_ref(),
             timestamp_key,
             endpoint_target: EndpointTarget::Event,
@@ -161,6 +161,75 @@ fn get_event_with_token(msg: &str, token: &str) -> Event {
     let mut event = Event::Log(LogEvent::from(msg));
     event.metadata_mut().set_splunk_hec_token(Arc::from(token));
     event
+}
+
+fn encode_with_indexed_fields(config: &serde_json::Value) -> serde_json::Value {
+    let indexed_fields: IndexedFields = serde::Deserialize::deserialize(config).unwrap();
+    assert_eq!(&serde_json::to_value(&indexed_fields).unwrap(), config);
+
+    let mut log = LogEvent::default();
+    log.insert(event_path!("nested", "field"), 42);
+    log.insert(event_path!("enabled"), true);
+    let processed = process_log(
+        Event::Log(log),
+        &super::sink::HecLogData {
+            sourcetype: None,
+            source: None,
+            index: None,
+            host_key: None,
+            indexed_fields: &indexed_fields,
+            timestamp_nanos_key: None,
+            timestamp_key: None,
+            endpoint_target: EndpointTarget::Event,
+            auto_extract_timestamp: true,
+        },
+    );
+    let encoded =
+        get_encoded_event::<serde_json::Value>(&JsonSerializerConfig::default().into(), processed);
+    assert_eq!(
+        encoded["event"],
+        serde_json::json!({"nested": {"field": 42}, "enabled": true})
+    );
+    encoded["fields"].clone()
+}
+
+#[test]
+fn indexed_fields_map_renders_each_value_independently() {
+    let fields = encode_with_indexed_fields(&serde_json::json!({
+        "location": "MYLOCATION",
+        "missing": "{{ absent }}",
+        "output.name": "{{ nested.field }}",
+        "count[0]": "item {{ nested.field }}",
+        "open": "{{ literal",
+        "close": "literal }}",
+        "progress": "{{ nested.field }}%%",
+        "percent": "100%",
+        "year": "%Y"
+    }));
+    assert_eq!(
+        fields,
+        serde_json::json!({
+            "location": "MYLOCATION",
+            "output.name": "42",
+            "count[0]": "item 42",
+            "open": "{{ literal",
+            "close": "literal }}",
+            // Without a time directive Vector preserves the literal segment verbatim.
+            "progress": "42%%",
+            "percent": "100%",
+            "year": "%Y"
+        })
+    );
+}
+
+#[test]
+fn indexed_fields_list_preserves_paths_and_types() {
+    let fields =
+        encode_with_indexed_fields(&serde_json::json!(["nested.field", "enabled", "absent"]));
+    assert_eq!(
+        fields,
+        serde_json::json!({"nested": {"field": 42}, "enabled": true})
+    );
 }
 
 #[test]
@@ -243,7 +312,7 @@ async fn splunk_passthrough_token() {
         default_token: "token".to_string().into(),
         endpoint: HttpEndpoint::parse(&format!("http://{addr}")).unwrap(),
         host_key: None,
-        indexed_fields: Vec::new(),
+        indexed_fields: IndexedFields::default(),
         index: None,
         sourcetype: None,
         source: None,
@@ -402,7 +471,7 @@ fn splunk_encode_log_event_semantic_meanings() {
             source: None,
             index: None,
             host_key: None,
-            indexed_fields: &[],
+            indexed_fields: &IndexedFields::default(),
             timestamp_nanos_key: None,
             timestamp_key: None,
             endpoint_target: EndpointTarget::Event,

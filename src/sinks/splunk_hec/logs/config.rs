@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use vector_lib::{
     codecs::TextSerializerConfig,
@@ -25,6 +25,55 @@ use crate::{
     },
     template::ConfinementConfig,
 };
+
+/// Fields to include in the HEC event envelope.
+#[configurable_component]
+#[derive(Clone, Debug)]
+#[serde(untagged)]
+pub enum IndexedFields {
+    /// Copy event paths with their original values.
+    Paths(Vec<ConfigValuePath>),
+    /// Assign text values to explicit output names.
+    Map(BTreeMap<String, IndexedFieldValue>),
+}
+
+impl Default for IndexedFields {
+    fn default() -> Self {
+        Self::Paths(Vec::new())
+    }
+}
+
+/// Text or an event template used as an indexed field value.
+#[configurable_component]
+#[derive(Clone, Debug)]
+#[serde(try_from = "String", into = "String")]
+pub enum IndexedFieldValue {
+    /// Literal text, including any percent signs.
+    Literal(String),
+    /// Rendered as event data, never used to select a destination.
+    Template(UnconfinedTemplate),
+}
+
+impl TryFrom<String> for IndexedFieldValue {
+    type Error = TemplateParseError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.contains("{{") && value.contains("}}") {
+            UnconfinedTemplate::try_from(value).map(Self::Template)
+        } else {
+            Ok(Self::Literal(value))
+        }
+    }
+}
+
+impl From<IndexedFieldValue> for String {
+    fn from(value: IndexedFieldValue) -> Self {
+        match value {
+            IndexedFieldValue::Literal(text) => text,
+            IndexedFieldValue::Template(template) => template.into(),
+        }
+    }
+}
 
 /// Configuration for the `splunk_hec_logs` sink.
 #[configurable_component(sink(
@@ -65,12 +114,17 @@ pub struct HecLogsSinkConfig {
     //       empty string to a `None` path internally.
     pub host_key: Option<OptionalTargetPath>,
 
-    /// Fields to be [added to Splunk index][splunk_field_index_docs].
+    /// [Indexed fields][splunk_field_index_docs] sent alongside the event on the event endpoint.
     ///
-    /// [splunk_field_index_docs]: https://docs.splunk.com/Documentation/Splunk/8.0.0/Data/IFXandHEC
+    /// A list of event paths copies values with their original types. A map assigns strings
+    /// to literal output names, for example `location: MYLOCATION` or `region: "{{ site.region }}"`.
+    /// Values containing both `{{` and `}}` use Vector template syntax. Other text,
+    /// including percent signs and unmatched delimiters, is literal.
+    /// Missing fields are skipped. Copying a field does not remove it from the event.
+    ///
+    /// [splunk_field_index_docs]: https://help.splunk.com/en/data-management/collect-http-event-data/use-hec-in-splunk-enterprise/automate-indexed-field-extractions-with-http-event-collector#add-a-fields-property-at-the-top-json-level-0
     #[serde(default)]
-    #[configurable(metadata(docs::examples = "field1", docs::examples = "field2"))]
-    pub indexed_fields: Vec<ConfigValuePath>,
+    pub indexed_fields: IndexedFields,
 
     /// The name of the index to send events to.
     ///
@@ -164,7 +218,7 @@ impl GenerateConfig for HecLogsSinkConfig {
             default_token: "${VECTOR_SPLUNK_HEC_TOKEN}".to_owned().into(),
             endpoint: HttpEndpoint::parse("http://example.com").unwrap(),
             host_key: None,
-            indexed_fields: vec![],
+            indexed_fields: IndexedFields::default(),
             index: None,
             sourcetype: None,
             source: None,
@@ -350,11 +404,7 @@ impl HecLogsSinkConfig {
             sourcetype: validated.sourcetype.clone(),
             source: validated.source.clone(),
             index: validated.index.clone(),
-            indexed_fields: self
-                .indexed_fields
-                .iter()
-                .map(|config_path| config_path.0.clone())
-                .collect(),
+            indexed_fields: self.indexed_fields.clone(),
             host_key: self.host_key.clone(),
             timestamp_nanos_key: self.timestamp_nanos_key.clone(),
             timestamp_key: self.timestamp_key.clone(),
@@ -390,7 +440,7 @@ mod tests {
             default_token: "token".to_string().into(),
             endpoint: HttpEndpoint::parse("http://localhost:8088").unwrap(),
             host_key: None,
-            indexed_fields: vec![],
+            indexed_fields: IndexedFields::default(),
             index: Some("custom_index".try_into().unwrap()),
             sourcetype: None,
             source: None,
@@ -453,7 +503,7 @@ mod tests {
                 endpoint: endpoint.clone(),
                 default_token: "i_am_an_island".to_string().into(),
                 host_key: None,
-                indexed_fields: vec![],
+                indexed_fields: IndexedFields::default(),
                 index: None,
                 sourcetype: None,
                 source: None,

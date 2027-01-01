@@ -3,12 +3,15 @@ use std::{fmt, sync::Arc};
 use vector_lib::{
     config::{LogNamespace, log_schema},
     internal_event::emit,
-    lookup::{OwnedValuePath, PathPrefix, event_path, lookup_v2::OptionalTargetPath},
+    lookup::{PathPrefix, event_path, lookup_v2::OptionalTargetPath},
     schema::meaning,
 };
 use vrl::path::OwnedTargetPath;
 
-use super::request_builder::HecLogsRequestBuilder;
+use super::{
+    config::{IndexedFieldValue, IndexedFields},
+    request_builder::HecLogsRequestBuilder,
+};
 use crate::{
     internal_events::{
         SplunkEventTimestampInvalidType, SplunkEventTimestampMissing, TemplateRenderingError,
@@ -34,7 +37,7 @@ pub(super) struct HecLogsSink<S> {
     pub sourcetype: Option<ConfinedTemplate>,
     pub source: Option<ConfinedTemplate>,
     pub index: Option<ConfinedTemplate>,
-    pub indexed_fields: Vec<OwnedValuePath>,
+    pub indexed_fields: IndexedFields,
     pub host_key: Option<OptionalTargetPath>,
     pub timestamp_nanos_key: Option<String>,
     pub timestamp_key: Option<OptionalTargetPath>,
@@ -46,7 +49,7 @@ pub(super) struct HecLogData<'a> {
     pub sourcetype: Option<&'a ConfinedTemplate>,
     pub source: Option<&'a ConfinedTemplate>,
     pub index: Option<&'a ConfinedTemplate>,
-    pub indexed_fields: &'a [OwnedValuePath],
+    pub indexed_fields: &'a IndexedFields,
     pub host_key: Option<OptionalTargetPath>,
     pub timestamp_nanos_key: Option<&'a String>,
     pub timestamp_key: Option<OptionalTargetPath>,
@@ -66,7 +69,7 @@ where
             sourcetype: self.sourcetype.as_ref(),
             source: self.source.as_ref(),
             index: self.index.as_ref(),
-            indexed_fields: self.indexed_fields.as_slice(),
+            indexed_fields: &self.indexed_fields,
             host_key: self.host_key.clone(),
             timestamp_nanos_key: self.timestamp_nanos_key.as_ref(),
             timestamp_key: self.timestamp_key.clone(),
@@ -354,6 +357,30 @@ pub(super) fn process_log(event: Event, data: &HecLogData) -> HecProcessedEvent 
     .and_then(|path| log.get(&path))
     .cloned();
 
+    // Render against the original event before timestamp extraction.
+    let mut fields = LogEvent::default();
+    if let IndexedFields::Map(mapping) = data.indexed_fields
+        && data.endpoint_target == EndpointTarget::Event
+    {
+        for (name, value) in mapping {
+            let text = match value {
+                IndexedFieldValue::Literal(text) => text.clone(),
+                IndexedFieldValue::Template(template) => match template.render_string(&log) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        emit(TemplateRenderingError {
+                            error,
+                            field: Some(name),
+                            drop_event: false,
+                        });
+                        continue;
+                    }
+                },
+            };
+            fields.insert(event_path!(name.as_str()), text);
+        }
+    }
+
     // only extract the timestamp if this is the Event endpoint, and if the setting
     // `auto_extract_timestamp` is false (because that indicates that we should leave
     // the timestamp in the event as-is, and let Splunk do the extraction).
@@ -395,14 +422,12 @@ pub(super) fn process_log(event: Event, data: &HecLogData) -> HecProcessedEvent 
         None
     };
 
-    let fields = data
-        .indexed_fields
-        .iter()
-        .filter_map(|field| {
-            log.get((PathPrefix::Event, field))
-                .map(|value| (field.to_string(), value.clone()))
-        })
-        .collect::<LogEvent>();
+    if let IndexedFields::Paths(paths) = data.indexed_fields {
+        fields.extend(paths.iter().filter_map(|field| {
+            log.get((PathPrefix::Event, &field.0))
+                .map(|value| (field.0.to_string(), value.clone()))
+        }));
+    }
 
     let metadata = HecLogsProcessedEventMetadata {
         sourcetype,
