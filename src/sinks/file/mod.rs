@@ -220,7 +220,12 @@ impl OutFile {
 
     async fn write_all(&mut self, src: &[u8]) -> Result<(), std::io::Error> {
         match &mut self.inner {
-            OutFileInner::Regular(file) => file.write_all(src).await,
+            OutFileInner::Regular(file) => {
+                file.write_all(src).await?;
+                // `File::write_all` returns before the write is done, and its error would
+                // otherwise be returned by the next write. `flush` waits for the result.
+                file.flush().await
+            }
             OutFileInner::Gzip(gzip) => gzip.write_all(src).await,
             OutFileInner::Zstd(zstd) => zstd.write_all(src).await,
         }
@@ -798,6 +803,8 @@ mod tests {
     use chrono::{SubsecRound, Utc};
     use futures::{SinkExt, stream};
     use similar_asserts::assert_eq;
+    #[cfg(target_os = "linux")]
+    use vector_lib::event::{BatchNotifier, BatchStatus};
     use vector_lib::{
         codecs::{JsonSerializerConfig, encoding::SerializerConfig},
         event::{LogEvent, TraceEvent},
@@ -1387,6 +1394,25 @@ mod tests {
         cfg.base_dir = Some(dir.join("does-not-yet-exist"));
         // No filesystem precondition is established.
         let _ = FileSink::new(&cfg, &SinkContext::default()).unwrap();
+    }
+
+    // Every write to `/dev/full` fails with `ENOSPC`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn failed_write_is_not_acknowledged() {
+        let config = base_config("/dev/full");
+        let sink = FileSink::new(&config, &SinkContext::default()).unwrap();
+
+        let (batch, receiver) = BatchNotifier::new_with_receiver();
+        let event = Event::Log(LogEvent::from("message").with_batch_notifier(&batch));
+        drop(batch);
+
+        VectorSink::from_event_streamsink(sink)
+            .run(Box::pin(stream::iter([event.into()])))
+            .await
+            .expect("Running sink failed");
+
+        assert_eq!(receiver.await, BatchStatus::Errored);
     }
 
     async fn run_assert_log_sink(config: &FileSinkConfig, events: Vec<String>) {
