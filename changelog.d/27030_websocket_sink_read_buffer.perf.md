@@ -1,3 +1,3 @@
-Reduced the initial read buffer of the `websocket` sink from 128 KiB to 4 KiB per connection. The `websocket` source and `websocket_server` sink keep their existing buffer sizes.
+Reduced the initial per-connection memory usage in the `websocket` sink by lowering its initial connection read buffer from 128 KiB to 4 KiB, without changing accepted frame sizes.
 
 authors: loglapa
