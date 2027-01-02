@@ -9,11 +9,14 @@ use vector_lib::{
     internal_event::{
         ByteSize, BytesReceived, CountByteSize, InternalEventHandle as _, Protocol, emit, register,
     },
-    lookup::{OwnedValuePath, PathPrefix, event_path, owned_value_path},
+    lookup::{OwnedTargetPath, PathPrefix, event_path, owned_value_path, path},
     schema::Definition,
     source_sender::chunk_size_events,
 };
-use vrl::value::{Kind, kind::Collection};
+use vrl::{
+    path::OwnedSegment,
+    value::{Kind, kind::Collection},
+};
 
 use super::{ConnectionInfo, RedisSourceConfig};
 use crate::{
@@ -46,29 +49,65 @@ impl Default for SlowlogOptions {
     }
 }
 
-fn timestamp_path(
+pub(super) fn timestamp_path(namespace: LogNamespace) -> Result<Option<OwnedTargetPath>, String> {
+    resolve_timestamp(namespace, log_schema().timestamp_key_target_path())
+}
+
+pub(super) fn resolve_timestamp(
     namespace: LogNamespace,
-    legacy: Option<&OwnedValuePath>,
-) -> Option<OwnedValuePath> {
-    match namespace {
-        LogNamespace::Legacy => legacy.cloned(),
-        LogNamespace::Vector => Some(owned_value_path!("timestamp")),
+    legacy: Option<&OwnedTargetPath>,
+) -> Result<Option<OwnedTargetPath>, String> {
+    if namespace == LogNamespace::Vector {
+        return Ok(Some(OwnedTargetPath::event(owned_value_path!("timestamp"))));
     }
+    if let Some(target) = legacy
+        && target.prefix == PathPrefix::Event
+    {
+        let conflicts = match target.path.segments.first() {
+            Some(OwnedSegment::Field(field)) => {
+                matches!(field.as_ref(), "id" | "duration_us" | "command")
+            }
+            // A root or leading index would replace the entire event object.
+            _ => true,
+        };
+        if conflicts {
+            return Err(format!(
+                "Redis slowlog timestamp path {target} conflicts with the event fields."
+            ));
+        }
+    }
+    Ok(legacy.cloned())
 }
 
 pub(super) fn output(namespace: LogNamespace) -> SourceOutput {
+    output_with_timestamp(namespace, log_schema().timestamp_key_target_path())
+}
+
+fn output_with_timestamp(
+    namespace: LogNamespace,
+    legacy: Option<&OwnedTargetPath>,
+) -> SourceOutput {
+    // Outputs can be requested before build rejects a conflicting timestamp key.
+    let timestamp = resolve_timestamp(namespace, legacy).unwrap_or_default();
     let mut definition =
         Definition::new_with_default_metadata(Kind::object(Collection::empty()), [namespace])
             .with_event_field(&owned_value_path!("id"), Kind::integer(), None)
             .with_event_field(&owned_value_path!("duration_us"), Kind::integer(), None)
             .with_event_field(&owned_value_path!("command"), Kind::bytes(), None);
-    if let Some(path) = timestamp_path(namespace, log_schema().timestamp_key()) {
-        definition = definition.with_event_field(&path, Kind::timestamp(), Some("timestamp"));
+    if let Some(path) = &timestamp {
+        definition = definition.with_field(path, Kind::timestamp(), Some("timestamp"));
     }
-    SourceOutput::new_maybe_logs(
-        DataType::Log,
-        definition.with_standard_vector_source_metadata(),
-    )
+    // Standard legacy metadata would also add an event timestamp for metadata targets.
+    let definition = match namespace {
+        LogNamespace::Legacy => definition.with_vector_metadata(
+            log_schema().source_type_key(),
+            &owned_value_path!("source_type"),
+            Kind::bytes(),
+            None,
+        ),
+        LogNamespace::Vector => definition.with_standard_vector_source_metadata(),
+    };
+    SourceOutput::new_maybe_logs(DataType::Log, definition)
 }
 
 struct Entry {
@@ -109,24 +148,32 @@ impl Entry {
         })
     }
 
-    fn into_log(self, timestamp: Option<&OwnedValuePath>) -> LogEvent {
+    fn into_log(self, timestamp: Option<&OwnedTargetPath>) -> LogEvent {
         let mut log = LogEvent::default();
         log.insert(event_path!("id"), self.id);
         if let Some(path) = timestamp {
-            log.insert((PathPrefix::Event, path), self.timestamp);
+            log.insert(path, self.timestamp);
         }
         log.insert(event_path!("duration_us"), self.duration_us);
         log.insert(event_path!("command"), self.command);
         log
     }
 
-    fn event(self, namespace: LogNamespace, timestamp: Option<&OwnedValuePath>) -> Event {
+    fn event(self, namespace: LogNamespace, timestamp: Option<&OwnedTargetPath>) -> Event {
         let mut log = self.into_log(timestamp);
-        namespace.insert_standard_vector_source_metadata(
-            &mut log,
-            RedisSourceConfig::NAME,
-            Utc::now(),
-        );
+        match namespace {
+            LogNamespace::Legacy => namespace.insert_vector_metadata(
+                &mut log,
+                log_schema().source_type_key(),
+                path!("source_type"),
+                RedisSourceConfig::NAME,
+            ),
+            LogNamespace::Vector => namespace.insert_standard_vector_source_metadata(
+                &mut log,
+                RedisSourceConfig::NAME,
+                Utc::now(),
+            ),
+        }
         Event::Log(log)
     }
 }
@@ -196,12 +243,12 @@ pub(super) fn source(
     client: redis::Client,
     options: SlowlogOptions,
     namespace: LogNamespace,
+    timestamp: Option<OwnedTargetPath>,
     cx: SourceContext,
 ) -> Source {
     let protocol = ConnectionInfo::from(client.get_connection_info()).protocol;
     let bytes_received = register(BytesReceived::from(Protocol::from(protocol)));
     let events_received = register(EventsReceived);
-    let timestamp = timestamp_path(namespace, log_schema().timestamp_key());
     let mut out = cx.out;
     Box::pin(async move {
         let mut cursor = Cursor::default();
@@ -255,7 +302,6 @@ pub(super) fn source(
 mod tests {
     use super::*;
     use crate::{SourceSender, config::SourceConfig};
-    use vector_lib::lookup::path;
 
     fn row(id: i64) -> Value {
         Value::Array(vec![
@@ -333,31 +379,77 @@ mod tests {
 
     #[test]
     fn entry_time_respects_nested_and_disabled_legacy_keys() {
-        let custom = owned_value_path!("redis", "time");
-        let path = timestamp_path(LogNamespace::Legacy, Some(&custom));
-        let entry = Entry::parse(&row(9)).unwrap();
-        let expected = entry.timestamp;
-        let log = entry.into_log(path.as_ref());
-        assert_eq!(
-            log.get(event_path!("redis", "time")),
-            Some(&expected.into())
-        );
-        assert!(log.get(event_path!("timestamp")).is_none());
+        let namespace = LogNamespace::Legacy;
+        for custom in [
+            Some(OwnedTargetPath::event(owned_value_path!("redis", "time"))),
+            Some(OwnedTargetPath::metadata(owned_value_path!("event_time"))),
+            Some(OwnedTargetPath::metadata(owned_value_path!("id"))),
+            None,
+        ] {
+            let timestamp = resolve_timestamp(namespace, custom.as_ref()).unwrap();
+            let entry = Entry::parse(&row(9)).unwrap();
+            let expected = entry.timestamp;
+            let event = entry.event(namespace, timestamp.as_ref());
+            let definition = output_with_timestamp(namespace, custom.as_ref())
+                .schema_definition(true)
+                .unwrap();
+            definition.assert_valid_for_event(&event);
+            assert_eq!(definition.meaning_path("timestamp"), custom.as_ref());
+            let log = event.as_log();
+            if let Some(target) = &custom {
+                assert_eq!(log.get(target), Some(&expected.into()));
+            }
+            assert_eq!(log["id"], 9_i64.into());
+            assert_eq!(log["source_type"], "redis".into());
+            assert!(log.get(event_path!("timestamp")).is_none());
+            assert!(log.get(event_path!("event_time")).is_none());
+        }
+    }
 
-        let disabled = timestamp_path(LogNamespace::Legacy, None);
-        let log = Entry::parse(&row(9)).unwrap().into_log(disabled.as_ref());
-        assert!(log.get(event_path!("timestamp")).is_none());
-        assert_eq!(
-            timestamp_path(LogNamespace::Vector, Some(&custom)),
-            Some(owned_value_path!("timestamp"))
-        );
+    #[test]
+    fn conflicting_timestamp_keys_only_fail_in_legacy() {
+        for target in [
+            OwnedTargetPath::event_root(),
+            OwnedTargetPath::event(owned_value_path!("id")),
+            OwnedTargetPath::event(owned_value_path!("duration_us")),
+            OwnedTargetPath::event(owned_value_path!("command")),
+            OwnedTargetPath::event(owned_value_path!("command", "time")),
+        ] {
+            assert!(resolve_timestamp(LogNamespace::Legacy, Some(&target)).is_err());
+            let definition = output_with_timestamp(LogNamespace::Legacy, Some(&target))
+                .schema_definition(true)
+                .unwrap();
+            assert_eq!(definition.meaning_path("timestamp"), None);
+            assert_eq!(definition.kind_at(event_path!("id")), Kind::integer());
+            assert_eq!(definition.kind_at(event_path!("duration_us")), Kind::integer());
+            assert_eq!(definition.kind_at(event_path!("command")), Kind::bytes());
+            assert_eq!(
+                resolve_timestamp(LogNamespace::Vector, Some(&target)).unwrap(),
+                Some(OwnedTargetPath::event(owned_value_path!("timestamp")))
+            );
+        }
+    }
+
+    #[test]
+    fn validation_checks_the_effective_namespace() {
+        let schema = serde_yaml::from_str("timestamp_key: command.time").unwrap();
+        let mut config: RedisSourceConfig = serde_yaml::from_str(CONFIG).unwrap();
+        for (global, local, valid) in [
+            (LogNamespace::Legacy, None, false),
+            (LogNamespace::Legacy, Some(true), true),
+            (LogNamespace::Vector, None, true),
+            (LogNamespace::Vector, Some(false), false),
+        ] {
+            config.log_namespace = local;
+            assert_eq!(config.validate_with_schema(global, &schema).is_ok(), valid);
+        }
     }
 
     #[test]
     fn events_match_schema_and_omit_arguments_and_clients() {
         let config: RedisSourceConfig = serde_yaml::from_str(CONFIG).unwrap();
         for namespace in [LogNamespace::Legacy, LogNamespace::Vector] {
-            let timestamp = timestamp_path(namespace, log_schema().timestamp_key());
+            let timestamp = timestamp_path(namespace).unwrap();
             let event = Entry::parse(&row(9))
                 .unwrap()
                 .event(namespace, timestamp.as_ref());

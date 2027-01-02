@@ -65,7 +65,10 @@ pub enum DataTypeConfig {
     /// Each poll has a 30-second deadline. On timeout the next poll reconnects.
     /// Each event includes `id`, `duration_us` and the `command` name. The Redis entry
     /// time is stored in `timestamp` in the Vector namespace. In the legacy namespace
-    /// it uses `log_schema.timestamp_key` and is omitted if that key is disabled.
+    /// it uses `log_schema.timestamp_key`, including metadata paths such as
+    /// `%event_time`. Disabling that key omits the timestamp. Event paths that
+    /// start with `id`, `duration_us` or `command` would overwrite slow log fields
+    /// and are rejected.
     /// Arguments, keys and client details are discarded. The `key`, `redis_key`,
     /// `framing` and `decoding` options do not apply.
     Slowlog,
@@ -209,18 +212,34 @@ impl SourceConfig for RedisSourceConfig {
         Ok(())
     }
 
+    fn validate_with_schema(
+        &self,
+        global_namespace: LogNamespace,
+        schema: &crate::config::LogSchema,
+    ) -> Result<(), Vec<String>> {
+        self.validate_structure()?;
+        if matches!(self.data_type, DataTypeConfig::Slowlog) {
+            let namespace = global_namespace.merge(self.log_namespace);
+            slowlog::resolve_timestamp(namespace, schema.timestamp_key_target_path())
+                .map_err(|error| vec![error])?;
+        }
+        Ok(())
+    }
+
     async fn build(&self, cx: SourceContext) -> crate::Result<super::Source> {
         self.validate_structure()
             .map_err(|errors| errors.join(", "))?;
         let log_namespace = cx.log_namespace(self.log_namespace);
 
         if matches!(self.data_type, DataTypeConfig::Slowlog) {
+            let timestamp = slowlog::timestamp_path(log_namespace)?;
             let client = redis::Client::open(self.url.as_str())
                 .map_err(|_| "Invalid Redis slow log connection configuration.")?;
             return Ok(slowlog::source(
                 client,
                 self.slowlog.unwrap_or_default(),
                 log_namespace,
+                timestamp,
                 cx,
             ));
         }

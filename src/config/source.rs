@@ -103,6 +103,19 @@ pub trait SourceConfig: DynClone + NamedComponent + core::fmt::Debug + Send + Sy
         Ok(())
     }
 
+    /// Validates the source with the log settings inherited from the configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns structural errors, including conflicts with the effective log schema.
+    fn validate_with_schema(
+        &self,
+        _global_namespace: LogNamespace,
+        _schema: &super::LogSchema,
+    ) -> Result<(), Vec<String>> {
+        self.validate_structure()
+    }
+
     /// Gets the list of outputs exposed by this source.
     fn outputs(&self, global_log_namespace: LogNamespace) -> Vec<SourceOutput>;
 

@@ -25,7 +25,10 @@ generated: components: sources: redis: configuration: {
 					Each poll has a 30-second deadline. On timeout the next poll reconnects.
 					Each event includes `id`, `duration_us` and the `command` name. The Redis entry
 					time is stored in `timestamp` in the Vector namespace. In the legacy namespace
-					it uses `log_schema.timestamp_key` and is omitted if that key is disabled.
+					it uses `log_schema.timestamp_key`, including metadata paths such as
+					`%event_time`. Disabling that key omits the timestamp. Event paths that
+					start with `id`, `duration_us` or `command` would overwrite slow log fields
+					and are rejected.
 					Arguments, keys and client details are discarded. The `key`, `redis_key`,
 					`framing` and `decoding` options do not apply.
 					"""
