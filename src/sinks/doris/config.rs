@@ -173,6 +173,12 @@ impl ValidatedSink for DorisConfig {
 
     fn validate(&self) -> crate::Result<ValidatedDoris> {
         self.encoding.validate()?;
+        if self.compression == Compression::Snappy {
+            return Err(
+                "Doris Stream Load does not support raw Snappy compression; use gzip, zlib, or zstd"
+                    .into(),
+            );
+        }
         if self.endpoints.is_empty() {
             return Err("No endpoints configured.'.".into());
         }
