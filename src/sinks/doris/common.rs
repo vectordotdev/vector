@@ -37,6 +37,13 @@ impl DorisCommon {
         let (framer, serializer) = config.encoding.build(SinkType::StreamBased)?;
         let encoder = Encoder::<Framer>::new(framer, serializer);
 
+        if config.compression == crate::sinks::prelude::Compression::Snappy {
+            return Err(
+                "Doris Stream Load does not support raw Snappy compression; use gzip, zlib, or zstd"
+                    .into(),
+            );
+        }
+
         let request_builder = DorisRequestBuilder {
             compression: config.compression,
             encoder: (transformer, encoder),
@@ -98,5 +105,20 @@ mod tests {
         let decoded_bytes = CappedDecoder::gzip(&payload[..]).decompress().unwrap();
         let decoded = String::from_utf8(decoded_bytes).unwrap();
         assert!(decoded.contains("hello doris"));
+    }
+
+    #[test]
+    fn parse_config_rejects_raw_snappy_compression() {
+        let config = DorisConfig {
+            compression: Compression::Snappy,
+            ..Default::default()
+        };
+        let endpoint = UriSerde {
+            uri: "http://127.0.0.1:8030".parse().unwrap(),
+            auth: None,
+        };
+
+        let err = DorisCommon::parse_config(&config, &endpoint).unwrap_err();
+        assert!(err.to_string().contains("Snappy"));
     }
 }

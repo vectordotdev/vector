@@ -17,7 +17,7 @@ use http::{
     Method, Request, Response, StatusCode, Uri,
     header::{CONTENT_LENGTH, CONTENT_TYPE, EXPECT, LOCATION},
 };
-use http_body_util::{BodyExt as _, Collected};
+use http_body_util::{BodyExt as _, Collected, Limited};
 use serde_json::Value;
 use snafu::Snafu;
 use std::{
@@ -188,6 +188,22 @@ impl DorisSinkClient {
             builder = builder.header("Accept-Encoding", ae);
         }
 
+        let has_custom_compress_type = self
+            .headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("compress_type"));
+        if !has_custom_compress_type {
+            let doris_compress_type = match self.compression {
+                Compression::Gzip(_) => Some("gz"),
+                Compression::Zlib(_) => Some("deflate"),
+                Compression::Zstd(_) => Some("zstd"),
+                Compression::None | Compression::Snappy => None,
+            };
+            if let Some(ct) = doris_compress_type {
+                builder = builder.header("compress_type", ct);
+            }
+        }
+
         // Add custom headers
         for (header, value) in self.headers.as_ref() {
             builder = builder.header(header.as_str(), value.as_str());
@@ -307,9 +323,13 @@ impl DorisSinkClient {
             endpoint: endpoint.as_str(),
         });
 
-        // Extract response body
+        // Extract response body with Vector's global decoded-byte cap
         let (parts, body) = response.into_parts();
-        let body_bytes = body
+        let limited_body = Limited::new(
+            body,
+            vector_common::decompression::max_decompressed_size_bytes(),
+        );
+        let body_bytes = limited_body
             .collect()
             .await
             .map(Collected::to_bytes)
@@ -651,6 +671,7 @@ mod tests {
                     let service = service_fn(move |request: Request<Incoming>| async move {
                         assert_eq!(request.headers()["accept-encoding"], "gzip");
                         assert_eq!(request.headers()["content-encoding"], "gzip");
+                        assert_eq!(request.headers()["compress_type"], "gz");
                         let mut encoder = GzEncoder::new(Vec::new(), FlateCompression::default());
                         encoder
                             .write_all(br#"{"Status":"Success","Message":"OK"}"#)
