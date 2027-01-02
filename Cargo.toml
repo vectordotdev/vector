@@ -468,7 +468,7 @@ kube = { version = "4.2.1", default-features = false, features = ["client", "ope
 listenfd = { version = "1.0.2", default-features = false, optional = true }
 libc.workspace = true
 lru = { version = "0.18.2", default-features = false }
-maxminddb = { version = "0.28.1", default-features = false, optional = true, features = ["simdutf8"] }
+maxminddb = { version = "0.35.0", default-features = false, optional = true }
 md-5 = { version = "0.10", default-features = false, optional = true }
 mongodb = { version = "3.7.0", default-features = false, optional = true, features = ["compat-3-0-0", "dns-resolver", "rustls-tls"] }
 async-nats = { version = "0.49.0", default-features = false, optional = true, features = ["ring", "websockets", "jetstream", "nkeys"] }
@@ -1262,6 +1262,10 @@ proptest = ["dep:proptest", "dep:proptest-derive", "vrl/proptest"]
 name = "default"
 harness = false
 required-features = ["benches"]
+
+[[bench]]
+name = "template_paths"
+harness = false
 
 [[bench]]
 name = "dnstap"

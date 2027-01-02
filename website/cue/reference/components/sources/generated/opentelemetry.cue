@@ -94,6 +94,15 @@ generated: components: sources: opentelemetry: configuration: {
 					required: true
 					type: string: examples: ["0.0.0.0:4318", "localhost:4318"]
 				}
+				cors: {
+					description: """
+						Cross-origin resource sharing (CORS) configuration.
+
+						Note that preflight requests do not generate events.
+						"""
+					required: false
+					type:     _schemaDefinitions["core::option::Option<vector::sources::util::http::cors::CorsConfig>"]
+				}
 				headers: {
 					description: """
 						A list of HTTP headers to include in the event.

@@ -24,6 +24,15 @@ generated: components: sources: http_server: configuration: {
 		required: false
 		type:     _schemaDefinitions["core::option::Option<vector::common::http::server_auth::HttpServerAuthConfig>"]
 	}
+	cors: {
+		description: """
+			Cross-origin resource sharing (CORS) configuration.
+
+			Note that preflight requests do not generate events.
+			"""
+		required: false
+		type:     _schemaDefinitions["core::option::Option<vector::sources::util::http::cors::CorsConfig>"]
+	}
 	decoding: {
 		description: """
 			Configures how events are decoded from raw bytes. Note some decoders can also determine the event output

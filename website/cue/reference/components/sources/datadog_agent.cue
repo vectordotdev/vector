@@ -221,6 +221,16 @@ components: sources: datadog_agent: {
 				You can find the agent configuration template [here](\(urls.datadog_agent_vector_config_template)).
 				"""
 		}
+		metrics_compatibility: {
+			title: "Metrics intake compatibility"
+			body: """
+				The `datadog_agent` source accepts the Datadog Agent series v1 (`/api/v1/series`),
+				v2 (`/api/v2/series`), and v3 (`/api/intake/metrics/v3/series`) intake formats.
+				With the `vector.metrics.url` configuration above, the Agent sends v2 series by default.
+				With Datadog Agent 7.81.0 or later, you can opt in to v3 for that destination
+				by enabling `vector.metrics.use_v3_api.series` and using zstd compression.
+				"""
+		}
 		trace_support: {
 			title: "Trace support caveats"
 			body: """
