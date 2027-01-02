@@ -25,6 +25,8 @@ use std::{
     sync::Arc,
     time::SystemTime,
 };
+use tower::{Service, service_fn};
+use tower_http::decompression::Decompression;
 use tracing::debug;
 use uuid::Uuid;
 use vector_http::{RequestBody, empty_body, full_body};
@@ -238,7 +240,8 @@ impl DorisSinkClient {
         let endpoint = request.uri().to_string();
         let byte_size = payload.len();
 
-        let mut response = self.http_client.send(request).await?;
+        let mut service = Decompression::new(service_fn(|req| self.http_client.send(req)));
+        let mut response = service.call(request).await?;
         let mut status = response.status();
 
         // Track protocol for metrics
@@ -273,7 +276,7 @@ impl DorisSinkClient {
                     let redirect_req =
                         self.build_request(&database, &table, payload_ref, Some(location_str))?;
 
-                    response = self.http_client.send(redirect_req).await?;
+                    response = service.call(redirect_req).await?;
                     status = response.status();
 
                     // Increment redirect counter
@@ -499,7 +502,7 @@ pub(super) enum StreamLoadError {
     BuildRequest { source: http::Error },
 
     #[snafu(display("Failed to read response body: {}", source))]
-    ReadResponseBody { source: hyper::Error },
+    ReadResponseBody { source: crate::Error },
 
     #[snafu(display("Failed to parse response JSON: {}", source))]
     ParseResponseJson { source: serde_json::Error },
@@ -631,5 +634,67 @@ mod tests {
             );
             assert!(parts.headers.contains_key("label"));
         }
+    }
+
+    #[tokio::test]
+    async fn stream_load_decompresses_gzip_response_body() {
+        use std::io::Write;
+
+        use flate2::{Compression as FlateCompression, write::GzEncoder};
+
+        let (_guard, addr) = next_addr();
+        let listener = TcpListener::bind(addr).await.unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let service = service_fn(move |request: Request<Incoming>| async move {
+                        assert_eq!(request.headers()["accept-encoding"], "gzip");
+                        assert_eq!(request.headers()["content-encoding"], "gzip");
+                        let mut encoder = GzEncoder::new(Vec::new(), FlateCompression::default());
+                        encoder
+                            .write_all(br#"{"Status":"Success","Message":"OK"}"#)
+                            .unwrap();
+                        let compressed = encoder.finish().unwrap();
+                        let response = Response::builder()
+                            .status(StatusCode::OK)
+                            .header("Content-Encoding", "gzip")
+                            .body(Full::new(Bytes::from(compressed)))
+                            .unwrap();
+                        Ok::<_, std::convert::Infallible>(response)
+                    });
+                    auto::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await
+                        .unwrap();
+                });
+            }
+        });
+
+        let http_client = HttpClient::new(
+            MaybeTlsSettings::from_config(None, false).unwrap(),
+            &ProxyConfig::default(),
+        )
+        .unwrap();
+        let client = DorisSinkClient::new(
+            http_client,
+            format!("http://{addr}").parse().unwrap(),
+            None,
+            Compression::gzip_default(),
+            "vector".to_string(),
+            HashMap::new(),
+        );
+
+        let response = client
+            .send_stream_load(
+                "test_db".to_string(),
+                "test_table".to_string(),
+                Bytes::from_static(&[0x1f, 0x8b]),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.http_status_code, StatusCode::OK);
+        assert_eq!(response.stream_load_status, StreamLoadStatus::Successful);
     }
 }
