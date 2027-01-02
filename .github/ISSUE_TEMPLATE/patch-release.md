@@ -2,7 +2,7 @@
 name: Vector patch release
 about: Use this template for a new patch release.
 title: "Vector [version] release"
-labels: "domain: releasing"
+labels: "domain:releasing"
 ---
 
 # Setup environment
@@ -52,15 +52,32 @@ export PREP_BRANCH=prepare-v-0-"${CURRENT_MINOR_VERSION}"-"${NEW_PATCH_VERSION}"
   - [ ] `git push origin "${NEW_VERSION}"`
 - [ ] Wait for release workflow to complete
   - Discoverable via [https://github.com/timberio/vector/actions/workflows/release.yml](https://github.com/timberio/vector/actions/workflows/release.yml)
-- [ ] Release Linux packages. See [`vector-release` usage](https://github.com/DataDog/vector-release#usage).
-  - Note: the pipeline inputs are the version number `"${CURRENT_VERSION}"` and a personal GitHub token.
-  - [ ] Manually trigger the `trigger-package-release-pipeline-prod-stable` job.
+- [ ] Confirm that the [Package Repositories workflow](https://github.com/vectordotdev/vector/actions/workflows/package-repositories.yml) finished successfully for this tag.
+  - Have another Vector team member approve the protected publishing and signing jobs.
+  - If the workflow did not start, dispatch it on `master` with the successful Release Suite run ID and release tag.
 - [ ] Push the release branch to update the remote (This should close the preparation branch PR).
   - `git checkout "${RELEASE_BRANCH}" && git push`
-- [ ] Release updated Helm chart. See [releasing Helm chart](https://github.com/vectordotdev/helm-charts#releasing).
-- [ ] Once Helm chart is released, updated Vector manifests
-  - Run `cargo vdev build manifests` and open a PR with changes
+- [ ] Review and squash-merge the Helm release PR, then wait for the chart release.
+  - The Vector release workflow starts [Helm release preparation](https://github.com/vectordotdev/helm-charts/actions/workflows/release-prepare.yml)
+    automatically for the latest stable Vector release.
+  - See [releasing Helm chart](https://github.com/vectordotdev/helm-charts/blob/develop/RELEASING.md) for the review steps.
+- [ ] Once the Helm chart is released, wait for the Kubernetes manifests push to `master`.
+  - The chart release triggers [Refresh Kubernetes manifests](https://github.com/vectordotdev/vector/actions/workflows/release_manifests.yml),
+    which runs `cargo vdev build manifests` and, when the generated manifests differ,
+    commits and pushes them to `master` itself as the `vectordotdev-bot` — no PR, no review,
+    no merge queue. If the run reports no changes, the manifests already match the chart.
+- [ ] Wait for the [Unfreeze master](https://github.com/vectordotdev/vector/actions/workflows/release_unfreeze.yml)
+      workflow to close the direct-push window after the manifests run succeeds.
+  - It removes the temporary `vectordotdev-bot` **Always** bypass from every ruleset in
+    `RELEASE_FREEZE_BOT_BYPASS`, then sets the `RELEASE_FREEZE_RULESET_ID` ruleset back to **Disabled**.
+    It waits for any pending release or manifests run and for open `vectordotdev-bot` PRs first,
+    and gives up after ten minutes, leaving the freeze active.
+  - Run it manually with `workflow_dispatch` if the release never starts the manifests workflow, if that
+    run fails, or to retry a failed closeout.
+    A manual run makes the same checks unless you set `force`, which closes the window anyway.
+
 - [ ] Cherry-pick any release commits from the release branch that are not on `master`, to `master`
-- [ ] Reset the `website` branch to the `HEAD` of the release branch to update https://vector.dev
-  - [ ] `git fetch origin && git checkout website && git reset --hard origin/"${RELEASE_BRANCH}" && git push --force-with-lease`
+- [ ] Wait for the release workflow to reset the `website` branch to the release commit
+      (`refs/heads/website` is force-pushed to the release branch HEAD) to update
+      https://vector.dev with the patch release notes
 - [ ] Kick-off post-mortems for any regressions resolved by the release

@@ -10,11 +10,11 @@ components: sources: vector: {
 		"""
 
 	classes: {
-		delivery: "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["aggregator"]
-		development:   "stable"
-		egress_method: "stream"
-		stateful:      false
+		development:      "stable"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	features: {
@@ -29,7 +29,7 @@ components: sources: vector: {
 					direction: "incoming"
 					port:      _port
 					protocols: ["http"]
-					ssl: "optional"
+					ssl:       "optional"
 				}
 			}
 			receive_buffer_bytes: enabled: false
@@ -44,7 +44,7 @@ components: sources: vector: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	installation: {
@@ -77,8 +77,8 @@ components: sources: vector: {
 			_extra_tags: {
 				"source_type": {
 					description: "The name of the source type."
-					examples: ["vector"]
-					required: true
+					examples:    ["vector"]
+					required:    true
 				}
 			}
 			counter: output._passthrough_counter & {

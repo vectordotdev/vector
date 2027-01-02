@@ -5,9 +5,11 @@ use std::{
 };
 
 use clap::Parser;
-use colored::*;
+use colored::Colorize;
+use indexmap::IndexMap;
+use serde::{Deserialize, Deserializer, de::IgnoredAny};
 
-use crate::config::{ConfigBuilder, Format, format};
+use crate::config::{ConfigBuilder, Format, format, loading::validate_source_acknowledgements};
 
 #[derive(Parser, Debug)]
 #[command(rename_all = "kebab-case")]
@@ -24,9 +26,14 @@ pub struct Opts {
     pub(crate) output_format: Format,
 }
 
+// https://github.com/vectordotdev/vector/issues/23659
+#[allow(
+    clippy::unnecessary_debug_formatting,
+    reason = "Preserve path escaping"
+)]
 fn check_paths(opts: &Opts) -> Result<(), String> {
     let in_metadata = fs::metadata(&opts.input_path)
-        .unwrap_or_else(|_| panic!("Failed to get metadata for: {:?}", &opts.input_path));
+        .unwrap_or_else(|_| panic!("Failed to get metadata for: {:?}", opts.input_path));
 
     if opts.output_path.exists() {
         return Err(format!(
@@ -52,6 +59,11 @@ fn check_paths(opts: &Opts) -> Result<(), String> {
     Ok(())
 }
 
+// https://github.com/vectordotdev/vector/issues/23659
+#[allow(
+    clippy::unnecessary_debug_formatting,
+    reason = "Preserve path escaping"
+)]
 pub(crate) fn cmd(opts: &Opts) -> exitcode::ExitCode {
     if let Err(e) = check_paths(opts) {
         #[allow(clippy::print_stderr)]
@@ -66,16 +78,18 @@ pub(crate) fn cmd(opts: &Opts) -> exitcode::ExitCode {
             && !base_dir.exists()
         {
             fs::create_dir_all(base_dir).unwrap_or_else(|_| {
-                panic!("Failed to create output dir(s): {:?}", &opts.output_path)
+                panic!("Failed to create output dir(s): {:?}", opts.output_path)
             });
         }
 
         match convert_config(&opts.input_path, &opts.output_path, opts.output_format) {
-            Ok(_) => exitcode::OK,
+            Ok(()) => exitcode::OK,
             Err(errors) => {
                 #[allow(clippy::print_stderr)]
                 {
-                    errors.iter().for_each(|e| eprintln!("{}", e.red()));
+                    for error in errors {
+                        eprintln!("{}", error.red());
+                    }
                 }
                 exitcode::SOFTWARE
             }
@@ -95,7 +109,9 @@ pub(crate) fn cmd(opts: &Opts) -> exitcode::ExitCode {
             Err(errors) => {
                 #[allow(clippy::print_stderr)]
                 {
-                    errors.iter().for_each(|e| eprintln!("{}", e.red()));
+                    for error in errors {
+                        eprintln!("{}", error.red());
+                    }
                 }
                 exitcode::SOFTWARE
             }
@@ -103,6 +119,33 @@ pub(crate) fn cmd(opts: &Opts) -> exitcode::ExitCode {
     }
 }
 
+#[derive(Deserialize)]
+struct ConfigSources {
+    #[serde(default)]
+    sources: IndexMap<String, SourceAcknowledgements>,
+}
+
+#[derive(Deserialize)]
+struct SourceAcknowledgements {
+    #[serde(rename = "type")]
+    source_type: Option<String>,
+    #[serde(
+        default,
+        rename = "acknowledgements",
+        deserialize_with = "field_is_present"
+    )]
+    has_acknowledgements: bool,
+}
+
+fn field_is_present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    IgnoredAny::deserialize(deserializer).map(|_| true)
+}
+
+// https://github.com/vectordotdev/vector/issues/23659
+#[allow(
+    clippy::unnecessary_debug_formatting,
+    reason = "Preserve path escaping"
+)]
 fn convert_config(
     input_path: &Path,
     output_path: &Path,
@@ -111,15 +154,14 @@ fn convert_config(
     if output_path.exists() {
         return Err(vec![format!("Output path {output_path:?} exists")]);
     }
-    let input_format = match Format::from_str(
+    let Ok(input_format) = Format::from_str(
         input_path
             .extension()
             .unwrap_or_else(|| panic!("Failed to get extension for: {input_path:?}"))
             .to_str()
             .unwrap_or_else(|| panic!("Failed to convert OsStr to &str for: {input_path:?}")),
-    ) {
-        Ok(format) => format,
-        Err(_) => return Ok(()), // skip irrelevant files
+    ) else {
+        return Ok(()); // skip irrelevant files
     };
 
     if input_format == output_format {
@@ -131,6 +173,14 @@ fn convert_config(
         println!("Converting {input_path:?} config to {output_format:?}.");
     }
     let file_contents = fs::read_to_string(input_path).map_err(|e| vec![e.to_string()])?;
+    // Check before deserializing the component configs, which can ignore unknown fields.
+    let ConfigSources { sources } = format::deserialize(&file_contents, input_format)?;
+    validate_source_acknowledgements(
+        sources
+            .iter()
+            .filter(|(_, source)| source.has_acknowledgements)
+            .map(|(name, source)| (name.as_str(), source.source_type.as_deref())),
+    )?;
     let builder: ConfigBuilder = format::deserialize(&file_contents, input_format)?;
     let config = builder.build()?;
     let output_string = format::serialize(&config, output_format).map_err(|e| vec![e])?;
@@ -143,6 +193,11 @@ fn convert_config(
     Ok(())
 }
 
+// https://github.com/vectordotdev/vector/issues/23659
+#[allow(
+    clippy::unnecessary_debug_formatting,
+    reason = "Preserve path escaping"
+)]
 fn walk_dir_and_convert(
     input_path: &Path,
     output_dir: &Path,
@@ -201,6 +256,40 @@ fn walk_dir_and_convert(
     } else {
         Err(errors)
     }
+}
+
+#[cfg(all(test, feature = "sources-datadog_agent", feature = "sinks-console"))]
+#[test]
+fn convert_config_rejects_removed_source_acknowledgements() {
+    let dir = tempfile::tempdir().unwrap();
+    let input_path = dir.path().join("input.yaml");
+    let output_path = dir.path().join("output.json");
+    fs::write(
+        &input_path,
+        "
+sources:
+  agent:
+    type: datadog_agent
+    address: 127.0.0.1:8080
+    acknowledgements: true
+sinks:
+  out:
+    type: console
+    inputs: [agent]
+    encoding:
+      codec: json
+",
+    )
+    .unwrap();
+
+    let errors = convert_config(&input_path, &output_path, Format::Json).unwrap_err();
+    assert_eq!(
+        errors,
+        [
+            "Source `agent` uses the removed `acknowledgements` setting. Set `acknowledgements.enabled` on its sinks or in the global configuration."
+        ]
+    );
+    assert!(!output_path.exists());
 }
 
 #[cfg(all(
@@ -278,21 +367,20 @@ mod tests {
     #[test]
     fn convert_all_from_dir() {
         let input_path = test_data_dir();
-        let output_dir = tempdir()
-            .expect("Unable to create tempdir for config")
-            .keep();
-        walk_dir_and_convert(&input_path, &output_dir, Format::Yaml).unwrap();
+        let output_dir = tempdir().expect("Unable to create tempdir for config");
+        walk_dir_and_convert(&input_path, output_dir.path(), Format::Yaml).unwrap();
 
         let mut count: usize = 0;
         let original_config = convert_file_to_config_string(&test_data_dir().join("config_1.yaml"));
-        for entry in fs::read_dir(&output_dir).unwrap() {
+        for entry in fs::read_dir(output_dir.path()).unwrap() {
             let entry = entry.unwrap();
             let path = entry.path();
             if path.is_file() {
                 let extension = path.extension().unwrap().to_str().unwrap();
                 if extension == Format::Yaml.to_string() {
                     // Note that here we read the converted string directly.
-                    let converted_config = fs::read_to_string(output_dir.join(&path)).unwrap();
+                    let converted_config =
+                        fs::read_to_string(output_dir.path().join(&path)).unwrap();
                     assert_eq!(converted_config, original_config);
                     count += 1;
                 }

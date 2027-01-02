@@ -4,11 +4,11 @@ components: sources: http_client: {
 	title: "HTTP Client"
 
 	classes: {
-		delivery: "at_least_once"
+		delivery:         "at_least_once"
 		deployment_roles: ["daemon", "sidecar", "aggregator"]
-		development:   "beta"
-		egress_method: "batch"
-		stateful:      false
+		development:      "beta"
+		egress_method:    "batch"
+		stateful:         false
 	}
 
 	features: {
@@ -26,7 +26,7 @@ components: sources: http_client: {
 				interface: socket: {
 					direction: "outgoing"
 					protocols: ["http"]
-					ssl: "optional"
+					ssl:       "optional"
 				}
 			}
 			proxy: enabled: true
@@ -43,7 +43,7 @@ components: sources: http_client: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	installation: {
@@ -101,8 +101,8 @@ components: sources: http_client: {
 			_extra_tags: {
 				"source_type": {
 					description: "The name of the source type."
-					examples: ["http_client"]
-					required: true
+					examples:    ["http_client"]
+					required:    true
 				}
 			}
 			counter: output._passthrough_counter & {

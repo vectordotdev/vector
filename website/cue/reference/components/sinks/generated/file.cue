@@ -28,12 +28,10 @@ generated: components: sinks: file: configuration: {
 	}
 	batch: {
 		description: """
-			Controls how events are batched per destination file before writing.
+			Controls how events are batched per file before they are written.
 
-			Events sharing the same rendered path are accumulated into a single buffer and written
-			with one syscall per batch, reducing overhead when routing to many partitions
-			(for example, one file per Kafka topic). The default timeout is 1 second; raising it
-			increases throughput at the cost of end-to-end latency.
+			The events of a batch are written, and acknowledged, together. With compression,
+			each batch is one gzip member or zstd frame, so larger batches compress better.
 			"""
 		required: false
 		type:     _schemaDefinitions["vector::sinks::util::batch::BatchConfig<vector::sinks::util::batch::RealtimeSizeBasedDefaultBatchSettings>"]
@@ -116,10 +114,16 @@ generated: components: sinks: file: configuration: {
 			"""
 		required: true
 		type: string: {
-			examples: ["/var/log/vector/vector-%Y-%m-%d.log", "/tmp/application-{{ application_id }}-%Y-%m-%d.log", "/tmp/vector-%Y-%m-%d.log.zst"]
+			examples: [
+				"/var/log/vector/vector-%Y-%m-%d.log",
+				"/tmp/application-{{ application_id }}-%Y-%m-%d.log",
+				"/tmp/vector-%Y-%m-%d.log.zst",
+			]
 			syntax: "template"
 		}
-		warnings: ["Rendered paths are confined to `base_dir` (derived from the literal prefix of `path` when unset). See the `base_dir` option."]
+		warnings: [
+			"Rendered paths are confined to `base_dir` (derived from the literal prefix of `path` when unset). See the `base_dir` option."
+		]
 	}
 	timezone: {
 		description: """

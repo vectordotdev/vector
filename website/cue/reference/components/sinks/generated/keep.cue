@@ -31,7 +31,7 @@ generated: components: sinks: keep: configuration: {
 		description: "Keeps endpoint to send logs to"
 		required:    false
 		type: string: {
-			default: "http://localhost:8080/alerts/event/vectordev?provider_id=test"
+			default:  "http://localhost:8080/alerts/event/vectordev?provider_id=test"
 			examples: ["https://backend.keep.com:8081/alerts/event/vectordev?provider_id=test"]
 		}
 	}

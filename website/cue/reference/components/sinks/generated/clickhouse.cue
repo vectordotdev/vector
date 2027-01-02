@@ -51,15 +51,8 @@ generated: components: sinks: clickhouse: configuration: {
 				type: bool: default: false
 			}
 			codec: {
-				description: """
-					Encodes events in [Apache Arrow][apache_arrow] IPC streaming format.
-
-					This is the streaming variant of the Arrow IPC format, which writes
-					a continuous stream of record batches.
-
-					[apache_arrow]: https://arrow.apache.org/
-					"""
-				required: true
+				description: "The codec to use for batch encoding events."
+				required:    true
 				type: string: enum: arrow_stream: """
 					Encodes events in [Apache Arrow][apache_arrow] IPC streaming format.
 
@@ -126,7 +119,7 @@ generated: components: sinks: clickhouse: configuration: {
 		required:    false
 		type: string: {
 			examples: ["mydatabase"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	date_time_best_effort: {
@@ -154,10 +147,10 @@ generated: components: sinks: clickhouse: configuration: {
 		type: string: {
 			default: "json_each_row"
 			enum: {
-				arrow_stream:   "ArrowStream (beta)."
-				json_as_object: "JSONAsObject."
-				json_as_string: "JSONAsString."
-				json_each_row:  "JSONEachRow."
+				arrow_stream:   "`ArrowStream` (beta)."
+				json_as_object: "`JSONAsObject`."
+				json_as_string: "`JSONAsString`."
+				json_each_row:  "`JSONEachRow`."
 			}
 		}
 	}
@@ -220,7 +213,7 @@ generated: components: sinks: clickhouse: configuration: {
 				}
 				wait_for_processing_timeout: {
 					description: """
-						Sets 'wait_for_processing_timeout`, to control the timeout for waiting for processing asynchronous insertion.
+						Sets `wait_for_processing_timeout`, to control the timeout for waiting for processing asynchronous insertion.
 
 						If left unspecified, use the default provided by the `ClickHouse` server.
 						"""
@@ -255,7 +248,7 @@ generated: components: sinks: clickhouse: configuration: {
 		required:    true
 		type: string: {
 			examples: ["mytable"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	tls: {

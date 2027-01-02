@@ -4,11 +4,11 @@ components: sinks: socket: {
 	title: "Socket"
 
 	classes: {
-		delivery:      "best_effort"
-		development:   "stable"
-		egress_method: "stream"
+		delivery:          "best_effort"
+		development:       "stable"
+		egress_method:     "stream"
 		service_providers: []
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -22,7 +22,7 @@ components: sinks: socket: {
 				codec: {
 					enabled: true
 					framing: true
-					enum: ["json", "text", "gelf"]
+					enum:    ["json", "text", "gelf"]
 				}
 			}
 			send_buffer_bytes: {
@@ -45,7 +45,7 @@ components: sinks: socket: {
 					socket: {
 						direction: "outgoing"
 						protocols: ["tcp", "udp", "unix"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}
@@ -54,7 +54,7 @@ components: sinks: socket: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sinks.socket.configuration

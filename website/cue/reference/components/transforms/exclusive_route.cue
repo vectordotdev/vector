@@ -12,7 +12,7 @@ components: transforms: exclusive_route: {
 		"""
 
 	classes: {
-		development:   "beta"
+		development:   "stable"
 		egress_method: "stream"
 		stateful:      false
 	}
@@ -23,7 +23,7 @@ components: transforms: exclusive_route: {
 
 	support: {
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.transforms.exclusive_route.configuration

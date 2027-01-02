@@ -27,7 +27,7 @@ use crate::event::{Event, LogEvent};
 #[configurable_component]
 #[derive(Clone, Debug)]
 #[serde(deny_unknown_fields, default)]
-pub struct FieldsSpec {
+pub(super) struct FieldsSpec {
     /// Event field for the Pod's name.
     ///
     /// Set to `""` to suppress this key.
@@ -84,7 +84,7 @@ pub struct FieldsSpec {
     #[configurable(metadata(docs::examples = ""))]
     pub pod_annotations: OptionalTargetPath,
 
-    /// Event field for the Pod's node_name.
+    /// Event field for the Pod's `node_name`.
     ///
     /// Set to `""` to suppress this key.
     #[configurable(metadata(docs::examples = ".k8s.pod_host"))]
@@ -174,7 +174,7 @@ impl Default for FieldsSpec {
 }
 
 /// Annotate the event with pod metadata.
-pub struct PodMetadataAnnotator {
+pub(super) struct PodMetadataAnnotator {
     pods_state_reader: Store<Pod>,
     fields_spec: FieldsSpec,
     log_namespace: LogNamespace,
@@ -182,7 +182,7 @@ pub struct PodMetadataAnnotator {
 
 impl PodMetadataAnnotator {
     /// Create a new [`PodMetadataAnnotator`].
-    pub const fn new(
+    pub(super) const fn new(
         pods_state_reader: Store<Pod>,
         fields_spec: FieldsSpec,
         log_namespace: LogNamespace,
@@ -203,7 +203,7 @@ impl PodMetadataAnnotator {
     /// from the log file path, which is always available. The path-derived ID is exposed as
     /// `pod_log_directory_id` rather than `pod_uid`, since for static pods it may be a config
     /// hash instead of the API Pod UID.
-    pub fn annotate<'a>(&self, event: &mut Event, file: &'a str) -> Option<LogFileInfo<'a>> {
+    pub(super) fn annotate<'a>(&self, event: &mut Event, file: &'a str) -> Option<LogFileInfo<'a>> {
         let log = event.as_mut_log();
         let file_info = parse_log_file_path(file)?;
         let obj = ObjectRef::<Pod>::new(file_info.pod_name).within(file_info.pod_namespace);
@@ -224,33 +224,26 @@ impl PodMetadataAnnotator {
 
         annotate_from_metadata(log, &self.fields_spec, &pod.metadata, self.log_namespace);
 
-        let container;
         if let Some(ref pod_spec) = pod.spec {
             annotate_from_pod_spec(log, &self.fields_spec, pod_spec, self.log_namespace);
 
-            container = pod_spec
-                .containers
-                .iter()
-                .find(|c| c.name == file_info.container_name);
-            if let Some(container) = container {
+            if let Some(container) = find_container(pod_spec, file_info.container_name) {
                 annotate_from_container(log, &self.fields_spec, container, self.log_namespace);
             }
         }
 
         if let Some(ref pod_status) = pod.status {
             annotate_from_pod_status(log, &self.fields_spec, pod_status, self.log_namespace);
-            if let Some(ref container_statuses) = pod_status.container_statuses {
-                let container_status = container_statuses
-                    .iter()
-                    .find(|c| c.name == file_info.container_name);
-                if let Some(container_status) = container_status {
-                    annotate_from_container_status(
-                        log,
-                        &self.fields_spec,
-                        container_status,
-                        self.log_namespace,
-                    )
-                }
+
+            if let Some(container_status) =
+                find_container_status(pod_status, file_info.container_name)
+            {
+                annotate_from_container_status(
+                    log,
+                    &self.fields_spec,
+                    container_status,
+                    self.log_namespace,
+                );
             }
         }
         Some(file_info)
@@ -329,7 +322,7 @@ fn annotate_from_metadata(
     metadata: &ObjectMeta,
     log_namespace: LogNamespace,
 ) {
-    for (legacy_key, metadata_key, value) in [
+    for (legacy_key, metadata_key, value) in &[
         (&fields_spec.pod_name, path!("pod_name"), &metadata.name),
         (
             &fields_spec.pod_namespace,
@@ -337,9 +330,7 @@ fn annotate_from_metadata(
             &metadata.namespace,
         ),
         (&fields_spec.pod_uid, path!("pod_uid"), &metadata.uid),
-    ]
-    .iter()
-    {
+    ] {
         if let Some(value) = value {
             let legacy_key = legacy_key
                 .path
@@ -371,13 +362,13 @@ fn annotate_from_metadata(
             legacy_key,
             path!("pod_owner"),
             format!("{}/{}", owner_references[0].kind, owner_references[0].name),
-        )
+        );
     }
 
     if let Some(labels) = &metadata.labels {
         let legacy_key_prefix = fields_spec.pod_labels.path.as_ref().map(|k| &k.path);
 
-        for (key, value) in labels.iter() {
+        for (key, value) in labels {
             let key_path = path!(key);
             let legacy_key = legacy_key_prefix
                 .map(|k| k.concat(key_path))
@@ -389,14 +380,14 @@ fn annotate_from_metadata(
                 legacy_key,
                 path!("pod_labels", key),
                 value.to_owned(),
-            )
+            );
         }
     }
 
     if let Some(annotations) = &metadata.annotations {
         let legacy_key_prefix = fields_spec.pod_annotations.path.as_ref().map(|k| &k.path);
 
-        for (key, value) in annotations.iter() {
+        for (key, value) in annotations {
             let key_path = path!(key);
             let legacy_key = legacy_key_prefix
                 .map(|k| k.concat(key_path))
@@ -408,7 +399,7 @@ fn annotate_from_metadata(
                 legacy_key,
                 path!("pod_annotations", key),
                 value.to_owned(),
-            )
+            );
         }
     }
 }
@@ -433,7 +424,7 @@ fn annotate_from_pod_spec(
             legacy_key,
             path!("pod_node_name"),
             value.to_owned(),
-        )
+        );
     }
 }
 
@@ -457,7 +448,7 @@ fn annotate_from_pod_status(
             legacy_key,
             path!("pod_ip"),
             value.to_owned(),
-        )
+        );
     }
 
     if let Some(value) = &pod_status.pod_ips {
@@ -470,8 +461,41 @@ fn annotate_from_pod_status(
 
         let value = value.iter().map(|k| k.ip.clone()).collect::<Vec<String>>();
 
-        log_namespace.insert_source_metadata(Config::NAME, log, legacy_key, path!("pod_ips"), value)
+        log_namespace.insert_source_metadata(
+            Config::NAME,
+            log,
+            legacy_key,
+            path!("pod_ips"),
+            value,
+        );
     }
+}
+
+/// Finds the spec of the container a log file belongs to.
+///
+/// Init containers, sidecars (init containers with `restartPolicy: Always`)
+/// included, are listed apart from the regular containers. Container names are
+/// unique across both lists.
+fn find_container<'a>(pod_spec: &'a PodSpec, container_name: &str) -> Option<&'a Container> {
+    pod_spec
+        .containers
+        .iter()
+        .chain(pod_spec.init_containers.iter().flatten())
+        .find(|c| c.name == container_name)
+}
+
+/// Finds the status of the container a log file belongs to; see
+/// [`find_container`].
+fn find_container_status<'a>(
+    pod_status: &'a PodStatus,
+    container_name: &str,
+) -> Option<&'a ContainerStatus> {
+    pod_status
+        .container_statuses
+        .iter()
+        .flatten()
+        .chain(pod_status.init_container_statuses.iter().flatten())
+        .find(|c| c.name == container_name)
 }
 
 fn annotate_from_container_status(
@@ -494,7 +518,7 @@ fn annotate_from_container_status(
             legacy_key,
             path!("container_id"),
             value.to_owned(),
-        )
+        );
     }
 
     let legacy_key = fields_spec
@@ -509,8 +533,8 @@ fn annotate_from_container_status(
         log,
         legacy_key,
         path!("container_image_id"),
-        container_status.image_id.to_owned(),
-    )
+        container_status.image_id.clone(),
+    );
 }
 
 fn annotate_from_container(
@@ -533,7 +557,7 @@ fn annotate_from_container(
             legacy_key,
             path!("container_image"),
             value.to_owned(),
-        )
+        );
     }
 }
 
@@ -542,11 +566,18 @@ mod tests {
     use std::path::PathBuf;
 
     use k8s_openapi::api::core::v1::PodIP;
+    use kube::runtime::{reflector::store::Writer, watcher};
     use similar_asserts::assert_eq;
     use vector_lib::lookup::{event_path, metadata_path};
 
+    use crate::event::Value;
+
     use super::*;
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Splitting this fixture is deferred to keep the lint cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
+    )]
     #[test]
     fn test_annotate_from_metadata() {
         let cases = vec![
@@ -806,7 +837,7 @@ mod tests {
             ),
         ];
 
-        for (fields_spec, metadata, expected, log_namespace) in cases.into_iter() {
+        for (fields_spec, metadata, expected, log_namespace) in cases {
             let mut log = LogEvent::default();
             annotate_from_metadata(&mut log, &fields_spec, &metadata, log_namespace);
             assert_eq!(log, expected);
@@ -863,7 +894,7 @@ mod tests {
             ),
         ];
 
-        for (fields_spec, file, expected, log_namespace) in cases.into_iter() {
+        for (fields_spec, file, expected, log_namespace) in cases {
             let mut log = LogEvent::default();
             let file_info = parse_log_file_path(file).unwrap();
             annotate_from_file_info(&mut log, &fields_spec, &file_info, log_namespace);
@@ -950,13 +981,17 @@ mod tests {
             ),
         ];
 
-        for (fields_spec, pod_spec, expected, log_namespace) in cases.into_iter() {
+        for (fields_spec, pod_spec, expected, log_namespace) in cases {
             let mut log = LogEvent::default();
             annotate_from_pod_spec(&mut log, &fields_spec, &pod_spec, log_namespace);
             assert_eq!(log, expected);
         }
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Splitting this fixture is deferred to keep the lint cleanup mechanical. https://github.com/vectordotdev/vector/issues/23659"
+    )]
     #[test]
     fn test_annotate_from_pod_status() {
         let cases = vec![
@@ -1058,7 +1093,7 @@ mod tests {
             ),
         ];
 
-        for (fields_spec, pod_status, expected, log_namespace) in cases.into_iter() {
+        for (fields_spec, pod_status, expected, log_namespace) in cases {
             let mut log = LogEvent::default();
             annotate_from_pod_status(&mut log, &fields_spec, &pod_status, log_namespace);
             assert_eq!(log, expected);
@@ -1102,7 +1137,7 @@ mod tests {
                 LogNamespace::Legacy,
             ),
         ];
-        for (fields_spec, container_status, expected, log_namespace) in cases.into_iter() {
+        for (fields_spec, container_status, expected, log_namespace) in cases {
             let mut log = LogEvent::default();
             annotate_from_container_status(
                 &mut log,
@@ -1158,10 +1193,92 @@ mod tests {
             ),
         ];
 
-        for (fields_spec, container, expected, log_namespace) in cases.into_iter() {
+        for (fields_spec, container, expected, log_namespace) in cases {
             let mut log = LogEvent::default();
             annotate_from_container(&mut log, &fields_spec, &container, log_namespace);
             assert_eq!(log, expected);
         }
+    }
+
+    #[test]
+    fn test_annotate_container_metadata_by_container_kind() {
+        let container = |name: &str, restart_policy: Option<&str>| Container {
+            name: name.to_owned(),
+            image: Some(format!("{name}-image:1")),
+            restart_policy: restart_policy.map(str::to_owned),
+            ..Container::default()
+        };
+        let container_status = |name: &str| ContainerStatus {
+            name: name.to_owned(),
+            container_id: Some(format!("containerd://{name}-id")),
+            image_id: format!("{name}-image-id"),
+            ..ContainerStatus::default()
+        };
+        let pod = Pod {
+            metadata: ObjectMeta {
+                name: Some("sandbox0-name".to_owned()),
+                namespace: Some("sandbox0-ns".to_owned()),
+                uid: Some("sandbox0-uid".to_owned()),
+                ..ObjectMeta::default()
+            },
+            spec: Some(PodSpec {
+                containers: vec![container("app", None)],
+                init_containers: Some(vec![
+                    container("init", None),
+                    container("sidecar", Some("Always")),
+                ]),
+                ..PodSpec::default()
+            }),
+            status: Some(PodStatus {
+                container_statuses: Some(vec![container_status("app")]),
+                init_container_statuses: Some(vec![
+                    container_status("init"),
+                    container_status("sidecar"),
+                ]),
+                ..PodStatus::default()
+            }),
+        };
+        let mut writer = Writer::default();
+        writer.apply_watcher_event(&watcher::Event::Apply(pod));
+        let annotator = PodMetadataAnnotator::new(
+            writer.as_reader(),
+            FieldsSpec::default(),
+            LogNamespace::Legacy,
+        );
+
+        for name in ["app", "init", "sidecar"] {
+            let mut event = Event::Log(LogEvent::default());
+            let file = format!("/var/log/pods/sandbox0-ns_sandbox0-name_sandbox0-uid/{name}/0.log")
+                .replace('/', std::path::MAIN_SEPARATOR_STR);
+            annotator.annotate(&mut event, &file).unwrap();
+            let log = event.as_log();
+            assert_eq!(
+                log.get(event_path!("kubernetes", "container_id")),
+                Some(&Value::from(format!("containerd://{name}-id"))),
+                "container_id of {name}",
+            );
+            assert_eq!(
+                log.get(event_path!("kubernetes", "container_image")),
+                Some(&Value::from(format!("{name}-image:1"))),
+                "container_image of {name}",
+            );
+            assert_eq!(
+                log.get(event_path!("kubernetes", "container_image_id")),
+                Some(&Value::from(format!("{name}-image-id"))),
+                "container_image_id of {name}",
+            );
+        }
+
+        let mut event = Event::Log(LogEvent::default());
+        annotator
+            .annotate(
+                &mut event,
+                &"/var/log/pods/sandbox0-ns_sandbox0-name_sandbox0-uid/unknown/0.log"
+                    .replace('/', std::path::MAIN_SEPARATOR_STR),
+            )
+            .unwrap();
+        let log = event.as_log();
+        assert_eq!(log.get(event_path!("kubernetes", "container_id")), None);
+        assert_eq!(log.get(event_path!("kubernetes", "container_image")), None);
     }
 }

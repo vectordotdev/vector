@@ -4,11 +4,11 @@ components: sources: websocket: {
 	title: "WebSocket"
 
 	classes: {
-		delivery: "best_effort"
+		delivery:         "best_effort"
 		deployment_roles: ["aggregator"]
-		development:   "beta"
-		egress_method: "stream"
-		stateful:      false
+		development:      "beta"
+		egress_method:    "stream"
+		stateful:         false
 	}
 
 	features: {
@@ -39,7 +39,7 @@ components: sources: websocket: {
 					socket: {
 						direction: "outgoing"
 						protocols: ["tcp"]
-						ssl: "optional"
+						ssl:       "optional"
 					}
 				}
 			}
@@ -56,7 +56,7 @@ components: sources: websocket: {
 			"x86_64-unknown-linux-musl":      true
 		}
 		requirements: []
-		warnings: []
+		warnings:     []
 	}
 
 	configuration: generated.components.sources.websocket.configuration & {

@@ -78,7 +78,7 @@ generated: components: sinks: doris: configuration: {
 		required:    true
 		type: string: {
 			examples: ["mydatabase"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	distribution: {
@@ -169,7 +169,7 @@ generated: components: sinks: doris: configuration: {
 		required:    true
 		type: string: {
 			examples: ["mytable"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	tls: {

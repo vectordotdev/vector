@@ -12,6 +12,8 @@ generated: components: sources: kubernetes_logs: configuration: {
 		type: bool: default: true
 	}
 	data_dir: {
+		deprecated:         true
+		deprecated_message: "Use the global `data_dir` and [migrate existing checkpoints](https://vector.dev/deprecations/#source-data-dir)."
 		description: """
 			The directory used to persist file checkpoint positions.
 
@@ -60,7 +62,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: ""
+			default:  ""
 			examples: ["metadata.name!=pod-name-to-exclude", "metadata.name!=pod-name-to-exclude,metadata.name=mypod"]
 		}
 	}
@@ -75,7 +77,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: ""
+			default:  ""
 			examples: ["my_custom_label!=my_value", "my_custom_label!=my_value,my_other_custom_label=my_value"]
 		}
 	}
@@ -90,7 +92,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 			"""
 		required: false
 		type: string: {
-			default: ""
+			default:  ""
 			examples: ["my_custom_label!=my_value", "my_custom_label!=my_value,my_other_custom_label=my_value"]
 		}
 	}
@@ -256,16 +258,30 @@ generated: components: sources: kubernetes_logs: configuration: {
 	namespace_annotation_fields: {
 		description: "Configuration for how the events are enriched with Namespace metadata."
 		required:    false
-		type: object: options: namespace_labels: {
-			description: """
-				Event field for the Namespace's labels.
+		type: object: options: {
+			namespace_annotations: {
+				description: """
+					Event field for the Namespace's annotations.
 
-				Set to `""` to suppress this key.
-				"""
-			required: false
-			type: string: {
-				default: ".kubernetes.namespace_labels"
-				examples: [".k8s.ns_labels", "k8s.ns_labels", ""]
+					Set to `""` to suppress this key.
+					"""
+				required: false
+				type: string: {
+					default:  ".kubernetes.namespace_annotations"
+					examples: [".k8s.ns_annotations", "k8s.ns_annotations", ""]
+				}
+			}
+			namespace_labels: {
+				description: """
+					Event field for the Namespace's labels.
+
+					Set to `""` to suppress this key.
+					"""
+				required: false
+				type: string: {
+					default:  ".kubernetes.namespace_labels"
+					examples: [".k8s.ns_labels", "k8s.ns_labels", ""]
+				}
 			}
 		}
 	}
@@ -280,7 +296,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 				"""
 			required: false
 			type: string: {
-				default: ".kubernetes.node_labels"
+				default:  ".kubernetes.node_labels"
 				examples: [".k8s.node_labels", "k8s.node_labels", ""]
 			}
 		}
@@ -302,7 +318,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.container_id"
+					default:  ".kubernetes.container_id"
 					examples: [".k8s.container_id", "k8s.container_id", ""]
 				}
 			}
@@ -314,7 +330,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.container_image"
+					default:  ".kubernetes.container_image"
 					examples: [".k8s.container_image", "k8s.container_image", ""]
 				}
 			}
@@ -326,7 +342,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.container_image_id"
+					default:  ".kubernetes.container_image_id"
 					examples: [".k8s.container_image_id", "k8s.container_image_id", ""]
 				}
 			}
@@ -338,7 +354,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.container_name"
+					default:  ".kubernetes.container_name"
 					examples: [".k8s.container_name", "k8s.container_name", ""]
 				}
 			}
@@ -350,7 +366,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.pod_annotations"
+					default:  ".kubernetes.pod_annotations"
 					examples: [".k8s.pod_annotations", "k8s.pod_annotations", ""]
 				}
 			}
@@ -362,7 +378,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.pod_ip"
+					default:  ".kubernetes.pod_ip"
 					examples: [".k8s.pod_ip", "k8s.pod_ip", ""]
 				}
 			}
@@ -374,7 +390,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.pod_ips"
+					default:  ".kubernetes.pod_ips"
 					examples: [".k8s.pod_ips", "k8s.pod_ips", ""]
 				}
 			}
@@ -386,7 +402,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.pod_labels"
+					default:  ".kubernetes.pod_labels"
 					examples: [".k8s.pod_labels", "k8s.pod_labels", ""]
 				}
 			}
@@ -398,7 +414,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.pod_name"
+					default:  ".kubernetes.pod_name"
 					examples: [".k8s.pod_name", "k8s.pod_name", ""]
 				}
 			}
@@ -410,19 +426,19 @@ generated: components: sources: kubernetes_logs: configuration: {
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.pod_namespace"
+					default:  ".kubernetes.pod_namespace"
 					examples: [".k8s.pod_ns", "k8s.pod_ns", ""]
 				}
 			}
 			pod_node_name: {
 				description: """
-					Event field for the Pod's node_name.
+					Event field for the Pod's `node_name`.
 
 					Set to `""` to suppress this key.
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.pod_node_name"
+					default:  ".kubernetes.pod_node_name"
 					examples: [".k8s.pod_host", "k8s.pod_host", ""]
 				}
 			}
@@ -434,7 +450,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.pod_owner"
+					default:  ".kubernetes.pod_owner"
 					examples: [".k8s.pod_owner", "k8s.pod_owner", ""]
 				}
 			}
@@ -446,7 +462,7 @@ generated: components: sources: kubernetes_logs: configuration: {
 					"""
 				required: false
 				type: string: {
-					default: ".kubernetes.pod_uid"
+					default:  ".kubernetes.pod_uid"
 					examples: [".k8s.pod_uid", "k8s.pod_uid", ""]
 				}
 			}

@@ -1,4 +1,5 @@
-use super::{AggregateConfig, AggregationMode};
+use super::{AggregateConfig, AggregationMode, LateEventsStrategy};
+use vector_lib::internal_event::{InternalEventHandle, Registered, emit, register};
 
 use std::{
     collections::{BTreeMap, HashMap, hash_map::Entry},
@@ -82,7 +83,6 @@ pub(crate) type MetricEntry = (MetricData, EventMetadata);
 
 pub(crate) type BucketKey = i64;
 
-#[derive(Debug)]
 pub struct Aggregate {
     interval: Duration,
     map: HashMap<MetricSeries, MetricEntry>,
@@ -95,6 +95,8 @@ pub struct Aggregate {
         BTreeMap<BucketKey, HashMap<MetricSeries, Vec<MetricEntry>>>,
     pub(crate) watermark: Option<BucketKey>,
     pub(crate) config: AggregateConfig,
+    pub(crate) events_recorded: Registered<AggregateEventRecorded>,
+    pub(crate) updates_failed: Registered<AggregateUpdateFailed>,
 }
 
 /// Upper bound for any millisecond-valued duration field that is later cast
@@ -104,6 +106,10 @@ pub struct Aggregate {
 const MAX_DURATION_MS: u64 = i64::MAX as u64;
 
 impl Aggregate {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the aggregation configuration is invalid.
     pub fn new(config: &AggregateConfig) -> crate::Result<Self> {
         if config.interval_ms == 0 {
             return Err("`interval_ms` must be greater than 0".into());
@@ -128,17 +134,27 @@ impl Aggregate {
                     event_time.allowed_lateness_ms)
                 .into());
             }
+            if event_time.late_events.metric_types.is_some()
+                && event_time.late_events.strategy != LateEventsStrategy::Forward
+            {
+                return Err(
+                    "`event_time.late_events.metric_types` requires `event_time.late_events.strategy` to be `forward`"
+                        .into(),
+                );
+            }
         }
 
         Ok(Self {
             interval: Duration::from_millis(config.interval_ms),
-            map: Default::default(),
+            map: HashMap::default(),
             mode: config.mode.into(),
-            event_time_buckets: Default::default(),
-            event_time_prev_buckets: Default::default(),
-            event_time_multi_buckets: Default::default(),
+            event_time_buckets: BTreeMap::default(),
+            event_time_prev_buckets: BTreeMap::default(),
+            event_time_multi_buckets: BTreeMap::default(),
             watermark: None,
-            config: *config,
+            config: config.clone(),
+            events_recorded: register(AggregateEventRecorded),
+            updates_failed: register(AggregateUpdateFailed),
         })
     }
 
@@ -153,16 +169,24 @@ impl Aggregate {
 
         match (&mut self.mode, data.kind) {
             (InnerMode::Sum, MetricKind::Absolute)
-            | (InnerMode::Latest | InnerMode::Diff { .. }, MetricKind::Incremental)
-            | (InnerMode::Max | InnerMode::Min, MetricKind::Incremental)
-            | (InnerMode::Mean { .. } | InnerMode::Stdev { .. }, MetricKind::Incremental) => {
+            | (
+                InnerMode::Latest
+                | InnerMode::Diff { .. }
+                | InnerMode::Max
+                | InnerMode::Min
+                | InnerMode::Mean { .. }
+                | InnerMode::Stdev { .. },
+                MetricKind::Incremental,
+            ) => {
                 return Some(Event::Metric(Metric::from_parts(series, data, metadata)));
             }
             (InnerMode::Auto | InnerMode::Sum, MetricKind::Incremental) => {
                 self.record_sum(series, data, metadata);
             }
-            (InnerMode::Auto, MetricKind::Absolute)
-            | (InnerMode::Latest | InnerMode::Diff { .. }, MetricKind::Absolute) => {
+            (
+                InnerMode::Auto | InnerMode::Latest | InnerMode::Diff { .. },
+                MetricKind::Absolute,
+            ) => {
                 self.map.insert(series, (data, metadata));
             }
             (InnerMode::Count, _) => {
@@ -186,7 +210,7 @@ impl Aggregate {
             }
         }
 
-        emit!(AggregateEventRecorded);
+        self.events_recorded.emit_one();
         None
     }
 
@@ -196,12 +220,15 @@ impl Aggregate {
         matches!(
             (mode, data.kind),
             (AggregationMode::Sum, MetricKind::Absolute)
-                | (AggregationMode::Latest, MetricKind::Incremental)
-                | (AggregationMode::Diff, MetricKind::Incremental)
-                | (AggregationMode::Max, MetricKind::Incremental)
-                | (AggregationMode::Min, MetricKind::Incremental)
-                | (AggregationMode::Mean, MetricKind::Incremental)
-                | (AggregationMode::Stdev, MetricKind::Incremental)
+                | (
+                    AggregationMode::Latest
+                        | AggregationMode::Diff
+                        | AggregationMode::Max
+                        | AggregationMode::Min
+                        | AggregationMode::Mean
+                        | AggregationMode::Stdev,
+                    MetricKind::Incremental
+                )
         )
     }
 
@@ -257,7 +284,7 @@ impl Aggregate {
                 if existing.0.kind == data.kind && existing.0.update(&data) {
                     existing.1.merge(metadata);
                 } else {
-                    emit!(AggregateUpdateFailed);
+                    self.updates_failed.emit_one();
                     *existing = (data, metadata);
                 }
             }
@@ -284,7 +311,7 @@ impl Aggregate {
         // kind must not gate the update or mixed-kind series get undercounted.
         existing.1.merge(metadata);
         if !existing.0.update(&count_data) {
-            emit!(AggregateUpdateFailed);
+            self.updates_failed.emit_one();
         }
     }
 
@@ -314,7 +341,7 @@ impl Aggregate {
                         }
                     }
                 } else {
-                    emit!(AggregateUpdateFailed);
+                    self.updates_failed.emit_one();
                     *existing = (data, metadata);
                 }
             }
@@ -336,7 +363,7 @@ impl Aggregate {
     /// predicate so that metrics in still-open windows are emitted on
     /// shutdown or topology reload, matching system-time semantics where
     /// `flush_system_time` always empties `self.map`.
-    pub(crate) fn flush_final(&mut self, output: &mut Vec<Event>) {
+    pub fn flush_final(&mut self, output: &mut Vec<Event>) {
         if self.config.is_event_time() {
             self.flush_event_time_buckets(output, true);
         } else {
@@ -344,16 +371,20 @@ impl Aggregate {
         }
     }
 
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "Preserve existing numeric conversion behavior. https://github.com/vectordotdev/vector/issues/23659"
+    )]
     fn flush_system_time(&mut self, output: &mut Vec<Event>) {
         let map = std::mem::take(&mut self.map);
-        for (series, entry) in map.clone().into_iter() {
+        for (series, entry) in map.clone() {
             let mut metric = Metric::from_parts(series, entry.0, entry.1);
             if let InnerMode::Diff { prev_map } = &self.mode
                 && let Some(prev_entry) = prev_map.get(metric.series())
                 && metric.data().kind == prev_entry.0.kind
                 && !metric.subtract(&prev_entry.0)
             {
-                emit!(AggregateUpdateFailed);
+                self.updates_failed.emit_one();
             }
             output.push(Event::Metric(metric));
         }
@@ -365,7 +396,7 @@ impl Aggregate {
             _ => HashMap::default(),
         };
 
-        'outer: for (series, entries) in multi_map.into_iter() {
+        'outer: for (series, entries) in multi_map {
             if entries.is_empty() {
                 continue;
             }
@@ -374,7 +405,7 @@ impl Aggregate {
             for (data, metadata) in entries.iter().skip(1) {
                 if !final_sum.update(data) {
                     // Incompatible types, skip this metric
-                    emit!(AggregateUpdateFailed);
+                    self.updates_failed.emit_one();
                     continue 'outer;
                 }
                 final_metadata.merge(metadata.clone());
@@ -409,7 +440,7 @@ impl Aggregate {
                         / entries.len() as f64;
                     let mut final_stdev = final_mean;
                     if let MetricValue::Gauge { value } = final_stdev.value_mut() {
-                        *value = variance.sqrt()
+                        *value = variance.sqrt();
                     }
                     let metric = Metric::from_parts(series, final_stdev, final_metadata);
                     output.push(Event::Metric(metric));
@@ -421,7 +452,7 @@ impl Aggregate {
         if let InnerMode::Diff { prev_map } = &mut self.mode {
             *prev_map = map;
         }
-        emit!(AggregateFlushed);
+        emit(AggregateFlushed);
     }
 }
 

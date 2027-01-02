@@ -4,11 +4,13 @@ use std::{
     path::PathBuf,
     pin::Pin,
 };
+use vector_lib::internal_event::{emit, register};
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
-use futures::{SinkExt, StreamExt, stream::BoxStream};
+use futures::{StreamExt, stream::BoxStream};
 use snafu::{ResultExt, Snafu};
+use stream_cancel::Tripwire;
 use tokio::{
     io::AsyncWriteExt,
     net::{UnixDatagram, UnixStream},
@@ -28,16 +30,15 @@ use crate::{
     common::backoff::ExponentialBackoff,
     event::{Event, Finalizable},
     internal_events::{
-        ConnectionOpen, OpenGauge, SocketMode, UnixSocketConnectionEstablished,
-        UnixSocketOutgoingConnectionError, UnixSocketSendError,
+        SocketMode, SocketStreamSendError, UnixSocketConnectionEstablished,
+        UnixSocketOutgoingConnectionError,
     },
-    sink_ext::VecSinkExt,
     sinks::{
         Healthcheck, VectorSink,
         util::{
             EncodedEvent, StreamSink,
             service::net::UnixMode,
-            socket_bytes_sink::{BytesSink, ShutdownCheck},
+            socket_bytes_sink::{BytesSink, ShutdownCheck, run_stream_sink},
         },
     },
 };
@@ -66,10 +67,19 @@ pub struct UnixSinkConfig {
 }
 
 impl UnixSinkConfig {
+    #[must_use]
     pub const fn new(path: PathBuf) -> Self {
         Self { path }
     }
 
+    /// Builds the sink and its healthcheck.
+    ///
+    /// # Errors
+    ///
+    /// Currently infallible; connection errors are deferred to the healthcheck and sink.
+    ///
+    /// `input_detach` is the topology's `SinkContext::input_detach` signal: once it fires a
+    /// stream-mode sink stops retrying failed sends and marks the queued events as errored.
     pub fn build(
         &self,
         transformer: Transformer,
@@ -79,9 +89,10 @@ impl UnixSinkConfig {
         + Sync
         + 'static,
         unix_mode: UnixMode,
+        input_detach: Option<Tripwire>,
     ) -> crate::Result<(VectorSink, Healthcheck)> {
         let connector = UnixConnector::new(self.path.clone(), unix_mode);
-        let sink = UnixSink::new(connector.clone(), transformer, encoder);
+        let sink = UnixSink::new(connector.clone(), transformer, encoder, input_detach);
         Ok((
             VectorSink::from_event_streamsink(sink),
             Box::pin(async move { connector.healthcheck().await }),
@@ -98,7 +109,7 @@ impl UnixEither {
     pub(super) async fn send(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
             Self::Datagram(datagram) => datagram.send(buf).await,
-            Self::Stream(stream) => stream.write_all(buf).await.map(|_| buf.len()),
+            Self::Stream(stream) => stream.write_all(buf).await.map(|()| buf.len()),
         }
     }
 }
@@ -145,7 +156,7 @@ impl UnixConnector {
                             .context(ConnectionSnafu {
                                 path: self.path.clone(),
                             })
-                            .map(|_| UnixEither::Datagram(datagram))
+                            .map(|()| UnixEither::Datagram(datagram))
                     })
             }
         }
@@ -156,11 +167,11 @@ impl UnixConnector {
         loop {
             match self.connect().await {
                 Ok(stream) => {
-                    emit!(UnixSocketConnectionEstablished { path: &self.path });
+                    emit(UnixSocketConnectionEstablished { path: &self.path });
                     return stream;
                 }
                 Err(error) => {
-                    emit!(UnixSocketOutgoingConnectionError { error });
+                    emit(UnixSocketOutgoingConnectionError { error });
                     sleep(backoff.next().unwrap()).await;
                 }
             }
@@ -179,21 +190,28 @@ where
     connector: UnixConnector,
     transformer: Transformer,
     encoder: E,
+    input_detach: Option<Tripwire>,
 }
 
 impl<E> UnixSink<E>
 where
     E: Encoder<Event, Error = vector_lib::codecs::encoding::Error> + Clone + Send + Sync,
 {
-    pub const fn new(connector: UnixConnector, transformer: Transformer, encoder: E) -> Self {
+    pub(crate) const fn new(
+        connector: UnixConnector,
+        transformer: Transformer,
+        encoder: E,
+        input_detach: Option<Tripwire>,
+    ) -> Self {
         Self {
             connector,
             transformer,
             encoder,
+            input_detach,
         }
     }
 
-    async fn connect(&mut self) -> BytesSink<UnixStream> {
+    async fn connect(&self) -> BytesSink<UnixStream> {
         let stream = match self.connector.connect_backoff().await {
             UnixEither::Stream(stream) => stream,
             UnixEither::Datagram(_) => unreachable!("connect is only called with Stream mode"),
@@ -209,56 +227,50 @@ where
     }
 
     // Same as TcpSink, more details there.
-    async fn run_stream(mut self: Box<Self>, input: BoxStream<'_, Event>) -> Result<(), ()> {
+    async fn run_stream(self: Box<Self>, input: BoxStream<'_, Event>) -> Result<(), ()> {
         let mut encoder = self.encoder.clone();
         let transformer = self.transformer.clone();
-        let mut input = input
-            .map(|mut event| {
-                let byte_size = event.size_of();
-                let json_byte_size = event.estimated_json_encoded_size_of();
+        let input = input.map(|mut event| {
+            let byte_size = event.size_of();
+            let json_byte_size = event.estimated_json_encoded_size_of();
 
-                transformer.transform(&mut event);
+            transformer.transform(&mut event);
 
-                let finalizers = event.take_finalizers();
-                let mut bytes = BytesMut::new();
+            let finalizers = event.take_finalizers();
+            let mut bytes = BytesMut::new();
 
-                // Errors are handled by `Encoder`.
-                if encoder.encode(event, &mut bytes).is_ok() {
-                    let item = bytes.freeze();
-                    EncodedEvent {
-                        item,
-                        finalizers,
-                        byte_size,
-                        json_byte_size,
-                    }
-                } else {
-                    EncodedEvent::new(Bytes::new(), 0, JsonSize::zero())
+            // Errors are handled by `Encoder`.
+            if encoder.encode(event, &mut bytes).is_ok() {
+                let item = bytes.freeze();
+                EncodedEvent {
+                    item,
+                    finalizers,
+                    byte_size,
+                    json_byte_size,
                 }
-            })
-            .peekable();
-
-        while Pin::new(&mut input).peek().await.is_some() {
-            let mut sink = self.connect().await;
-            let _open_token = OpenGauge::new().open(|count| emit!(ConnectionOpen { count }));
-
-            let result = match sink.send_all_peekable(&mut (&mut input).peekable()).await {
-                Ok(()) => sink.close().await,
-                Err(error) => Err(error),
-            };
-
-            if let Err(error) = result {
-                emit!(UnixSocketSendError {
-                    error: &error,
-                    path: &self.connector.path
-                });
+            } else {
+                EncodedEvent::new(Bytes::new(), 0, JsonSize::zero())
             }
-        }
+        });
+
+        run_stream_sink(
+            input,
+            self.input_detach.clone(),
+            || self.connect(),
+            |error| {
+                emit(SocketStreamSendError {
+                    mode: SocketMode::Unix,
+                    error,
+                });
+            },
+        )
+        .await;
 
         Ok(())
     }
 
     async fn run_datagram(self: Box<Self>, input: BoxStream<'_, Event>) -> Result<(), ()> {
-        let bytes_sent = register!(BytesSent::from(Protocol::UNIX));
+        let bytes_sent = register(BytesSent::from(Protocol::UNIX));
         let mut input = input.peekable();
 
         let mut encoder = self.encoder.clone();
@@ -323,9 +335,10 @@ mod tests {
         assert!(
             UnixSinkConfig::new(good_path.clone())
                 .build(
-                    Default::default(),
+                    Transformer::default(),
                     Encoder::<()>::new(TextSerializerConfig::default().build().into()),
-                    UnixMode::Stream
+                    UnixMode::Stream,
+                    None,
                 )
                 .unwrap()
                 .1
@@ -335,9 +348,10 @@ mod tests {
         assert!(
             UnixSinkConfig::new(good_path.clone())
                 .build(
-                    Default::default(),
+                    Transformer::default(),
                     Encoder::<()>::new(TextSerializerConfig::default().build().into()),
-                    UnixMode::Datagram
+                    UnixMode::Datagram,
+                    None,
                 )
                 .unwrap()
                 .1
@@ -350,9 +364,10 @@ mod tests {
         assert!(
             UnixSinkConfig::new(bad_path.clone())
                 .build(
-                    Default::default(),
+                    Transformer::default(),
                     Encoder::<()>::new(TextSerializerConfig::default().build().into()),
-                    UnixMode::Stream
+                    UnixMode::Stream,
+                    None,
                 )
                 .unwrap()
                 .1
@@ -362,9 +377,10 @@ mod tests {
         assert!(
             UnixSinkConfig::new(bad_path.clone())
                 .build(
-                    Default::default(),
+                    Transformer::default(),
                     Encoder::<()>::new(TextSerializerConfig::default().build().into()),
-                    UnixMode::Datagram
+                    UnixMode::Datagram,
+                    None,
                 )
                 .unwrap()
                 .1
@@ -385,12 +401,13 @@ mod tests {
         let config = UnixSinkConfig::new(out_path);
         let (sink, _healthcheck) = config
             .build(
-                Default::default(),
+                Transformer::default(),
                 Encoder::<Framer>::new(
                     NewlineDelimitedEncoder::default().into(),
                     TextSerializerConfig::default().build().into(),
                 ),
                 UnixMode::Stream,
+                None,
             )
             .unwrap();
 
@@ -408,7 +425,10 @@ mod tests {
         assert_eq!(input_lines, receiver.await);
     }
 
-    #[cfg_attr(target_os = "macos", ignore)]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Unix datagram sink test is unsupported on macOS."
+    )]
     #[tokio::test]
     async fn basic_unix_datagram_sink() {
         let num_lines = 1000;
@@ -440,12 +460,13 @@ mod tests {
         let config = UnixSinkConfig::new(out_path.clone());
         let (sink, _healthcheck) = config
             .build(
-                Default::default(),
+                Transformer::default(),
                 Encoder::<Framer>::new(
                     BytesEncoder.into(),
                     TextSerializerConfig::default().build().into(),
                 ),
                 UnixMode::Datagram,
+                None,
             )
             .unwrap();
 

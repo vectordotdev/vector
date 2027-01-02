@@ -2,10 +2,9 @@ use std::{
     convert::TryFrom,
     num::NonZeroU64,
     path::{Path, PathBuf},
-    pin::Pin,
-    task::{Context, Poll},
     time::{Duration, Instant},
 };
+use vector_lib::internal_event::{emit, register};
 
 use async_compression::tokio::write::{GzipEncoder, ZstdEncoder};
 use async_trait::async_trait;
@@ -17,7 +16,7 @@ use futures::{
 use serde_with::serde_as;
 use tokio::{
     fs::{self, File},
-    io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt},
+    io::AsyncWriteExt,
 };
 use tokio_util::{codec::Encoder as _, time::delay_queue::Expired};
 use vector_lib::{
@@ -30,7 +29,8 @@ use vector_lib::{
     finalization::EventFinalizers,
     internal_event::{CountByteSize, EventsSent, InternalEventHandle as _, Output, Registered},
     json_size::JsonSize,
-    partition::Partitioner,
+    partition::{PartitionDecision, Partitioner},
+    sink::PreparationError,
     stream::BatcherSettings,
 };
 
@@ -46,11 +46,11 @@ use crate::{
         FilePathOutsideBaseDirError, TemplateRenderingError,
     },
     sinks::util::{
-        BatchConfig, RealtimeSizeBasedDefaultBatchSettings, StreamSink,
+        BatchConfig, RealtimeSizeBasedDefaultBatchSettings, SinkBuilderExt, StreamSink,
         path_confinement::{ConfineError, PathConfinement},
         timezone_to_offset,
     },
-    template::{ConfinementConfig, UnconfinedTemplate},
+    template::{ConfinementConfig, TemplateRenderingError as TemplateError, UnconfinedTemplate},
 };
 
 mod bytes_path;
@@ -109,7 +109,7 @@ pub struct FileSinkConfig {
 
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     pub acknowledgements: AcknowledgementsConfig,
@@ -123,12 +123,10 @@ pub struct FileSinkConfig {
     #[serde(default)]
     pub truncate: FileTruncateConfig,
 
-    /// Controls how events are batched per destination file before writing.
+    /// Controls how events are batched per file before they are written.
     ///
-    /// Events sharing the same rendered path are accumulated into a single buffer and written
-    /// with one syscall per batch, reducing overhead when routing to many partitions
-    /// (for example, one file per Kafka topic). The default timeout is 1 second; raising it
-    /// increases throughput at the cost of end-to-end latency.
+    /// The events of a batch are written, and acknowledged, together. With compression,
+    /// each batch is one gzip member or zstd frame, so larger batches compress better.
     #[serde(default)]
     pub batch: BatchConfig<RealtimeSizeBasedDefaultBatchSettings>,
 }
@@ -155,14 +153,14 @@ impl GenerateConfig for FileSinkConfig {
             path: UnconfinedTemplate::try_from("/tmp/vector-%Y-%m-%d.log").unwrap(),
             idle_timeout: default_idle_timeout(),
             encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
-            compression: Default::default(),
-            acknowledgements: Default::default(),
-            timezone: Default::default(),
-            internal_metrics: Default::default(),
-            truncate: Default::default(),
+            compression: Compression::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
+            timezone: Option::default(),
+            internal_metrics: FileInternalMetricsConfig::default(),
+            truncate: FileTruncateConfig::default(),
             base_dir: None,
             confinement: ConfinementConfig::default(),
-            batch: Default::default(),
+            batch: BatchConfig::default(),
         })
         .unwrap()
     }
@@ -194,193 +192,16 @@ pub enum Compression {
     None,
 }
 
-/// Wraps a file, counting bytes written beneath a compression encoder.
-struct CountingFile {
-    file: File,
-    written_since_mark: u64,
-}
-
-impl CountingFile {
-    const fn new(file: File) -> Self {
-        Self {
-            file,
-            written_since_mark: 0,
-        }
-    }
-
-    const fn mark(&mut self) {
-        self.written_since_mark = 0;
-    }
-
-    const fn written_since_mark(&self) -> u64 {
-        self.written_since_mark
-    }
-
-    fn into_file(self) -> File {
-        self.file
-    }
-
-    async fn sync_all(&self) -> std::io::Result<()> {
-        self.file.sync_all().await
-    }
-
-    async fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
-        self.file.metadata().await
-    }
-}
-
-impl AsyncWrite for CountingFile {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        let this = self.get_mut();
-        match Pin::new(&mut this.file).poll_write(cx, buf) {
-            Poll::Ready(Ok(n)) => {
-                this.written_since_mark += n as u64;
-                Poll::Ready(Ok(n))
-            }
-            other => other,
-        }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().file).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().file).poll_shutdown(cx)
-    }
-}
-
 struct OutFile {
     created_at: Instant,
-    compression: Compression,
-    inner: OutFileInner,
-}
-
-enum OutFileInner {
-    Regular(File),
-    Gzip(GzipEncoder<CountingFile>),
-    Zstd(ZstdEncoder<CountingFile>),
-    /// Transient placeholder used only inside `OutFile::reset` while the
-    /// inner file is being rewound and a fresh compression stream built.
-    Empty,
+    file: File,
 }
 
 impl OutFile {
-    fn new(file: File, compression: Compression) -> Self {
-        Self {
-            created_at: Instant::now(),
-            compression,
-            inner: match compression {
-                Compression::None => OutFileInner::Regular(file),
-                Compression::Gzip => OutFileInner::Gzip(GzipEncoder::new(CountingFile::new(file))),
-                Compression::Zstd => OutFileInner::Zstd(ZstdEncoder::new(CountingFile::new(file))),
-            },
-        }
-    }
-
-    async fn sync_all(&mut self) -> Result<(), std::io::Error> {
-        match &mut self.inner {
-            OutFileInner::Regular(file) => file.sync_all().await,
-            OutFileInner::Gzip(gzip) => gzip.get_mut().sync_all().await,
-            OutFileInner::Zstd(zstd) => zstd.get_mut().sync_all().await,
-            OutFileInner::Empty => unreachable!("OutFileInner::Empty is transient"),
-        }
-    }
-
-    async fn shutdown(&mut self) -> Result<(), std::io::Error> {
-        match &mut self.inner {
-            OutFileInner::Regular(file) => file.shutdown().await,
-            OutFileInner::Gzip(gzip) => gzip.shutdown().await,
-            OutFileInner::Zstd(zstd) => zstd.shutdown().await,
-            OutFileInner::Empty => unreachable!("OutFileInner::Empty is transient"),
-        }
-    }
-
-    async fn write(&mut self, src: &[u8]) -> Result<usize, std::io::Error> {
-        match &mut self.inner {
-            OutFileInner::Regular(file) => file.write(src).await,
-            OutFileInner::Gzip(gzip) => gzip.write(src).await,
-            OutFileInner::Zstd(zstd) => zstd.write(src).await,
-            OutFileInner::Empty => unreachable!("OutFileInner::Empty is transient"),
-        }
-    }
-
-    async fn len(&mut self) -> Result<u64, std::io::Error> {
-        match &mut self.inner {
-            OutFileInner::Regular(file) => file.metadata().await.map(|m| m.len()),
-            OutFileInner::Gzip(gzip) => gzip.get_mut().metadata().await.map(|m| m.len()),
-            OutFileInner::Zstd(zstd) => zstd.get_mut().metadata().await.map(|m| m.len()),
-            OutFileInner::Empty => unreachable!("OutFileInner::Empty is transient"),
-        }
-    }
-
-    fn mark_written(&mut self) {
-        match &mut self.inner {
-            OutFileInner::Regular(_) => {}
-            OutFileInner::Gzip(gzip) => gzip.get_mut().mark(),
-            OutFileInner::Zstd(zstd) => zstd.get_mut().mark(),
-            OutFileInner::Empty => unreachable!("OutFileInner::Empty is transient"),
-        }
-    }
-
-    fn written_bytes(&self) -> u64 {
-        match &self.inner {
-            OutFileInner::Regular(_) => 0,
-            OutFileInner::Gzip(gzip) => gzip.get_ref().written_since_mark(),
-            OutFileInner::Zstd(zstd) => zstd.get_ref().written_since_mark(),
-            OutFileInner::Empty => unreachable!("OutFileInner::Empty is transient"),
-        }
-    }
-
-    /// Rewinds the file to `size` and installs a fresh compression stream.
-    async fn reset(&mut self, size: u64) -> Result<(), std::io::Error> {
-        if let Err(error) = self.shutdown().await {
-            warn!(
-                message = "Failed to complete compression stream while resetting the file.",
-                error = ?error,
-            );
-        }
-        let mut file = match std::mem::replace(&mut self.inner, OutFileInner::Empty) {
-            OutFileInner::Regular(file) => file,
-            OutFileInner::Gzip(gzip) => gzip.into_inner().into_file(),
-            OutFileInner::Zstd(zstd) => zstd.into_inner().into_file(),
-            OutFileInner::Empty => unreachable!("OutFileInner::Empty is transient"),
-        };
-        let result = async {
-            file.set_len(size).await?;
-            file.seek(std::io::SeekFrom::Start(size)).await?;
-            Ok(())
-        }
-        .await;
-        self.inner = match self.compression {
-            Compression::None => OutFileInner::Regular(file),
-            Compression::Gzip => OutFileInner::Gzip(GzipEncoder::new(CountingFile::new(file))),
-            Compression::Zstd => OutFileInner::Zstd(ZstdEncoder::new(CountingFile::new(file))),
-        };
-        result
-    }
-
-    /// Completes the current compression stream and starts a fresh one at the
-    /// end of the file.
-    async fn finish_and_reopen(&mut self) -> Result<(), std::io::Error> {
-        self.shutdown().await?;
-        let end = self.len().await?;
-        self.reset(end).await
-    }
-
-    const fn created_at(&self) -> Instant {
-        self.created_at
-    }
-
-    /// Shutdowns by flushing data, writing headers, and syncing all of that
-    /// data and metadata to the filesystem.
+    /// Flushes and syncs all data and metadata to the filesystem.
     async fn close(&mut self) -> Result<(), std::io::Error> {
-        self.shutdown().await?;
-        self.sync_all().await
+        self.file.flush().await?;
+        self.file.sync_all().await
     }
 }
 
@@ -457,7 +278,7 @@ impl ValidatedSink for FileSinkConfig {
         validated: &ValidatedFileSink,
         cx: SinkContext,
     ) -> crate::Result<(super::VectorSink, super::Healthcheck)> {
-        let sink = FileSink::from_validated(self, validated, cx)?;
+        let sink = FileSink::from_validated(self, validated, &cx)?;
         Ok((
             super::VectorSink::from_event_streamsink(sink),
             future::ok(()).boxed(),
@@ -479,123 +300,12 @@ pub struct FileSink {
     confinement: Option<PathConfinement>,
 }
 
-/// Per-path pending batches and their flush deadlines. Each batch holds
-/// `(events, generation, bytes)`; `bytes` tracks size without rescanning. A
-/// deadline is queued only for a pending fresh batch, so one flushed at its
-/// item/byte limit leaves no heap entry behind.
-struct PendingBatches {
-    buffers: std::collections::HashMap<Bytes, (Vec<Event>, u64, usize)>,
-    generation: u64,
-    deadlines: std::collections::BinaryHeap<std::cmp::Reverse<(tokio::time::Instant, Bytes, u64)>>,
-    timeout: Duration,
-}
-
-impl PendingBatches {
-    fn new(timeout: Duration) -> Self {
-        Self {
-            buffers: std::collections::HashMap::new(),
-            generation: 0,
-            deadlines: std::collections::BinaryHeap::new(),
-            timeout,
-        }
-    }
-
-    /// Queues one event, returning the batches to flush now: an old full batch
-    /// replaced by this event, and the fresh batch if it already hits its limit.
-    fn push(
-        &mut self,
-        path: Bytes,
-        event: Event,
-        event_size: usize,
-        size_limit: usize,
-        item_limit: usize,
-    ) -> Vec<(Bytes, Vec<Event>)> {
-        let mut flush = Vec::new();
-        let fresh = if let Some((events, _generation, bytes)) = self.buffers.get_mut(&path) {
-            if *bytes + event_size > size_limit || events.len() >= item_limit {
-                // Buffer full — flush old batch and start fresh with this event.
-                let (old_events, _old_generation, _old_bytes) = self.buffers.remove(&path).unwrap();
-                flush.push((path.clone(), old_events));
-                let generation = self.generation;
-                self.generation = self.generation.wrapping_add(1);
-                self.buffers
-                    .insert(path.clone(), (vec![event], generation, event_size));
-                true
-            } else {
-                *bytes += event_size;
-                events.push(event);
-                false
-            }
-        } else {
-            let generation = self.generation;
-            self.generation = self.generation.wrapping_add(1);
-            self.buffers
-                .insert(path.clone(), (vec![event], generation, event_size));
-            true
-        };
-
-        // Flush at the item/byte limit; only pending fresh batches queue a deadline.
-        let full = self
-            .buffers
-            .get(&path)
-            .is_some_and(|(events, _, bytes)| *bytes >= size_limit || events.len() >= item_limit);
-        if full {
-            let (events, _generation, _bytes) = self.buffers.remove(&path).unwrap();
-            flush.push((path, events));
-        } else if fresh {
-            let generation = self.buffers.get(&path).unwrap().1;
-            let deadline = tokio::time::Instant::now() + self.timeout;
-            self.deadlines
-                .push(std::cmp::Reverse((deadline, path, generation)));
-        }
-        flush
-    }
-
-    /// Pops deadline entries that fired or must be drained to satisfy the buffer
-    /// cap, returning the batches ready to flush. Stale entries whose generation
-    /// no longer matches the current buffer are dropped.
-    fn pop_ready(&mut self, now: tokio::time::Instant, cap: usize) -> Vec<(Bytes, Vec<Event>)> {
-        let mut ready = Vec::new();
-        while self
-            .deadlines
-            .peek()
-            .is_some_and(|std::cmp::Reverse((d, _, _))| *d <= now || self.buffers.len() > cap)
-        {
-            let std::cmp::Reverse((_, path, generation)) = match self.deadlines.pop() {
-                Some(e) => e,
-                None => break,
-            };
-            if let Some((events, current_generation, bytes)) = self.buffers.remove(&path) {
-                if current_generation == generation {
-                    ready.push((path, events));
-                } else {
-                    self.buffers
-                        .insert(path, (events, current_generation, bytes));
-                }
-            }
-        }
-        ready
-    }
-
-    fn take(&mut self, path: &Bytes) -> Option<(Vec<Event>, u64, usize)> {
-        self.buffers.remove(path)
-    }
-
-    /// Returns all remaining batches and clears the pending buffers.
-    fn take_all(&mut self) -> Vec<(Bytes, Vec<Event>)> {
-        std::mem::take(&mut self.buffers)
-            .into_iter()
-            .map(|(path, (events, _, _))| (path, events))
-            .collect()
-    }
-
-    fn next_deadline(&self) -> Option<tokio::time::Instant> {
-        self.deadlines.peek().map(|&std::cmp::Reverse((d, _, _))| d)
-    }
-}
-
 impl FileSink {
-    pub fn new(config: &FileSinkConfig, cx: SinkContext) -> crate::Result<Self> {
+    /// Creates a file sink from its configuration.
+    ///
+    /// # Errors
+    /// Returns an error if the configuration, path confinement, or encoder is invalid.
+    pub fn new(config: &FileSinkConfig, cx: &SinkContext) -> crate::Result<Self> {
         let validated = config.validate()?;
         Self::from_validated(config, &validated, cx)
     }
@@ -606,7 +316,7 @@ impl FileSink {
     fn from_validated(
         config: &FileSinkConfig,
         validated: &ValidatedFileSink,
-        cx: SinkContext,
+        cx: &SinkContext,
     ) -> crate::Result<Self> {
         let offset = config
             .timezone
@@ -643,11 +353,14 @@ impl FileSink {
             path: config.path.clone().with_tz_offset(offset),
             transformer: validated.transformer.clone(),
             encoder,
-            idle_timeout: config.idle_timeout,
+            // A batch can wait this long before it resets the deadline of its file.
+            idle_timeout: config
+                .idle_timeout
+                .saturating_add(validated.batch_settings.timeout),
             batch_settings: validated.batch_settings,
             files: ExpiringHashMap::default(),
             compression: config.compression,
-            events_sent: register!(EventsSent::from(Output(None))),
+            events_sent: register(EventsSent::from(Output(None))),
             include_file_metric_tag: config.internal_metrics.include_file_tag,
             truncation_config: config.truncate.clone(),
             confinement,
@@ -661,143 +374,57 @@ impl FileSink {
     }
 
     async fn run(&mut self, input: BoxStream<'_, Event>) -> crate::Result<()> {
-        let partitioner = FilePathPartitioner {
-            path: self.path.clone(),
-        };
-        let batch_settings = self.batch_settings;
-        let mut pending = PendingBatches::new(batch_settings.timeout);
-
-        tokio::pin!(input);
+        let settings = self.batch_settings;
+        let mut batches =
+            input.batched_partitioned(PathPartitioner(self.path.clone()), settings.timeout, |_| {
+                settings.as_byte_size_config()
+            });
 
         loop {
-            let input_next = input.next();
-
-            let next_timer_deadline = pending.next_deadline();
-
             tokio::select! {
-                event = input_next => {
-                    match event {
-                        Some(event) => {
-                            let path = match partitioner.partition(&event) {
-                                Some(raw_path) => {
-                                    if let Some(ref confinement) = self.confinement {
-                                        match confinement.confine(&bytes_to_path(&raw_path)) {
-                                            Ok(confined) => {
-                                                #[cfg(unix)]
-                                                {
-                                                    use std::os::unix::ffi::OsStrExt;
-                                                    Bytes::copy_from_slice(
-                                                        confined.as_os_str().as_bytes(),
-                                                    )
-                                                }
-                                                #[cfg(not(unix))]
-                                                {
-                                                    Bytes::from(
-                                                        confined
-                                                            .to_string_lossy()
-                                                            .as_bytes()
-                                                            .to_vec(),
-                                                    )
-                                                }
-                                            }
-                                            Err(error) => {
-                                                let rendered = bytes_to_path(&raw_path);
-                                                let base = confinement.base_dir().to_path_buf();
-                                                emit!(FilePathOutsideBaseDirError {
-                                                    path: &rendered,
-                                                    base_dir: &base,
-                                                    error,
-                                                    dropped_events: 1,
-                                                });
-                                                event.metadata()
-                                                    .update_status(EventStatus::Errored);
-                                                continue;
-                                            }
-                                        }
-                                    } else {
-                                        raw_path
-                                    }
-                                }
-                                None => {
-                                    event.metadata().update_status(EventStatus::Errored);
-                                    continue;
-                                }
-                            };
-                            let event_size = event.estimated_json_encoded_size_of().get();
-                            for (path, events) in pending.push(
-                                path,
-                                event,
-                                event_size,
-                                batch_settings.size_limit,
-                                batch_settings.item_limit,
-                            ) {
-                                self.process_batch(path, events).await;
-                            }
-                            // Bound active-buffer memory under high-cardinality templates.
-                            // Also flush expired buffers inline.
-                            for (path, events) in
-                                pending.pop_ready(tokio::time::Instant::now(), 1000)
-                            {
-                                self.process_batch(path, events).await;
+                batch = batches.next() => match batch {
+                    Some(Ok((path, events))) => self.process_batch(path, events).await,
+                    // The partitioner has already reported the event.
+                    Some(Err(_)) => {}
+                    None => {
+                        // If we got `None` - terminate the processing.
+                        debug!(message = "Receiver exhausted, terminating the processing loop.");
+
+                        // Close all the open files.
+                        debug!(message = "Closing all the open files.");
+                        for (path, file) in self.files.iter_mut() {
+                            if let Err(error) = file.close().await {
+                                emit(FileIoError {
+                                    error,
+                                    code: "failed_closing_file",
+                                    message: "Failed to close file.",
+                                    path,
+                                    dropped_events: 0,
+                                });
+                            } else{
+                                trace!(message = "Successfully closed file.", path = ?path);
                             }
                         }
-                        None => {
-                            // Stream exhausted — flush all remaining buffers, then close files.
-                            debug!(message = "Receiver exhausted, flushing remaining buffers.");
-                            for (path, events) in pending.take_all() {
-                                self.process_batch(path, events).await;
-                            }
-                            debug!(message = "Closing all the open files.");
-                            for (path, file) in self.files.iter_mut() {
-                                if let Err(error) = file.close().await {
-                                    emit!(FileIoError {
-                                        error,
-                                        code: "failed_closing_file",
-                                        message: "Failed to close file.",
-                                        path,
-                                        dropped_events: 0,
-                                    });
-                                } else {
-                                    trace!(message = "Successfully closed file.", path = ?path);
-                                }
-                            }
-                            emit!(FileOpen { count: 0 });
-                            break;
-                        }
+
+                        emit(FileOpen {
+                            count: 0
+                        });
+
+                        break;
                     }
-                }
+                },
                 result = self.files.next_expired(), if !self.files.is_empty() => {
                     match result {
+                        // We do not poll map when it's empty, so we should
+                        // never reach this branch.
                         None => unreachable!(),
-                        Some((expired_file, expired_path)) => {
-                            let path = expired_path.get_ref().clone();
-                            if let Some((events, _generation, _bytes)) = pending.take(&path) {
-                                // Keep the file open so after-close truncation
-                                // can't erase earlier output; keep the original
-                                // deadline so `should_truncate` sees the true mtime.
-                                self.files
-                                    .insert_at(path.clone(), expired_file, expired_path.deadline().into_std());
-                                self.process_batch(path, events).await;
-                            } else {
-                                self.close_file(expired_file, expired_path).await;
-                            }
+                        Some((expired_file, path)) => {
+                            // We got an expired file. All we really want is to
+                            // flush and close it.
+                            self.close_file(expired_file, path).await;
                         }
                     }
                 }
-                _ = async {
-                    tokio::time::sleep_until(
-                        next_timer_deadline
-                            .unwrap_or_else(|| {
-                                tokio::time::Instant::now()
-                                    + std::time::Duration::from_secs(3600)
-                            }),
-                    ).await;
-                }, if next_timer_deadline.is_some() => {}
-            }
-
-            // Flush any expired buffers after every wake-up.
-            for (path, events) in pending.pop_ready(tokio::time::Instant::now(), usize::MAX) {
-                self.process_batch(path, events).await;
             }
         }
 
@@ -805,272 +432,135 @@ impl FileSink {
     }
 
     async fn process_batch(&mut self, path: Bytes, mut events: Vec<Event>) {
+        let path = match self.confinement.as_ref() {
+            Some(confinement) => {
+                let rendered = bytes_to_path(&path);
+                match confinement.confine(&rendered) {
+                    Ok(normalized) => path_to_bytes(&normalized),
+                    Err(error) => {
+                        emit(FilePathOutsideBaseDirError {
+                            path: &rendered,
+                            base_dir: confinement.base_dir(),
+                            error,
+                            dropped_events: events.len(),
+                        });
+                        events.take_finalizers().update_status(EventStatus::Errored);
+                        return;
+                    }
+                }
+            }
+            None => path,
+        };
+
+        let mut finalizers = EventFinalizers::default();
+        let mut count = 0;
+        let mut json_size = JsonSize::zero();
+        let mut buffer = BytesMut::new();
+        for mut event in events {
+            let event_finalizers = event.take_finalizers();
+            let event_size = event.estimated_json_encoded_size_of();
+            self.transformer.transform(&mut event);
+            // The encoder reports the events it fails to encode.
+            if self.encoder.encode(event, &mut buffer).is_ok() {
+                finalizers.merge(event_finalizers);
+                count += 1;
+                json_size += event_size;
+            } else {
+                event_finalizers.update_status(EventStatus::Errored);
+            }
+        }
+        if count == 0 {
+            return;
+        }
+
+        let byte_size = buffer.len();
+        if self.write(&path, buffer, count).await {
+            finalizers.update_status(EventStatus::Delivered);
+            self.events_sent.emit(CountByteSize(count, json_size));
+            emit(FileBytesSent {
+                byte_size,
+                file: String::from_utf8_lossy(&path),
+                include_file_metric_tag: self.include_file_metric_tag,
+            });
+        } else {
+            finalizers.update_status(EventStatus::Errored);
+        }
+    }
+
+    /// Writes one batch to its file, opening it if needed. Reports failures, counting
+    /// `dropped_events`, and returns whether the batch is in the file.
+    async fn write(&mut self, path: &Bytes, data: BytesMut, dropped_events: usize) -> bool {
         let next_deadline = self.deadline_at();
         trace!(message = "Computed next deadline.", next_deadline = ?next_deadline, path = ?path);
 
         let bytes_path = BytesPath::new(path.clone());
-        let truncate = self.should_truncate(&bytes_path, &path).await;
-        let compression = self.compression;
-
-        let file = if !truncate {
-            if let Some(file) = self.files.reset_at(&path, next_deadline) {
-                trace!(message = "Working with an already opened file.", path = ?path);
-                file
-            } else {
-                trace!(message = "Opening new file.", ?path);
-                let file = match open_file(bytes_path, truncate, self.confinement.as_mut()).await {
-                    Ok(file) => file,
-                    Err(OpenError::Io(error)) => {
-                        // We couldn't open the file for this event.
-                        // Maybe other events will work though! Just log
-                        // the error and skip this event.
-                        let dropped_events = events.len();
-                        emit!(FileIoError {
-                            code: "failed_opening_file",
-                            message: "Unable to open the file.",
-                            error,
-                            path: &path,
-                            dropped_events,
-                        });
-                        events.iter_mut().for_each(|event| {
-                            event.metadata().update_status(EventStatus::Errored);
-                        });
-                        return;
-                    }
-                    Err(OpenError::Confine(error)) => {
-                        let rendered = bytes_to_path(&path);
-                        let base = self
-                            .confinement
-                            .as_ref()
-                            .map(|c| c.base_dir().to_path_buf())
-                            .unwrap_or_default();
-                        let dropped_events = events.len();
-                        emit!(FilePathOutsideBaseDirError {
-                            path: &rendered,
-                            base_dir: &base,
-                            error,
-                            dropped_events,
-                        });
-                        events.iter_mut().for_each(|event| {
-                            event.metadata().update_status(EventStatus::Errored);
-                        });
-                        return;
-                    }
-                };
-
-                let outfile = OutFile::new(file, compression);
-                self.files.insert_at(path.clone(), outfile, next_deadline);
-                emit!(FileOpen {
-                    count: self.files.len()
-                });
-                self.files.get_mut(&path).unwrap()
-            }
+        let truncate = self.should_truncate(&bytes_path, path).await;
+        let file = if !truncate && let Some(file) = self.files.reset_at(path, next_deadline) {
+            trace!(message = "Working with an already opened file.", path = ?path);
+            file
         } else {
-            trace!(message = "Opening new file (truncating).", ?path);
+            trace!(message = "Opening new file.", ?path);
             let file = match open_file(bytes_path, truncate, self.confinement.as_mut()).await {
                 Ok(file) => file,
                 Err(OpenError::Io(error)) => {
-                    let dropped_events = events.len();
-                    emit!(FileIoError {
+                    // We couldn't open the file for this batch.
+                    // Maybe other batches will work though! Just log
+                    // the error and skip this batch.
+                    emit(FileIoError {
                         code: "failed_opening_file",
                         message: "Unable to open the file.",
                         error,
-                        path: &path,
+                        path,
                         dropped_events,
                     });
-                    events.iter_mut().for_each(|event| {
-                        event.metadata().update_status(EventStatus::Errored);
-                    });
-                    return;
+                    return false;
                 }
                 Err(OpenError::Confine(error)) => {
-                    let rendered = bytes_to_path(&path);
+                    let rendered = bytes_to_path(path);
                     let base = self
                         .confinement
                         .as_ref()
                         .map(|c| c.base_dir().to_path_buf())
                         .unwrap_or_default();
-                    let dropped_events = events.len();
-                    emit!(FilePathOutsideBaseDirError {
+                    emit(FilePathOutsideBaseDirError {
                         path: &rendered,
                         base_dir: &base,
                         error,
                         dropped_events,
                     });
-                    events.iter_mut().for_each(|event| {
-                        event.metadata().update_status(EventStatus::Errored);
-                    });
-                    return;
+                    return false;
                 }
             };
 
-            let outfile = OutFile::new(file, compression);
+            let outfile = OutFile {
+                created_at: Instant::now(),
+                file,
+            };
             self.files.insert_at(path.clone(), outfile, next_deadline);
-            emit!(FileOpen {
-                count: self.files.len()
+            emit(FileOpen {
+                count: self.files.len(),
             });
-            self.files.get_mut(&path).unwrap()
+            self.files.get_mut(path).unwrap()
         };
 
-        // Encode each event individually so we can write them one at a time.
-        // This ensures that if a write fails partway through (e.g. ENOSPC),
-        // events already written are acknowledged Delivered and only the
-        // remaining events are retried, avoiding silent duplicates.
-        let mut encoded: Vec<(BytesMut, EventFinalizers, JsonSize)> =
-            Vec::with_capacity(events.len());
-
-        trace!(message = "Encoding batch.", batch_size = events.len(), path = ?path);
-        for mut event in events {
-            let event_size = event.estimated_json_encoded_size_of();
-            let finalizers = event.take_finalizers();
-            self.transformer.transform(&mut event);
-            let mut buf = BytesMut::new();
-            match self.encoder.encode(event, &mut buf) {
-                Ok(()) => encoded.push((buf, finalizers, event_size)),
-                Err(error) => {
-                    finalizers.update_status(EventStatus::Errored);
-                    emit!(FileIoError {
-                        code: "failed_encoding_event",
-                        message: "Failed to encode event.",
-                        error: std::io::Error::new(std::io::ErrorKind::InvalidData, error),
-                        path: &path,
-                        dropped_events: 1,
-                    });
-                }
-            }
-        }
-
-        if encoded.is_empty() {
-            return;
-        }
-
-        // Combine all encoded records into a single buffer so we issue one
-        // write syscall per batch for the common uncompressed case.  Track
-        // each event's byte boundary so a partial write (ENOSPC, quota) can
-        // still acknowledge the events that were fully persisted.
-        let n_events = encoded.len();
-        let mut batch_buffer = BytesMut::new();
-        let mut boundaries: Vec<usize> = Vec::with_capacity(n_events);
-        for (buf, _, _) in &encoded {
-            boundaries.push(batch_buffer.len() + buf.len());
-            batch_buffer.extend_from_slice(buf);
-        }
-
-        let len = batch_buffer.len();
-        if len == 0 {
-            for (_, finalizers, event_size) in encoded {
-                finalizers.update_status(EventStatus::Delivered);
-                self.events_sent.emit(CountByteSize(1, event_size));
-            }
-            emit_bytes_sent(&path, 0, self.include_file_metric_tag);
-            return;
-        }
-
-        file.mark_written();
-        let file_start = match file.len().await {
-            Ok(start) => start,
-            Err(error) => {
-                emit!(FileIoError {
-                    code: "failed_writing_file",
-                    message: "Failed to determine file length before writing.",
-                    error,
-                    path: &path,
-                    dropped_events: n_events,
-                });
-                encoded.into_iter().for_each(|(_, finalizers, _)| {
-                    finalizers.update_status(EventStatus::Errored);
-                });
-                return;
-            }
+        trace!(message = "Writing a batch to file.", path = ?path);
+        let Err(error) = append(&mut file.file, self.compression, data).await else {
+            return true;
         };
-        let mut written = 0usize;
-        let write_result: Result<(), std::io::Error> = loop {
-            match file.write(&batch_buffer[written..]).await {
-                Ok(0) => {
-                    break Err(std::io::Error::new(
-                        std::io::ErrorKind::WriteZero,
-                        "write returned 0",
-                    ));
-                }
-                Ok(n) => {
-                    written += n;
-                    if written >= len {
-                        break Ok(());
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => break Err(e),
-            }
-        };
-
-        match write_result {
-            Ok(()) => {
-                // Complete the frame so a later rollback never truncates this batch.
-                // On failure the frame may be incomplete; fail the batch for retries.
-                if compression != Compression::None
-                    && let Err(error) = file.finish_and_reopen().await
-                {
-                    emit!(FileIoError {
-                        code: "failed_completing_frame",
-                        message: "Failed to complete the compression stream.",
-                        error,
-                        path: &path,
-                        dropped_events: n_events,
-                    });
-                    for (_buf, finalizers, _event_size) in encoded {
-                        finalizers.update_status(EventStatus::Errored);
-                    }
-                    return;
-                }
-                for (_buf, finalizers, event_size) in encoded {
-                    finalizers.update_status(EventStatus::Delivered);
-                    self.events_sent.emit(CountByteSize(1, event_size));
-                }
-                emit_bytes_sent(&path, len, self.include_file_metric_tag);
-            }
-            Err(error) => {
-                // `written` bytes made it to the file / compression stream.
-                // Events whose end offset lies at or before `written` were
-                // fully persisted; everything beyond that must be retried.
-                let last_complete = boundaries
-                    .iter()
-                    .rfind(|&&b| b <= written)
-                    .copied()
-                    .unwrap_or(0);
-                let delivered_up_to = reconcile_after_partial_write(
-                    file,
-                    compression,
-                    file_start,
-                    written,
-                    last_complete,
-                    &boundaries,
-                )
-                .await;
-
-                let dropped_events = boundaries.iter().filter(|&&b| b > delivered_up_to).count();
-                for (i, (_buf, finalizers, event_size)) in encoded.into_iter().enumerate() {
-                    if boundaries[i] <= delivered_up_to {
-                        finalizers.update_status(EventStatus::Delivered);
-                        self.events_sent.emit(CountByteSize(1, event_size));
-                    } else {
-                        finalizers.update_status(EventStatus::Errored);
-                    }
-                }
-                emit!(FileIoError {
-                    code: "failed_writing_file",
-                    message: "Failed to write the file.",
-                    error,
-                    path: &path,
-                    dropped_events,
-                });
-                // Count only bytes actually accepted; `delivered_up_to` may
-                // extend into an unaccepted partial event.
-                let bytes_accepted = written.min(delivered_up_to);
-                if bytes_accepted > 0 {
-                    emit_bytes_sent(&path, bytes_accepted, self.include_file_metric_tag);
-                }
-            }
-        }
+        // A file opened to be truncated does not append, so its position is stale after
+        // a rollback. Have the next batch reopen it.
+        self.files.remove(path);
+        emit(FileOpen {
+            count: self.files.len(),
+        });
+        emit(FileIoError {
+            code: "failed_writing_file",
+            message: "Failed to write the file.",
+            error,
+            path,
+            dropped_events,
+        });
+        false
     }
 
     async fn should_truncate(&mut self, bytes_path: &BytesPath, path: &bytes::Bytes) -> bool {
@@ -1090,7 +580,7 @@ impl FileSink {
 
         if let Some(after_secs) = self.truncation_config.after_secs
             && let Some(file) = self.files.get(path)
-            && (file.created_at().elapsed().as_secs() > after_secs.into())
+            && (file.created_at.elapsed().as_secs() > after_secs.into())
         {
             truncate = true;
         }
@@ -1114,7 +604,7 @@ impl FileSink {
 
     async fn close_file(&self, mut file: OutFile, path: Expired<Bytes>) {
         if let Err(error) = file.close().await {
-            emit!(FileIoError {
+            emit(FileIoError {
                 error,
                 code: "failed_closing_file",
                 message: "Failed to close file.",
@@ -1123,8 +613,8 @@ impl FileSink {
             });
         }
         drop(file); // ignore close error
-        emit!(FileOpen {
-            count: self.files.len()
+        emit(FileOpen {
+            count: self.files.len(),
         });
     }
 }
@@ -1138,6 +628,17 @@ fn bytes_to_path(b: &Bytes) -> PathBuf {
 #[cfg(not(unix))]
 fn bytes_to_path(b: &Bytes) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(b).as_ref())
+}
+
+#[cfg(unix)]
+fn path_to_bytes(p: &Path) -> Bytes {
+    use std::os::unix::ffi::OsStrExt;
+    Bytes::copy_from_slice(p.as_os_str().as_bytes())
+}
+
+#[cfg(not(unix))]
+fn path_to_bytes(p: &Path) -> Bytes {
+    Bytes::from(p.to_string_lossy().into_owned().into_bytes())
 }
 
 /// Errors produced by `open_file`. Routed at the call site so that
@@ -1174,6 +675,11 @@ impl std::error::Error for OpenError {}
 /// which is Phase 1b scope. `verify_parent` provides a second layer of
 /// defence after this call.
 #[cfg(unix)]
+// https://github.com/vectordotdev/vector/issues/23659
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "Preserve escaped paths in diagnostics."
+)]
 async fn create_dirs_nofollow(path: &Path, base: &Path) -> std::io::Result<()> {
     fs::create_dir_all(base).await?;
     let suffix = path.strip_prefix(base).unwrap_or(path);
@@ -1200,94 +706,42 @@ async fn create_dirs_nofollow(path: &Path, base: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn emit_bytes_sent(path: &Bytes, byte_size: usize, include_file_metric_tag: bool) {
-    emit!(FileBytesSent {
-        byte_size,
-        file: String::from_utf8_lossy(path),
-        include_file_metric_tag,
-    });
+/// Compresses `data` into one complete gzip member or zstd frame.
+async fn compress(compression: Compression, data: BytesMut) -> std::io::Result<Bytes> {
+    match compression {
+        Compression::None => Ok(data.freeze()),
+        Compression::Gzip => {
+            let mut encoder = GzipEncoder::new(Vec::new());
+            encoder.write_all(&data).await?;
+            encoder.shutdown().await?;
+            Ok(encoder.into_inner().into())
+        }
+        Compression::Zstd => {
+            let mut encoder = ZstdEncoder::new(Vec::new());
+            encoder.write_all(&data).await?;
+            encoder.shutdown().await?;
+            Ok(encoder.into_inner().into())
+        }
+    }
 }
 
-/// Rolls back a partially written batch to its last complete record,
-/// returning the batch offset up to which events are acked.
-async fn reconcile_after_partial_write(
-    file: &mut OutFile,
-    compression: Compression,
-    file_start: u64,
-    written: usize,
-    last_complete: usize,
-    boundaries: &[usize],
-) -> usize {
-    if last_complete >= written {
-        return last_complete;
+/// Appends `data` to `file` and confirms the write. On failure, removes what was written:
+/// a retry would duplicate it, and a torn compressed frame hides the data that follows.
+async fn append(file: &mut File, compression: Compression, data: BytesMut) -> std::io::Result<()> {
+    let data = compress(compression, data).await?;
+    let start = file.metadata().await?.len();
+    // `write_all` returns before the write is done; `flush` waits for its outcome.
+    let result = async {
+        file.write_all(&data).await?;
+        file.flush().await
     }
-
-    // The partial bytes can't be removed; ack it rather than retry
-    // (a retry would re-write the retained prefix).
-    let ack_partial = || {
-        boundaries
-            .iter()
-            .find(|&&b| b > last_complete)
-            .copied()
-            .unwrap_or(written)
-    };
-
-    match compression {
-        Compression::None => {
-            let rolled_back = match file.len().await {
-                Ok(current_len) => current_len == file_start + written as u64,
-                Err(_) => false,
-            };
-            if rolled_back {
-                let rewind_to = file_start + last_complete as u64;
-                if let Err(e) = file.reset(rewind_to).await {
-                    warn!(message = "Failed to rewind file after partial write.", error = ?e);
-                    ack_partial()
-                } else {
-                    last_complete
-                }
-            } else {
-                warn!(
-                    message =
-                        "File changed while writing; cannot safely rewind after partial write.",
-                );
-                ack_partial()
-            }
-        }
-        Compression::Gzip | Compression::Zstd => {
-            // Rewind only when the file still ends where this batch left it,
-            // then complete the frame.
-            let expected_end = file_start + file.written_bytes();
-            let matches_expected_end = match file.len().await {
-                Ok(actual_end) => actual_end == expected_end,
-                Err(_) => false,
-            };
-            if !matches_expected_end {
-                // The encoder still holds the accepted prefix and it can't be
-                // removed (foreign data follows); ack the partial, don't retry.
-                warn!(
-                    message =
-                        "File changed while writing; cannot safely rewind after partial write.",
-                );
-                return ack_partial();
-            }
-            if let Err(error) = file.finish_and_reopen().await {
-                warn!(
-                    message = "Failed to complete compression stream after partial write; rewinding best-effort.",
-                    error = ?error,
-                );
-            }
-            // The finished frame holds the partial prefix; drop the whole batch
-            // before retrying, or ack the partial if it can't be removed.
-            match file.reset(file_start).await {
-                Ok(()) => 0,
-                Err(e) => {
-                    warn!(message = "Failed to rewind file after partial write.", error = ?e);
-                    ack_partial()
-                }
-            }
-        }
+    .await;
+    if result.is_err()
+        && let Err(error) = file.set_len(start).await
+    {
+        warn!(message = "Failed to remove a partially written batch.", %error);
     }
+    result
 }
 
 async fn open_file(
@@ -1355,26 +809,29 @@ async fn open_file(
     opts.open(open_path).await.map_err(OpenError::Io)
 }
 
-struct FilePathPartitioner {
-    path: UnconfinedTemplate,
-}
+struct PathPartitioner(UnconfinedTemplate);
 
-impl Partitioner for FilePathPartitioner {
+impl Partitioner for PathPartitioner {
     type Item = Event;
-    type Key = Option<Bytes>;
+    type Key = Bytes;
+    type Error = TemplateError;
 
-    fn partition(&self, event: &Self::Item) -> Self::Key {
-        match self.path.render(event) {
-            Ok(bytes) => Some(bytes),
-            Err(error) => {
-                emit!(TemplateRenderingError {
-                    error,
+    fn partition(
+        &self,
+        event: &Event,
+    ) -> Result<PartitionDecision<Bytes>, PreparationError<TemplateError>> {
+        self.0
+            .render(event)
+            .map(PartitionDecision::Route)
+            .map_err(|error| {
+                emit(TemplateRenderingError {
+                    error: error.clone(),
                     field: Some("path"),
                     drop_event: true,
                 });
-                None
-            }
-        }
+                // `Transient` keeps reporting these events as errored, as before batching.
+                PreparationError::Transient(error)
+            })
     }
 }
 
@@ -1468,15 +925,15 @@ mod tests {
             idle_timeout: default_idle_timeout(),
             encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
             compression: Compression::None,
-            acknowledgements: Default::default(),
-            timezone: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
+            timezone: Option::default(),
             internal_metrics: FileInternalMetricsConfig {
                 include_file_tag: true,
             },
-            truncate: Default::default(),
+            truncate: FileTruncateConfig::default(),
             base_dir: None,
             confinement: ConfinementConfig::default(),
-            batch: Default::default(),
+            batch: BatchConfig::default(),
         };
 
         let (input, _events) = random_lines_with_stream(100, 64, None);
@@ -1489,33 +946,6 @@ mod tests {
         }
     }
 
-    // Regression: a batch flushed at its item/byte limit must not queue a
-    // deadline; `max_events: 1` would otherwise grow the heap by one entry per
-    // event until the timeout catches up.
-    #[tokio::test]
-    async fn immediate_flush_queues_no_deadline() {
-        let mut pending = PendingBatches::new(Duration::from_secs(60));
-        // Every event is its own full batch: flushed immediately, never queued.
-        let (size_limit, item_limit) = (10_000_000, 1);
-        for i in 0..100 {
-            let event = Event::Log(LogEvent::from(format!("line {i}")));
-            let flushed = pending.push(
-                Bytes::from_static(b"/out.log"),
-                event,
-                1,
-                size_limit,
-                item_limit,
-            );
-            assert_eq!(flushed.len(), 1, "each event is its own batch");
-            assert_eq!(flushed[0].1.len(), 1);
-            assert!(pending.buffers.is_empty());
-            assert!(
-                pending.deadlines.is_empty(),
-                "no deadline may be queued for an immediately flushed batch"
-            );
-        }
-    }
-
     #[tokio::test]
     async fn log_single_partition_gzip() {
         let template = temp_file();
@@ -1525,15 +955,15 @@ mod tests {
             idle_timeout: default_idle_timeout(),
             encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
             compression: Compression::Gzip,
-            acknowledgements: Default::default(),
-            timezone: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
+            timezone: Option::default(),
             internal_metrics: FileInternalMetricsConfig {
                 include_file_tag: true,
             },
-            truncate: Default::default(),
+            truncate: FileTruncateConfig::default(),
             base_dir: None,
             confinement: ConfinementConfig::default(),
-            batch: Default::default(),
+            batch: BatchConfig::default(),
         };
 
         let (input, _) = random_lines_with_stream(100, 64, None);
@@ -1555,15 +985,15 @@ mod tests {
             idle_timeout: default_idle_timeout(),
             encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
             compression: Compression::Zstd,
-            acknowledgements: Default::default(),
-            timezone: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
+            timezone: Option::default(),
             internal_metrics: FileInternalMetricsConfig {
                 include_file_tag: true,
             },
-            truncate: Default::default(),
+            truncate: FileTruncateConfig::default(),
             base_dir: None,
             confinement: ConfinementConfig::default(),
-            batch: Default::default(),
+            batch: BatchConfig::default(),
         };
 
         let (input, _) = random_lines_with_stream(100, 64, None);
@@ -1577,6 +1007,11 @@ mod tests {
     }
 
     #[tokio::test]
+    // https://github.com/vectordotdev/vector/issues/23659
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Keep the partition fixture together until the test can be split."
+    )]
     async fn log_many_partitions() {
         let directory = temp_dir();
 
@@ -1590,15 +1025,15 @@ mod tests {
             idle_timeout: default_idle_timeout(),
             encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
             compression: Compression::None,
-            acknowledgements: Default::default(),
-            timezone: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
+            timezone: Option::default(),
             internal_metrics: FileInternalMetricsConfig {
                 include_file_tag: true,
             },
-            truncate: Default::default(),
+            truncate: FileTruncateConfig::default(),
             base_dir: None,
             confinement: ConfinementConfig::default(),
-            batch: Default::default(),
+            batch: BatchConfig::default(),
         };
 
         let (mut input, _events) = random_events_with_stream(32, 8, None);
@@ -1702,15 +1137,15 @@ mod tests {
             idle_timeout: Duration::from_secs(1),
             encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
             compression: Compression::None,
-            acknowledgements: Default::default(),
-            timezone: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
+            timezone: Option::default(),
             internal_metrics: FileInternalMetricsConfig {
                 include_file_tag: true,
             },
-            truncate: Default::default(),
+            truncate: FileTruncateConfig::default(),
             base_dir: None,
             confinement: ConfinementConfig::default(),
-            batch: Default::default(),
+            batch: BatchConfig::default(),
         };
 
         let (mut input, _events) = random_lines_with_stream(10, 64, None);
@@ -1719,13 +1154,13 @@ mod tests {
 
         let sink_handle = tokio::spawn(async move {
             assert_sink_compliance(&FILE_SINK_TAGS, async move {
-                let sink = FileSink::new(&config, SinkContext::default()).unwrap();
+                let sink = FileSink::new(&config, &SinkContext::default()).unwrap();
                 VectorSink::from_event_streamsink(sink)
                     .run(Box::pin(rx.map(Into::into)))
                     .await
                     .expect("Running sink failed");
             })
-            .await
+            .await;
         });
 
         // send initial payload
@@ -1753,141 +1188,48 @@ mod tests {
         sink_handle.await.unwrap();
     }
 
-    // A pending batch keeps the file open; otherwise after-close truncation
-    // erases earlier output before the batch flushes.
-    #[tokio::test]
-    async fn pending_batch_keeps_file_open() {
-        trace_init();
+    /// Sends "first", waits for it to be written, then sends "second" and stops the
+    /// sink 2.5 seconds later. A batch takes longer to flush (3 s) than
+    /// `idle_timeout_secs` (1 s), so the file must stay open for "second".
+    async fn lines_written_across_idle_timeout(truncate: FileTruncateConfig) -> Vec<String> {
+        let path = temp_file();
+        let mut config = base_config(path.to_str().unwrap());
+        config.idle_timeout = Duration::from_secs(1);
+        config.batch.timeout_secs = Some(3.0);
+        config.truncate = truncate;
+        let mut sink = FileSink::new(&config, &SinkContext::default()).unwrap();
+        let (mut tx, rx) = futures::channel::mpsc::channel(0);
+        let handle = tokio::spawn(async move { sink.run(rx.boxed()).await.unwrap() });
 
-        let template = temp_file();
-        // batch timeout (5s) exceeds idle_timeout (1s).
-        let batch = serde_json::from_value::<BatchConfig<RealtimeSizeBasedDefaultBatchSettings>>(
-            serde_json::json!({ "timeout_secs": 5.0, "max_bytes": 10_000_000 }),
-        )
-        .unwrap();
-        let config = FileSinkConfig {
-            path: template.clone().try_into().unwrap(),
-            idle_timeout: Duration::from_secs(1),
-            encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
-            compression: Compression::None,
-            acknowledgements: Default::default(),
-            timezone: Default::default(),
-            internal_metrics: FileInternalMetricsConfig {
-                include_file_tag: true,
-            },
-            truncate: FileTruncateConfig {
-                after_close_time_secs: Some(NonZeroU64::new(1).unwrap()),
-                after_modified_time_secs: None,
-                after_secs: None,
-            },
-            base_dir: None,
-            confinement: ConfinementConfig::default(),
-            batch,
-        };
-
-        let (mut tx, rx) = futures::channel::mpsc::channel::<Event>(0);
-        let sink_handle = tokio::spawn(async move {
-            let sink = FileSink::new(&config, SinkContext::default()).unwrap();
-            VectorSink::from_event_streamsink(sink)
-                .run(Box::pin(rx.map(Into::into)))
-                .await
-                .expect("Running sink failed");
-        });
-
-        tx.send(Event::Log(LogEvent::from("first"))).await.unwrap();
-        // Wait for the first batch to flush and open the file.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Ok(contents) = tokio::fs::read_to_string(&template).await
-                    && contents.contains("first")
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("first batch did not flush in time");
-
-        // Queue a second event, then let the file exceed its idle deadline.
-        // The sleep must age the mtime past the whole-second truncation check.
-        tx.send(Event::Log(LogEvent::from("second"))).await.unwrap();
+        assert_eq!(send(&mut tx, "first").await, BatchStatus::Delivered);
+        tx.send(LogEvent::from("second").into()).await.unwrap();
+        // Truncation compares whole seconds, so let more than two pass.
         tokio::time::sleep(Duration::from_millis(2500)).await;
-
         drop(tx);
-        sink_handle.await.unwrap();
+        handle.await.unwrap();
 
-        let output = lines_from_file(template);
-        assert_eq!(output, vec!["first".to_owned(), "second".to_owned()]);
+        lines_from_file(path)
     }
 
-    // Regression: keep the file's original deadline when flushing a pending
-    // batch on idle expiry so `after_modified_time_secs` truncates stale output.
     #[tokio::test]
-    async fn expired_pending_batch_truncates_stale_output() {
-        trace_init();
-
-        let template = temp_file();
-        // batch timeout (5s) > idle_timeout (2s), so "fresh" is still pending
-        // when the file's idle deadline fires.
-        let batch = serde_json::from_value::<BatchConfig<RealtimeSizeBasedDefaultBatchSettings>>(
-            serde_json::json!({ "timeout_secs": 5.0, "max_bytes": 10_000_000 }),
-        )
-        .unwrap();
-        let config = FileSinkConfig {
-            path: template.clone().try_into().unwrap(),
-            idle_timeout: Duration::from_secs(2),
-            encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
-            compression: Compression::None,
-            acknowledgements: Default::default(),
-            timezone: Default::default(),
-            internal_metrics: FileInternalMetricsConfig {
-                include_file_tag: true,
-            },
-            truncate: FileTruncateConfig {
-                after_close_time_secs: None,
-                // idle_timeout (2s) > 1s, so the stale write ages past the threshold.
-                after_modified_time_secs: Some(NonZeroU64::new(1).unwrap()),
-                after_secs: None,
-            },
-            base_dir: None,
-            confinement: ConfinementConfig::default(),
-            batch,
-        };
-
-        let (mut tx, rx) = futures::channel::mpsc::channel::<Event>(0);
-        let sink_handle = tokio::spawn(async move {
-            let sink = FileSink::new(&config, SinkContext::default()).unwrap();
-            VectorSink::from_event_streamsink(sink)
-                .run(Box::pin(rx.map(Into::into)))
-                .await
-                .expect("Running sink failed");
-        });
-
-        tx.send(Event::Log(LogEvent::from("stale"))).await.unwrap();
-        // Wait for the first batch to flush and open the file.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Ok(contents) = tokio::fs::read_to_string(&template).await
-                    && contents.contains("stale")
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+    async fn pending_batch_keeps_file_open() {
+        // A file closed while a batch is pending would be truncated on reopen.
+        let lines = lines_written_across_idle_timeout(FileTruncateConfig {
+            after_close_time_secs: NonZeroU64::new(1),
+            ..Default::default()
         })
-        .await
-        .expect("first batch did not flush in time");
+        .await;
+        assert_eq!(lines, ["first", "second"]);
+    }
 
-        // Sleep past the idle deadline so the stale write is old enough to truncate.
-        tx.send(Event::Log(LogEvent::from("fresh"))).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(3000)).await;
-
-        drop(tx);
-        sink_handle.await.unwrap();
-
-        let output = lines_from_file(template);
-        assert_eq!(output, vec!["fresh".to_owned()]);
+    #[tokio::test]
+    async fn pending_batch_truncates_stale_output() {
+        let lines = lines_written_across_idle_timeout(FileTruncateConfig {
+            after_modified_time_secs: NonZeroU64::new(1),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(lines, ["second"]);
     }
 
     #[tokio::test]
@@ -1899,15 +1241,15 @@ mod tests {
             idle_timeout: default_idle_timeout(),
             encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
             compression: Compression::None,
-            acknowledgements: Default::default(),
-            timezone: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
+            timezone: Option::default(),
             internal_metrics: FileInternalMetricsConfig {
                 include_file_tag: true,
             },
-            truncate: Default::default(),
+            truncate: FileTruncateConfig::default(),
             base_dir: None,
             confinement: ConfinementConfig::default(),
-            batch: Default::default(),
+            batch: BatchConfig::default(),
         };
 
         let (input, _events) = random_metrics_with_stream(100, None, None);
@@ -1926,23 +1268,22 @@ mod tests {
         let directory = temp_dir();
 
         let format = "%Y-%m-%d-%H-%M-%S";
-        let mut template = directory.to_string_lossy().to_string();
-        template.push_str(&format!("/{format}.log"));
+        let template = format!("{}/{format}.log", directory.to_string_lossy());
 
         let config = FileSinkConfig {
             path: template.try_into().unwrap(),
             idle_timeout: default_idle_timeout(),
             encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
             compression: Compression::None,
-            acknowledgements: Default::default(),
-            timezone: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
+            timezone: Option::default(),
             internal_metrics: FileInternalMetricsConfig {
                 include_file_tag: true,
             },
-            truncate: Default::default(),
+            truncate: FileTruncateConfig::default(),
             base_dir: None,
             confinement: ConfinementConfig::default(),
-            batch: Default::default(),
+            batch: BatchConfig::default(),
         };
 
         let metric_count = 3;
@@ -1960,7 +1301,8 @@ mod tests {
         run_assert_sink(&config, input.clone().into_iter()).await;
 
         let output = (0..metric_count).map(|index| {
-            let expected_timestamp = timestamp + (timestamp_offset * index as u32);
+            let expected_timestamp = timestamp
+                + (timestamp_offset * u32::try_from(index).expect("test metric index fits in u32"));
             let expected_filename =
                 directory.join(format!("{}.log", expected_timestamp.format(format)));
 
@@ -1989,15 +1331,15 @@ mod tests {
             idle_timeout: default_idle_timeout(),
             encoding: (None::<FramingConfig>, JsonSerializerConfig::default()).into(),
             compression: Compression::None,
-            acknowledgements: Default::default(),
-            timezone: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
+            timezone: Option::default(),
             internal_metrics: FileInternalMetricsConfig {
                 include_file_tag: true,
             },
-            truncate: Default::default(),
+            truncate: FileTruncateConfig::default(),
             base_dir: None,
             confinement: ConfinementConfig::default(),
-            batch: Default::default(),
+            batch: BatchConfig::default(),
         };
 
         let (input, _events) = random_lines_with_stream(100, 64, None);
@@ -2016,10 +1358,10 @@ mod tests {
             idle_timeout: default_idle_timeout(),
             encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
             compression: Compression::None,
-            acknowledgements: Default::default(),
-            timezone: Default::default(),
-            internal_metrics: Default::default(),
-            truncate: Default::default(),
+            acknowledgements: AcknowledgementsConfig::default(),
+            timezone: Option::default(),
+            internal_metrics: FileInternalMetricsConfig::default(),
+            truncate: FileTruncateConfig::default(),
             base_dir: None,
             confinement: ConfinementConfig::default(),
             batch: BatchConfig::default(),
@@ -2069,14 +1411,13 @@ mod tests {
             cfg.base_dir = base_dir.clone();
             cfg.confinement
                 .dangerously_allow_unconfined_template_resolution = *hatch;
-            let result = FileSink::new(&cfg, SinkContext::default());
+            let result = FileSink::new(&cfg, &SinkContext::default());
             match expected {
                 NoConfinement => assert!(result.unwrap().confinement.is_none(), "path={path:?}"),
                 Confined => assert!(result.unwrap().confinement.is_some(), "path={path:?}"),
                 ErrContaining(msg) => {
-                    let err = match result {
-                        Err(e) => e,
-                        Ok(_) => panic!("expected build error for path={path:?}"),
+                    let Err(err) = result else {
+                        panic!("expected build error for path={path:?}");
                     };
                     assert!(err.to_string().contains(msg), "path={path:?} err={err}");
                 }
@@ -2101,7 +1442,7 @@ mod tests {
 
         // Run without compliance checks — no events are sent, so the compliance
         // metric assertions (BytesSent / component_sent_bytes_total) would fail.
-        let sink = FileSink::new(&cfg, SinkContext::default()).unwrap();
+        let sink = FileSink::new(&cfg, &SinkContext::default()).unwrap();
         VectorSink::from_event_streamsink(sink)
             .run(Box::pin(stream::iter(
                 vec![event].into_iter().map(Into::into),
@@ -2170,7 +1511,7 @@ mod tests {
         let mut cfg = base_config("{{ key }}");
         cfg.confinement
             .dangerously_allow_unconfined_template_resolution = true;
-        let sink = FileSink::new(&cfg, SinkContext::default()).unwrap();
+        let sink = FileSink::new(&cfg, &SinkContext::default()).unwrap();
         assert!(sink.confinement.is_none());
     }
 
@@ -2204,9 +1545,9 @@ mod tests {
     #[test]
     #[serial]
     fn open_time_confinement_rejection_counts_whole_batch() {
-        trace_init();
         use tempfile::tempdir;
 
+        trace_init();
         let before = discarded_intentional_count();
         // A current-thread runtime keeps counter increments in this thread's registry.
         let current_thread = tokio::runtime::Builder::new_current_thread()
@@ -2226,12 +1567,12 @@ mod tests {
             cfg.base_dir = Some(base.clone());
 
             let (tx, rx) = futures::channel::mpsc::unbounded::<EventArray>();
-            let sink = FileSink::new(&cfg, SinkContext::default()).unwrap();
+            let sink = FileSink::new(&cfg, &SinkContext::default()).unwrap();
             let handle = tokio::spawn(async move {
                 VectorSink::from_event_streamsink(sink)
                     .run(rx)
                     .await
-                    .expect("running file sink failed")
+                    .expect("running file sink failed");
             });
 
             // Wait for the first open, which caches the canonicalized base.
@@ -2293,7 +1634,7 @@ mod tests {
         let mut cfg = base_config(&path);
         cfg.base_dir = Some(dir.join("does-not-yet-exist"));
         // No filesystem precondition is established.
-        let _ = FileSink::new(&cfg, SinkContext::default()).unwrap();
+        let _ = FileSink::new(&cfg, &SinkContext::default()).unwrap();
     }
 
     async fn run_assert_log_sink(config: &FileSinkConfig, events: Vec<String>) {
@@ -2318,11 +1659,11 @@ mod tests {
 
     async fn run_assert_sink(config: &FileSinkConfig, events: impl Iterator<Item = Event> + Send) {
         assert_sink_compliance(&FILE_SINK_TAGS, async move {
-            let sink = FileSink::new(config, SinkContext::default()).unwrap();
+            let sink = FileSink::new(config, &SinkContext::default()).unwrap();
             VectorSink::from_event_streamsink(sink)
                 .run(Box::pin(stream::iter(events.map(Into::into))))
                 .await
-                .expect("Running sink failed")
+                .expect("Running sink failed");
         })
         .await;
     }
@@ -2338,11 +1679,10 @@ mod tests {
                     && m.tags()
                         .is_some_and(|t| t.get("intentional") == Some("true"))
             })
-            .map(|m| match m.value() {
+            .map_or(0.0, |m| match m.value() {
                 MetricValue::Counter { value } => *value,
                 other => panic!("expected counter for discarded events, got {other:?}"),
             })
-            .unwrap_or(0.0)
     }
 
     #[cfg(unix)]
@@ -2389,339 +1729,99 @@ mod tests {
         );
     }
 
-    // Simulates `reconcile_after_partial_write`'s compressed recovery; earlier
-    // bytes may still be buffered in the encoder.
-    async fn assert_preserved_completed_stream(compression: Compression, template: PathBuf) {
-        let file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&template)
-            .await
-            .unwrap();
-        let mut out = OutFile::new(file, compression);
-
-        out.write(b"hello\n").await.unwrap();
-        out.write(b"world\n").await.unwrap();
-        let on_disk_before = out.len().await.unwrap();
-
-        out.finish_and_reopen().await.unwrap();
-
-        assert!(
-            out.len().await.unwrap() > on_disk_before,
-            "completed stream must be flushed to disk, not discarded"
-        );
-
-        out.write(b"next\n").await.unwrap();
-        out.close().await.unwrap();
-
-        let expected = vec!["hello".to_owned(), "world".to_owned(), "next".to_owned()];
-        let output = match compression {
-            Compression::Gzip => lines_from_gzip_file(template),
-            Compression::Zstd => lines_from_zstd_file(template),
-            Compression::None => unreachable!("compressed stream expected"),
-        };
-        assert_eq!(output, expected);
+    fn read_lines(path: &Path, compression: Compression) -> Vec<String> {
+        match compression {
+            Compression::None => lines_from_file(path),
+            Compression::Gzip => lines_from_gzip_file(path),
+            Compression::Zstd => lines_from_zstd_file(path),
+        }
     }
 
-    #[tokio::test]
-    async fn finish_and_reopen_preserves_completed_gzip_stream() {
-        trace_init();
-        assert_preserved_completed_stream(Compression::Gzip, temp_file()).await;
+    /// Starts a sink that writes every event as its own batch.
+    fn spawn_unbatched_sink(
+        path: &Path,
+        compression: Compression,
+    ) -> (
+        futures::channel::mpsc::Sender<Event>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let mut config = base_config(path.to_str().unwrap());
+        config.compression = compression;
+        config.batch.max_events = Some(1);
+        let mut sink = FileSink::new(&config, &SinkContext::default()).unwrap();
+        let (tx, rx) = futures::channel::mpsc::channel(0);
+        let handle = tokio::spawn(async move { sink.run(rx.boxed()).await.unwrap() });
+        (tx, handle)
     }
 
-    #[tokio::test]
-    async fn finish_and_reopen_preserves_completed_zstd_stream() {
-        trace_init();
-        assert_preserved_completed_stream(Compression::Zstd, temp_file()).await;
-    }
-
-    // Regression: finalization failure (e.g. ENOSPC surfaced at shutdown) must
-    // fail the batch so acknowledgements retry a possibly incomplete frame.
-    #[tokio::test]
-    async fn compression_finalization_failure_fails_batch() {
-        trace_init();
-
-        let template = temp_file();
-        let config = FileSinkConfig {
-            path: template.clone().try_into().unwrap(),
-            idle_timeout: default_idle_timeout(),
-            encoding: (None::<FramingConfig>, TextSerializerConfig::default()).into(),
-            compression: Compression::Gzip,
-            acknowledgements: Default::default(),
-            timezone: Default::default(),
-            internal_metrics: FileInternalMetricsConfig {
-                include_file_tag: true,
-            },
-            truncate: Default::default(),
-            base_dir: None,
-            confinement: ConfinementConfig::default(),
-            batch: Default::default(),
-        };
-        let mut sink = FileSink::new(&config, SinkContext::default()).unwrap();
-
-        let (batch, mut receiver) = BatchNotifier::new_with_receiver();
-        let event = Event::from(LogEvent::from("hello").with_batch_notifier(&batch));
-
-        // A read-only file accepts the batch into the encoder's buffer but
-        // rejects the final flush, failing `finish_and_reopen`.
-        tokio::fs::write(&template, b"old").await.unwrap();
-        let readonly = tokio::fs::File::open(&template).await.unwrap();
-        let outfile = OutFile::new(readonly, Compression::Gzip);
-        let path = Bytes::from_static(b"/finalization-failure.log");
-        sink.files
-            .insert_at(path.clone(), outfile, sink.deadline_at());
-
-        sink.process_batch(path, vec![event]).await;
+    /// Sends one event and waits for the sink to finalize it.
+    async fn send(tx: &mut futures::channel::mpsc::Sender<Event>, message: &str) -> BatchStatus {
+        let (batch, receiver) = BatchNotifier::new_with_receiver();
+        let event = LogEvent::from(message).with_batch_notifier(&batch);
         drop(batch);
-
-        assert_eq!(receiver.try_recv(), Ok(BatchStatus::Errored));
+        tx.send(event.into()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), receiver)
+            .await
+            .expect("event was not finalized")
     }
 
-    // Regression test: expected-end validation refuses to roll back when
-    // another writer appended.
     #[tokio::test]
-    async fn reconcile_preserves_concurrent_appender_compressed() {
-        trace_init();
-        for compression in [Compression::Gzip, Compression::Zstd] {
-            let template = temp_file();
-            let file = tokio::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&template)
-                .await
-                .unwrap();
-            let mut out = OutFile::new(file, compression);
+    async fn acknowledged_events_are_in_the_file() {
+        for compression in [Compression::None, Compression::Gzip, Compression::Zstd] {
+            let path = temp_file();
+            let (mut tx, sink) = spawn_unbatched_sink(&path, compression);
 
-            // Mark before sampling `file_start`.
-            out.mark_written();
-            let file_start = out.len().await.unwrap();
+            let messages = ["first", "second"];
+            for (index, message) in messages.iter().enumerate() {
+                assert_eq!(send(&mut tx, message).await, BatchStatus::Delivered);
+                // The file is still open: an acknowledgement must not depend on closing it.
+                assert_eq!(
+                    read_lines(&path, compression),
+                    messages[..=index],
+                    "{compression:?}"
+                );
+            }
 
-            // The batch's compressed bytes may still be buffered in the encoder.
-            let payload = b"this batch belongs to this sink";
-            let _ = out.write(payload).await.unwrap();
-
-            // A concurrent writer appends before the rollback check.
-            let mut other = tokio::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&template)
-                .await
-                .unwrap();
-            tokio::io::AsyncWriteExt::write_all(&mut other, b"EXTRA")
-                .await
-                .unwrap();
-            other.sync_all().await.unwrap();
-            let raw_now = tokio::fs::read(&template).await.unwrap();
-            assert_eq!(raw_now, b"EXTRA", "concurrent append must be visible");
-            drop(other);
-
-            let delivered_up_to =
-                reconcile_after_partial_write(&mut out, compression, file_start, 4, 2, &[2, 8])
-                    .await;
-            // Ack the retained partial (end boundary 8) so it isn't retried.
-            assert_eq!(delivered_up_to, 8);
-
-            assert_eq!(out.len().await.unwrap(), file_start + b"EXTRA".len() as u64);
-            let raw = tokio::fs::read(&template).await.unwrap();
-            assert!(
-                raw.ends_with(b"EXTRA"),
-                "concurrent append must be preserved"
-            );
+            drop(tx);
+            sink.await.unwrap();
         }
     }
 
-    // A failed rollback leaves the partial bytes on disk; ack, don't retry.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn uncompressed_failed_rollback_acks_partial_record() {
-        trace_init();
-        // A read-only fd makes `set_len` fail during rollback.
-        let template = temp_file();
-        tokio::fs::write(&template, b"0123456789").await.unwrap();
-        let readonly = tokio::fs::File::open(&template).await.unwrap();
-        let mut out = OutFile::new(readonly, Compression::None);
+    async fn failed_write_errors_events() {
+        for compression in [Compression::None, Compression::Gzip, Compression::Zstd] {
+            // Every write to this device fails with `ENOSPC`.
+            let (mut tx, sink) = spawn_unbatched_sink(Path::new("/dev/full"), compression);
 
-        let file_start = 6; // out.len() (10) minus written (4)
-        let written = 4;
-        let last_complete = 2;
-        let boundaries = [last_complete, 5];
-        assert_eq!(out.len().await.unwrap(), file_start + written as u64);
-
-        let delivered_up_to = reconcile_after_partial_write(
-            &mut out,
-            Compression::None,
-            file_start,
-            written,
-            last_complete,
-            &boundaries,
-        )
-        .await;
-        // Ack the partial record so it isn't retried.
-        assert_eq!(delivered_up_to, 5);
-        // The failed rollback left the file untouched.
-        assert_eq!(out.len().await.unwrap(), file_start + written as u64);
-        let raw = tokio::fs::read(&template).await.unwrap();
-        assert_eq!(raw, b"0123456789");
-    }
-
-    // A concurrent appender leaves the partial prefix on disk; ack, don't retry.
-    #[tokio::test]
-    async fn uncompressed_concurrent_appender_acks_partial_record() {
-        trace_init();
-        let template = temp_file();
-        tokio::fs::write(&template, b"0123456789").await.unwrap();
-        let file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .open(&template)
-            .await
-            .unwrap();
-        let mut out = OutFile::new(file, Compression::None);
-
-        // The batch leaves the file at file_start + written.
-        let file_start = 6; // out.len() (10) minus written (4)
-        let written = 4;
-        let last_complete = 2;
-        let boundaries = [last_complete, 5];
-        assert_eq!(out.len().await.unwrap(), file_start + written as u64);
-
-        // A concurrent writer appends before the rollback check.
-        let mut other = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&template)
-            .await
-            .unwrap();
-        tokio::io::AsyncWriteExt::write_all(&mut other, b"EXTRA")
-            .await
-            .unwrap();
-        other.sync_all().await.unwrap();
-        drop(other);
-
-        let delivered_up_to = reconcile_after_partial_write(
-            &mut out,
-            Compression::None,
-            file_start,
-            written,
-            last_complete,
-            &boundaries,
-        )
-        .await;
-        // Ack the partial record so it isn't retried.
-        assert_eq!(delivered_up_to, 5);
-        // No rewind happened; the concurrent append is preserved.
-        assert_eq!(
-            out.len().await.unwrap(),
-            file_start + written as u64 + b"EXTRA".len() as u64
-        );
-        let raw = tokio::fs::read(&template).await.unwrap();
-        assert!(
-            raw.ends_with(b"EXTRA"),
-            "concurrent append must be preserved"
-        );
-    }
-
-    // A completed frame holds the partial prefix; the whole batch is truncated
-    // before retrying so the retry can't duplicate the prefix.
-    #[tokio::test]
-    async fn compressed_completed_frame_removes_batch_before_retry() {
-        trace_init();
-        for compression in [Compression::Gzip, Compression::Zstd] {
-            let template = temp_file();
-            let file = tokio::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(&template)
-                .await
-                .unwrap();
-            let mut out = OutFile::new(file, compression);
-
-            out.mark_written();
-            let file_start = out.len().await.unwrap();
-            let _ = out.write(b"AAAABBBB").await.unwrap();
-
-            let delivered_up_to =
-                reconcile_after_partial_write(&mut out, compression, file_start, 4, 2, &[2, 8])
-                    .await;
-            assert_eq!(delivered_up_to, 0, "entire batch must be retried");
             assert_eq!(
-                out.len().await.unwrap(),
-                file_start,
-                "the batch's compressed bytes must be removed"
+                send(&mut tx, "event").await,
+                BatchStatus::Errored,
+                "{compression:?}"
             );
+
+            drop(tx);
+            sink.await.unwrap();
         }
     }
 
-    // When the file can't be rewound (readonly fd), the compressed partial is
-    // acked rather than retried over its retained prefix.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn compressed_failed_rewind_acks_partial_record() {
-        trace_init();
-        for compression in [Compression::Gzip, Compression::Zstd] {
-            let template = temp_file();
-            tokio::fs::write(&template, b"SEED").await.unwrap();
-            let seed_len = tokio::fs::metadata(&template).await.unwrap().len();
-            let readonly = tokio::fs::File::open(&template).await.unwrap();
-            let mut out = OutFile::new(readonly, compression);
+    async fn failed_write_does_not_poison_the_path() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.log.gz");
+        std::os::unix::fs::symlink("/dev/full", &path).unwrap();
+        let (mut tx, sink) = spawn_unbatched_sink(&path, Compression::Gzip);
 
-            out.mark_written();
-            let file_start = out.len().await.unwrap();
-            assert_eq!(file_start, seed_len);
-            // The encoder buffers the input; nothing reaches the readonly file.
-            let _ = out.write(b"AAAABBBB").await.unwrap();
+        assert_eq!(send(&mut tx, "lost").await, BatchStatus::Errored);
 
-            let delivered_up_to =
-                reconcile_after_partial_write(&mut out, compression, file_start, 4, 2, &[2, 8])
-                    .await;
-            assert_eq!(delivered_up_to, 8, "partial record must be acked");
-            assert_eq!(out.len().await.unwrap(), seed_len, "no bytes appended");
-            let raw = tokio::fs::read(&template).await.unwrap();
-            assert_eq!(raw, b"SEED");
-        }
-    }
+        // The destination works again.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(send(&mut tx, "kept").await, BatchStatus::Delivered);
+        assert_eq!(lines_from_gzip_file(&path), ["kept"]);
 
-    // Rollback of a failing compressed batch preserves prior completed frames.
-    #[tokio::test]
-    async fn compressed_rollback_preserves_prior_frames() {
-        trace_init();
-        for compression in [Compression::Gzip, Compression::Zstd] {
-            let template = temp_file();
-            let file = tokio::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(&template)
-                .await
-                .unwrap();
-            let mut out = OutFile::new(file, compression);
-
-            // Batch 1 completes its own frame.
-            out.write(b"first\n").await.unwrap();
-            out.mark_written();
-            out.finish_and_reopen().await.unwrap();
-            let file_start = out.len().await.unwrap();
-            assert!(file_start > 0);
-
-            // Batch 2 is partially accepted, then fails.
-            out.mark_written();
-            let _ = out.write(b"sec").await.unwrap();
-
-            let delivered_up_to =
-                reconcile_after_partial_write(&mut out, compression, file_start, 2, 1, &[1, 4])
-                    .await;
-            assert_eq!(delivered_up_to, 0, "failing batch must be retried");
-            assert_eq!(
-                out.len().await.unwrap(),
-                file_start,
-                "prior completed frame must be preserved"
-            );
-
-            let expected = vec!["first".to_owned()];
-            let output = match compression {
-                Compression::Gzip => lines_from_gzip_file(template),
-                Compression::Zstd => lines_from_zstd_file(template),
-                Compression::None => unreachable!("compressed stream expected"),
-            };
-            assert_eq!(output, expected);
-        }
+        drop(tx);
+        sink.await.unwrap();
     }
 }
