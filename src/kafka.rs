@@ -165,6 +165,7 @@ impl KafkaAuthConfig {
         client: &ClientConfig,
     ) -> crate::Result<()> {
         let tls_in_use = client.get("security.protocol").is_some_and(|protocol| {
+            let protocol = protocol.trim();
             protocol.eq_ignore_ascii_case("ssl") || protocol.eq_ignore_ascii_case("sasl_ssl")
         });
         if !tls_in_use {
