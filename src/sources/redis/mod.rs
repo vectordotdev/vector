@@ -68,7 +68,8 @@ pub enum DataTypeConfig {
     /// it uses `log_schema.timestamp_key`, including metadata paths such as
     /// `%event_time`. Disabling that key omits the timestamp. Event paths that
     /// start with `id`, `duration_us` or `command` would overwrite slow log fields
-    /// and are rejected.
+    /// and are rejected. Metadata paths must start with a named field other
+    /// than `vector`. Vector uses `%vector` to identify its log namespace.
     /// Arguments, keys and client details are discarded. The `key`, `redis_key`,
     /// `framing` and `decoding` options do not apply.
     Slowlog,
