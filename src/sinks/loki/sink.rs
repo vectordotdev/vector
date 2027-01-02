@@ -395,7 +395,13 @@ impl EventEncoder {
 
         self.transformer.transform(&mut event);
         let mut bytes = BytesMut::new();
-        self.encoder.encode(event, &mut bytes).ok();
+        if self.encoder.encode(event, &mut bytes).is_err() {
+            // The serializer already emitted an `EncoderSerializeError`. The
+            // event can never be encoded, so reject it instead of sending an
+            // empty line and reporting it as delivered.
+            finalizers.update_status(EventStatus::Rejected);
+            return None;
+        }
 
         // If no labels are provided we set our own default
         // `{agent="vector"}` label. This can happen if the only
@@ -641,8 +647,9 @@ mod tests {
 
     use futures::stream::StreamExt;
     use vector_lib::{
-        codecs::{JsonSerializerConfig, Transformer},
-        event::{Event, LogEvent, ObjectMap, Value},
+        codecs::{JsonSerializerConfig, Transformer, encoding::AvroSerializerConfig},
+        event::{BatchNotifier, BatchStatus, Event, LogEvent, ObjectMap, Value},
+        finalization::AddBatchNotifier,
         lookup::PathPrefix,
     };
 
@@ -734,6 +741,48 @@ mod tests {
             record.labels[0],
             ("agent".to_string(), "vector".to_string())
         );
+    }
+
+    #[test]
+    fn encoder_encode_failure_rejects_event() {
+        // Avro schema with a required `message` field; the event below does
+        // not have one, so encoding must fail. The event must not be turned
+        // into an (empty) Loki record, and its finalizer must report
+        // `Rejected`, not `Delivered`.
+        let schema = r#"{
+            "type": "record",
+            "name": "log",
+            "fields": [{ "name": "message", "type": "string" }]
+        }"#;
+        let mut encoder = EventEncoder {
+            key_partitioner: KeyPartitioner::new(None),
+            transformer: Transformer::default(),
+            encoder: Encoder::<()>::new(
+                AvroSerializerConfig::new(schema.to_string())
+                    .build()
+                    .unwrap()
+                    .into(),
+            ),
+            labels: HashMap::default(),
+            structured_metadata: HashMap::default(),
+            remove_label_fields: false,
+            remove_structured_metadata_fields: false,
+            remove_timestamp: false,
+            expanded_key_case: ExpandedKeyCase::Lowercase,
+        };
+
+        let (batch, mut receiver) = BatchNotifier::new_with_receiver();
+        let mut log = LogEvent::default();
+        log.insert(event_path!("foo"), "bar");
+        let mut event = Event::Log(log);
+        event.add_batch_notifier(batch);
+
+        let record = encoder.encode_event(event);
+        assert!(
+            record.is_none(),
+            "an event that fails to encode must not produce a Loki record"
+        );
+        assert_eq!(receiver.try_recv(), Ok(BatchStatus::Rejected));
     }
 
     #[test]
