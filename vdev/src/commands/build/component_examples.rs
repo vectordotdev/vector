@@ -3,6 +3,7 @@ use std::{
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
 use anyhow::{Context, Result, anyhow};
@@ -364,13 +365,34 @@ where
                 .and_then(Value::as_array)
                 .is_some_and(|group| !group.is_empty());
             (!in_group || selected.contains(key.as_str()))
-                && (filter(param) || selected.contains(key.as_str()))
+                && (filter(param)
+                    || selected.contains(key.as_str())
+                    || required_by_default(param, params))
                 && matches_relevant_when(param, &discriminators)
         })
         .filter_map(|(key, param)| {
             get_example_value(param, &deep_filter).map(|value| (key.clone(), value))
         })
         .collect()
+}
+
+fn required_by_default(param: &Value, params: &Map<String, Value>) -> bool {
+    static CONDITION: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"^([a-zA-Z_][a-zA-Z0-9_]*) != "([a-zA-Z0-9_-]+)"$"#).unwrap()
+    });
+
+    let Some(captures) = param
+        .get("required_when")
+        .and_then(Value::as_str)
+        .and_then(|condition| CONDITION.captures(condition))
+    else {
+        return false;
+    };
+    params
+        .get(&captures[1])
+        .and_then(|field| field.pointer("/type/string/default"))
+        .and_then(Value::as_str)
+        .is_some_and(|default| default != &captures[2])
 }
 
 fn matches_relevant_when(
@@ -739,6 +761,33 @@ fn object_mut<'a>(value: &'a mut Value, description: &str) -> Result<&'a mut Map
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn minimal_example_respects_required_when_with_string_default() {
+        let mut params = serde_json::json!({
+            "data_type": {"type": {"string": {"default": "list"}}},
+            "key": {
+                "required_when": "data_type != \"slowlog\"",
+                "type": {"string": {"examples": ["vector"]}}
+            }
+        });
+        let minimal = |params: &Value| {
+            make_example_params(
+                params.as_object().unwrap(),
+                selected_for_minimal,
+                selected_for_minimal,
+            )
+        };
+
+        assert_eq!(minimal(&params)["key"], "vector");
+        params["data_type"]["type"]["string"]["default"] = "slowlog".into();
+        assert!(!minimal(&params).contains_key("key"));
+        params["data_type"]["type"]["string"] = serde_json::json!({"examples": ["list"]});
+        assert!(!minimal(&params).contains_key("key"));
+        params["data_type"]["type"]["string"]["default"] = "list".into();
+        params["key"]["required_when"] = "data_type != \"slowlog\" and enabled".into();
+        assert!(!minimal(&params).contains_key("key"));
+    }
 
     #[test]
     fn docs_embed_formatted_yaml_examples() {

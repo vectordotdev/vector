@@ -219,7 +219,10 @@ pub(super) fn check_values(config: &ConfigBuilder) -> Result<(), Vec<String>> {
 pub(super) fn check_outputs(config: &ConfigBuilder) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
     for (key, source) in &config.sources {
-        if let Err(errs) = source.inner.validate_structure() {
+        if let Err(errs) = source
+            .inner
+            .validate_with_schema(config.schema.log_namespace(), &config.global.log_schema)
+        {
             errors.extend(errs.into_iter().map(|msg| format!("Source {key} {msg}")));
         }
 
