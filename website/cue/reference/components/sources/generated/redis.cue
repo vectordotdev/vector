@@ -30,6 +30,9 @@ generated: components: sources: redis: configuration: {
 					start with `id`, `duration_us` or `command` would overwrite slow log fields
 					and are rejected. Metadata paths must start with a named field other
 					than `vector`. Vector uses `%vector` to identify its log namespace.
+					The same rules apply to `log_schema.source_type_key`. Its path must not
+					overwrite the timestamp or require a different container at a shared
+					prefix. Use either absolute or end-relative indexes in a shared array.
 					Arguments, keys and client details are discarded. The `key`, `redis_key`,
 					`framing` and `decoding` options do not apply.
 					"""

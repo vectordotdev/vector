@@ -70,6 +70,9 @@ pub enum DataTypeConfig {
     /// start with `id`, `duration_us` or `command` would overwrite slow log fields
     /// and are rejected. Metadata paths must start with a named field other
     /// than `vector`. Vector uses `%vector` to identify its log namespace.
+    /// The same rules apply to `log_schema.source_type_key`. Its path must not
+    /// overwrite the timestamp or require a different container at a shared
+    /// prefix. Use either absolute or end-relative indexes in a shared array.
     /// Arguments, keys and client details are discarded. The `key`, `redis_key`,
     /// `framing` and `decoding` options do not apply.
     Slowlog,
@@ -221,8 +224,7 @@ impl SourceConfig for RedisSourceConfig {
         self.validate_structure()?;
         if matches!(self.data_type, DataTypeConfig::Slowlog) {
             let namespace = global_namespace.merge(self.log_namespace);
-            slowlog::resolve_timestamp(namespace, schema.timestamp_key_target_path())
-                .map_err(|error| vec![error])?;
+            slowlog::resolve_paths(namespace, schema).map_err(|error| vec![error])?;
         }
         Ok(())
     }
@@ -233,14 +235,14 @@ impl SourceConfig for RedisSourceConfig {
         let log_namespace = cx.log_namespace(self.log_namespace);
 
         if matches!(self.data_type, DataTypeConfig::Slowlog) {
-            let timestamp = slowlog::timestamp_path(log_namespace)?;
+            let paths = slowlog::resolve_paths(log_namespace, crate::config::log_schema())?;
             let client = redis::Client::open(self.url.as_str())
                 .map_err(|_| "Invalid Redis slow log connection configuration.")?;
             return Ok(slowlog::source(
                 client,
                 self.slowlog.unwrap_or_default(),
                 log_namespace,
-                timestamp,
+                paths,
                 cx,
             ));
         }
