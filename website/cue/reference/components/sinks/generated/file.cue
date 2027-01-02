@@ -26,6 +26,16 @@ generated: components: sinks: file: configuration: {
 		required: false
 		type: string: examples: ["/var/log/vector"]
 	}
+	batch: {
+		description: """
+			Controls how events are batched per file before they are written.
+
+			The events of a batch are written, and acknowledged, together. With compression,
+			each batch is one gzip member or zstd frame, so larger batches compress better.
+			"""
+		required: false
+		type:     _schemaDefinitions["vector::sinks::util::batch::BatchConfig<vector::sinks::util::batch::RealtimeSizeBasedDefaultBatchSettings>"]
+	}
 	compression: {
 		description: "Compression configuration."
 		required:    false

@@ -122,6 +122,7 @@ mod sink {
         pub path: &'a std::path::Path,
         pub base_dir: &'a std::path::Path,
         pub error: ConfineError,
+        pub dropped_events: usize,
     }
 
     impl InternalEvent for FilePathOutsideBaseDirError<'_> {
@@ -141,7 +142,7 @@ mod sink {
             )
             .increment(1);
             emit(ComponentEventsDropped::<INTENTIONAL> {
-                count: 1,
+                count: self.dropped_events,
                 reason: "Rendered path outside base_dir.",
             });
         }
