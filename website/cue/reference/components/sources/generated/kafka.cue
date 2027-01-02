@@ -231,8 +231,14 @@ generated: components: sources: kafka: configuration: {
 		type:        _schemaDefinitions["core::option::Option<vector::kafka::KafkaSaslConfig>"]
 	}
 	session_timeout_ms: {
-		description: "The Kafka session timeout."
-		required:    false
+		description: """
+			The Kafka session timeout.
+
+			This is not sent to Kafka if `group.protocol` is set to `consumer` in
+			`librdkafka_options`, because the broker controls the session timeout in that
+			protocol. It still limits `drain_timeout_ms` and sets its default.
+			"""
+		required: false
 		type: uint: {
 			default:  10000
 			examples: [5000, 10000]
