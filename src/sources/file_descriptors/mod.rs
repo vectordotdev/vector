@@ -28,6 +28,8 @@ use crate::{
     shutdown::ShutdownSignal,
 };
 
+const HOST: &str = "host";
+
 pub trait FileDescriptorConfig: NamedComponent {
     fn host_key(&self) -> Option<OptionalValuePath>;
     fn framing(&self) -> Option<FramingConfig>;
@@ -160,7 +162,7 @@ async fn process_stream(
                                         source_type,
                                         log,
                                         host_key.as_ref().map(LegacyKey::InsertIfEmpty),
-                                        path!("host"),
+                                        path!(HOST),
                                         hostname.clone()
                                     );
                                 }
@@ -214,9 +216,9 @@ pub(super) fn outputs(
                 .cloned()
                 .map_or(log_schema().host_key().cloned(), |key| key.path)
                 .map(LegacyKey::Overwrite),
-            &owned_value_path!("host"),
+            &owned_value_path!(HOST),
             Kind::bytes(),
-            Some("host"),
+            Some(HOST),
         )
         .with_standard_vector_source_metadata();
 
