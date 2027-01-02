@@ -1,10 +1,16 @@
 //! Functionality supporting both the `[crate::sources::amqp]` source and `[crate::sinks::amqp]` sink.
 
-use crate::tls::TlsConfig;
+use crate::tls::{TlsConfig, TlsVersion};
 use lapin::tcp::{OwnedIdentity, OwnedTLSConfig};
 use std::error::Error;
 use tracing::warn;
 use vector_lib::configurable::configurable_component;
+
+// native-tls uses Security.framework on macOS, which stops at TLS 1.2.
+#[cfg(target_os = "macos")]
+const LAPIN_TLS_RANGE: (TlsVersion, TlsVersion) = (TlsVersion::Tls12, TlsVersion::Tls12);
+#[cfg(not(target_os = "macos"))]
+const LAPIN_TLS_RANGE: (TlsVersion, TlsVersion) = vector_lib::tls::TLS12_TO_TLS13;
 
 /// AMQP connection options.
 #[configurable_component]
@@ -62,6 +68,17 @@ pub(crate) async fn await_connection(connection: &AmqpConfig) {
 }
 
 impl AmqpConfig {
+    // native-tls pins a fixed range (`set_min/max_proto_version`), overriding host policy.
+    pub(crate) fn enforce_protocol_version_bounds(&self) -> vector_lib::tls::Result<()> {
+        let tls = self.tls.as_ref();
+        vector_lib::tls::enforce_protocol_version_bounds(
+            tls.and_then(|tls| tls.min_version),
+            tls.and_then(|tls| tls.max_version),
+            "lapin",
+            LAPIN_TLS_RANGE,
+        )
+    }
+
     pub(crate) async fn connect(
         &self,
     ) -> Result<(lapin::Connection, lapin::Channel), Box<dyn std::error::Error + Send + Sync>> {
