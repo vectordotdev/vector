@@ -52,9 +52,9 @@ export PREP_BRANCH=prepare-v-0-"${CURRENT_MINOR_VERSION}"-"${NEW_PATCH_VERSION}"
   - [ ] `git push origin "${NEW_VERSION}"`
 - [ ] Wait for release workflow to complete
   - Discoverable via [https://github.com/timberio/vector/actions/workflows/release.yml](https://github.com/timberio/vector/actions/workflows/release.yml)
-- [ ] Release Linux packages. See [`vector-release` usage](https://github.com/DataDog/vector-release#usage).
-  - Note: the pipeline inputs are the version number `"${CURRENT_VERSION}"` and a personal GitHub token.
-  - [ ] Manually trigger the `trigger-package-release-pipeline-prod-stable` job.
+- [ ] Confirm that the [Package Repositories workflow](https://github.com/vectordotdev/vector/actions/workflows/package-repositories.yml) finished successfully for this tag.
+  - Have another Vector team member approve the protected publishing and signing jobs.
+  - If the workflow did not start, dispatch it on `master` with the successful Release Suite run ID and release tag.
 - [ ] Push the release branch to update the remote (This should close the preparation branch PR).
   - `git checkout "${RELEASE_BRANCH}" && git push`
 - [ ] Review and squash-merge the Helm release PR, then wait for the chart release.

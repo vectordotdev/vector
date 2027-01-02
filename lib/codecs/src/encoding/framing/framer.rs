@@ -24,7 +24,7 @@ pub enum FramingConfig {
 
     /// Event data is prefixed with its length in bytes.
     ///
-    /// The prefix is a 32-bit unsigned integer, little endian.
+    /// The prefix is a 32-bit unsigned integer, big endian.
     LengthDelimited(LengthDelimitedEncoderConfig),
 
     /// Event data is delimited by a newline (LF) character.

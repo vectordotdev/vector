@@ -10,7 +10,7 @@ use std::{borrow::Cow, convert::TryFrom, fmt, hash::Hash, path::PathBuf, sync::L
 
 use bytes::Bytes;
 use chrono::{
-    FixedOffset, Utc,
+    DateTime, FixedOffset, Utc,
     format::{Item, strftime::StrftimeItems},
 };
 use derive_more::Display;

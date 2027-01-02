@@ -22,8 +22,8 @@ use super::util::decompression::{CappedDecoder, max_decompressed_size_bytes};
 use super::util::net::{SocketListenAddr, TcpSource, TcpSourceAck, TcpSourceAcker};
 use crate::{
     config::{
-        DataType, GenerateConfig, Resource, SourceAcknowledgementsConfig, SourceConfig,
-        SourceContext, SourceOutput, UnixOnly, log_schema,
+        DataType, GenerateConfig, Resource, SourceConfig, SourceContext, SourceOutput, UnixOnly,
+        log_schema,
     },
     event::{Event, LogEvent},
     internal_events::{FluentMessageDecodeError, FluentMessageReceived},
@@ -283,9 +283,6 @@ pub struct FluentTcpConfig {
     tls_handshake_timeout_secs: Option<NonZeroU64>,
 
     tls: Option<TlsSourceConfig>,
-
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
 }
 
 impl FluentTcpConfig {
@@ -313,8 +310,8 @@ impl FluentTcpConfig {
             self.receive_buffer_bytes,
             None,
             self.tls_handshake_timeout_secs,
+            cx.acknowledgements,
             cx,
-            self.acknowledgements,
             self.connection_limit,
             self.permit_origin.clone().map(Into::into),
             FluentConfig::NAME,
@@ -374,7 +371,6 @@ impl GenerateConfig for FluentConfig {
                 tls: None,
                 receive_buffer_bytes: None,
                 tls_handshake_timeout_secs: None,
-                acknowledgements: SourceAcknowledgementsConfig::default(),
                 connection_limit: Some(2),
             }),
             log_namespace: None,
@@ -1276,12 +1272,14 @@ mod tests {
                 permit_origin: None,
                 receive_buffer_bytes: None,
                 tls_handshake_timeout_secs: None,
-                acknowledgements: true.into(),
                 connection_limit: None,
             }),
             log_namespace: None,
         }
-        .build(SourceContext::new_test(sender, None))
+        .build(SourceContext {
+            acknowledgements: true,
+            ..SourceContext::new_test(sender, None)
+        })
         .await
         .unwrap();
         tokio::spawn(source);
@@ -1350,7 +1348,6 @@ mod tests {
                 permit_origin: None,
                 receive_buffer_bytes: None,
                 tls_handshake_timeout_secs: None,
-                acknowledgements: false.into(),
                 connection_limit: None,
             }),
             log_namespace: Some(true),
@@ -1409,7 +1406,6 @@ mod tests {
                 permit_origin: None,
                 receive_buffer_bytes: None,
                 tls_handshake_timeout_secs: None,
-                acknowledgements: false.into(),
                 connection_limit: None,
             }),
             log_namespace: None,
@@ -1642,7 +1638,6 @@ mod integration_tests {
                     permit_origin: None,
                     receive_buffer_bytes: None,
                     tls_handshake_timeout_secs: None,
-                    acknowledgements: false.into(),
                     connection_limit: None,
                 }),
                 log_namespace: None,

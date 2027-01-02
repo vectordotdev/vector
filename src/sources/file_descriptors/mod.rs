@@ -28,11 +28,6 @@ use crate::{
     shutdown::ShutdownSignal,
 };
 
-#[cfg(all(unix, feature = "sources-file_descriptor"))]
-pub mod file_descriptor;
-#[cfg(feature = "sources-stdin")]
-pub mod stdin;
-
 pub trait FileDescriptorConfig: NamedComponent {
     fn host_key(&self) -> Option<OptionalValuePath>;
     fn framing(&self) -> Option<FramingConfig>;
@@ -205,7 +200,7 @@ async fn process_stream(
 
 /// Builds the `vector_lib::config::Outputs` for stdin and
 /// `file_descriptor` sources.
-fn outputs(
+pub(super) fn outputs(
     log_namespace: LogNamespace,
     host_key: Option<&OptionalValuePath>,
     decoding: &DeserializerConfig,

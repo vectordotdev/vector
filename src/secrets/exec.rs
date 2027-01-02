@@ -26,7 +26,6 @@ pub enum ExecVersion {
         /// The configuration to pass to the secrets executable. This is the `config` field in the
         /// backend request. Refer to the documentation of your `backend_type `to see which options
         /// are required to be set.
-        #[configurable(metadata(docs::required = true))]
         backend_config: Value,
     },
 }
@@ -235,8 +234,11 @@ mod tests {
     fn make_test_backend(protocol: ExecVersion) -> ExecBackend {
         let command_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/behavior/secrets/mock_secrets_exec.py");
+        // macOS and many Linux distributions only ship `python3`, while the
+        // Windows CI runners only provide `python`.
+        let python = if cfg!(windows) { "python" } else { "python3" };
         ExecBackend {
-            command: ["python", command_path.to_str().unwrap()]
+            command: [python, command_path.to_str().unwrap()]
                 .map(String::from)
                 .to_vec(),
             timeout: 5,

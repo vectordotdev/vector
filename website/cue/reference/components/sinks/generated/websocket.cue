@@ -10,7 +10,7 @@ generated: components: sinks: websocket: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
 	}
 	auth: {
 		description: "HTTP Authentication."
@@ -25,6 +25,15 @@ generated: components: sinks: websocket: configuration: {
 			"""
 		required: true
 		type:     _schemaDefinitions["codecs::encoding::config::EncodingConfig"]
+	}
+	headers: {
+		description: """
+			Headers to apply to the connection request.
+
+			One or more values for the same header can be provided.
+			"""
+		required: false
+		type:     _schemaDefinitions["derived::46bb095c824810f857f5c4c8"]
 	}
 	ping_interval: {
 		description: """

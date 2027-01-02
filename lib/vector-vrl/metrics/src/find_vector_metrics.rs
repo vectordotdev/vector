@@ -106,7 +106,7 @@ impl Function for FindVectorMetrics {
         let tags = arguments.optional_object("tags")?.unwrap_or_default();
         validate_tags(state, &tags)?;
 
-        Ok(FindVectorMetricsFn { metrics, key, tags }.as_expr())
+        Ok(FindVectorMetricsFn { metrics, key, tags }.into())
     }
 }
 

@@ -185,7 +185,7 @@ impl Function for ParseDnstap {
             value,
             lowercase_hostnames,
         }
-        .as_expr())
+        .into())
     }
 }
 

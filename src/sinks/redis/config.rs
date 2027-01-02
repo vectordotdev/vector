@@ -45,6 +45,11 @@ pub(super) enum DataTypeConfig {
     ///
     /// Redis channels function in a pub/sub fashion, allowing many-to-many broadcasting and receiving.
     Channel,
+
+    /// The Redis `string` type.
+    ///
+    /// This resembles a sequence of bytes.
+    String,
 }
 
 /// List-specific options.
@@ -164,7 +169,7 @@ pub(super) struct RedisSinkConfig {
 
     #[serde(
         default,
-        deserialize_with = "crate::serde::bool_or_struct",
+        deserialize_with = "crate::serde::object_only",
         skip_serializing_if = "crate::serde::is_default"
     )]
     pub(super) acknowledgements: AcknowledgementsConfig,

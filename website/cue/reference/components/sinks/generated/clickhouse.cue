@@ -10,7 +10,7 @@ generated: components: sinks: clickhouse: configuration: {
 			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
 			"""
 		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::AcknowledgementsConfig"]
+		type:     _schemaDefinitions["vector_core::config::AcknowledgementsConfig"]
 	}
 	auth: {
 		description: """
@@ -51,15 +51,8 @@ generated: components: sinks: clickhouse: configuration: {
 				type: bool: default: false
 			}
 			codec: {
-				description: """
-					Encodes events in [Apache Arrow][apache_arrow] IPC streaming format.
-
-					This is the streaming variant of the Arrow IPC format, which writes
-					a continuous stream of record batches.
-
-					[apache_arrow]: https://arrow.apache.org/
-					"""
-				required: true
+				description: "The codec to use for batch encoding events."
+				required:    true
 				type: string: enum: arrow_stream: """
 					Encodes events in [Apache Arrow][apache_arrow] IPC streaming format.
 
@@ -126,7 +119,7 @@ generated: components: sinks: clickhouse: configuration: {
 		required:    false
 		type: string: {
 			examples: ["mydatabase"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	date_time_best_effort: {
@@ -255,7 +248,7 @@ generated: components: sinks: clickhouse: configuration: {
 		required:    true
 		type: string: {
 			examples: ["mytable"]
-			syntax: "template"
+			syntax:   "template"
 		}
 	}
 	tls: {

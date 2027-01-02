@@ -17,10 +17,10 @@ components: sinks: datadog_logs: {
 				timeout_secs: 5.0
 			}
 			compression: {
-				enabled: true
-				default: "gzip"
+				enabled:    true
+				default:    "gzip"
 				algorithms: ["none", "gzip"]
-				levels: ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+				levels:     ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 			}
 			encoding: {
 				enabled: true
@@ -49,7 +49,7 @@ components: sinks: datadog_logs: {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "required"
+						ssl:       "required"
 					}
 				}
 			}

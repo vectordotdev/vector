@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use vector_lib::{
     EstimatedJsonEncodedSizeOf,
     event::{DatadogMetricOriginMetadata, EventMetadata},
-    internal_event::{CountByteSize, InternalEventHandle as _, Registered},
+    internal_event::{CountByteSize, InternalEventHandle as _, Registered, emit},
     metrics::AgentDDSketch,
 };
 use warp::{Filter, filters::BoxedFilter, path, path::FullPath, reply::Response};
@@ -25,7 +25,7 @@ use crate::{
         Event, MetricKind, MetricTags,
         metric::{Metric, MetricValue},
     },
-    internal_events::EventsReceived,
+    internal_events::{DatadogAgentUnsupportedMetricTypeError, EventsReceived},
     schema,
     sources::util::{extract_tag_key_and_value, http::capped_body},
 };
@@ -530,7 +530,11 @@ fn decode_ddseries(
                     })
                     .collect::<Vec<_>>(),
                 Ok(metric_payload::MetricType::Unspecified) | Err(_) => {
-                    warn!("Unspecified metric type ({}).", serie.r#type);
+                    emit(DatadogAgentUnsupportedMetricTypeError {
+                        metric_name: &serie.metric,
+                        metric_type: serie.r#type,
+                        point_count: serie.points.len(),
+                    });
                     Vec::new()
                 }
             }

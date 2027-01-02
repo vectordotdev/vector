@@ -4,11 +4,11 @@ components: sinks: elasticsearch: {
 	title: "Elasticsearch"
 
 	classes: {
-		delivery:      "at_least_once"
-		development:   "stable"
-		egress_method: "batch"
+		delivery:          "at_least_once"
+		development:       "stable"
+		egress_method:     "batch"
 		service_providers: ["AWS", "Azure", "Elastic", "GCP"]
-		stateful: false
+		stateful:          false
 	}
 
 	features: {
@@ -22,10 +22,10 @@ components: sinks: elasticsearch: {
 				timeout_secs: 1.0
 			}
 			compression: {
-				enabled: true
-				default: "none"
+				enabled:    true
+				default:    "none"
 				algorithms: ["none", "gzip"]
-				levels: ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+				levels:     ["none", "fast", "default", "best", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 			}
 			encoding: {
 				enabled: true
@@ -54,7 +54,7 @@ components: sinks: elasticsearch: {
 						}
 						direction: "outgoing"
 						protocols: ["http"]
-						ssl: "optional"
+						ssl:       "optional"
 					}
 				}
 			}
@@ -89,7 +89,7 @@ components: sinks: elasticsearch: {
 	how_it_works: {
 		conflicts: {
 			title: "Conflicts"
-			body:  """
+			body: """
 				Vector [batches](#buffers-and-batches) data and flushes it to Elasticsearch's
 				[`_bulk` API endpoint](\(urls.elasticsearch_bulk)). By default, all events are
 				inserted via the `index` action, which replaces documents if an existing
@@ -103,7 +103,7 @@ components: sinks: elasticsearch: {
 
 		data_streams: {
 			title: "Data streams"
-			body:  """
+			body: """
 				By default, Vector uses the `index` action with Elasticsearch's Bulk API.
 				To use [Data streams](\(urls.elasticsearch_data_streams)), set the `mode` to
 				`data_stream`. Use the combination of `data_stream.type`, `data_stream.dataset` and
@@ -123,12 +123,15 @@ components: sinks: elasticsearch: {
 				until it is healthy again. This is managed by a circuit breaker that monitors responses and triggers after a sufficient
 				streak of failures. Once triggered it will enter exponential backoff loop and pass a single request in each iteration
 				to test the endpoint. Once a successful response is received, the circuit breaker will reset.
+
+				With a single endpoint there is nothing to fail over to. Unless `distribution` is set, the backoff is then at most
+				`request.retry_max_duration_secs` instead of an hour.
 				"""
 		}
 
 		partial_failures: {
 			title: "Partial Failures"
-			body:  """
+			body: """
 				By default, Elasticsearch allows partial bulk ingestion failures. This is typically
 				due to Elasticsearch index mapping errors, where data keys aren't consistently
 				typed. To change this behavior, refer to the Elasticsearch [`ignore_malformed`

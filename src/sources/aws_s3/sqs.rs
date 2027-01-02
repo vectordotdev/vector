@@ -44,10 +44,10 @@ use vector_lib::{
 use super::{BUCKET, METADATA, OBJECT, REGION, TIMESTAMP};
 use crate::{
     SourceSender,
-    aws::AwsTimeout,
+    aws::{AwsAuthentication, AwsTimeout},
     codecs::Decoder,
     common::backoff::ExponentialBackoff,
-    config::{SourceAcknowledgementsConfig, SourceContext},
+    config::SourceContext,
     event::{BatchNotifier, BatchStatus, EstimatedJsonEncodedSizeOf, Event, LogEvent},
     internal_events::{
         EventsReceived, S3ObjectProcessingFailed, S3ObjectProcessingSucceeded,
@@ -106,15 +106,30 @@ pub(super) struct Config {
     #[configurable(validation(format = "uri"))]
     pub(super) queue_url: String,
 
+    /// Custom endpoint for SQS API requests. Defaults to the top-level `endpoint` if set.
+    #[configurable(metadata(docs::examples = "http://localhost:9324"))]
+    #[configurable(validation(format = "uri"))]
+    pub(super) endpoint: Option<String>,
+
     /// How long to wait while polling the queue for new messages, in seconds.
     ///
     /// Generally, this should not be changed unless instructed to do so, as if messages are available,
     /// they are always consumed, regardless of the value of `poll_secs`.
+    ///
+    /// Maps to the SQS `ReceiveMessage` `WaitTimeSeconds` parameter, which is
+    /// [capped at 20 seconds by AWS][aws_docs]. Values above 20 are rejected by AWS and result in
+    /// silent ingestion failure, so this field is constrained to the same range.
+    ///
+    /// [aws_docs]: https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_ReceiveMessage.html
     // NOTE: We restrict this to u32 for safe conversion to i32 later.
     // NOTE: This value isn't used as a `Duration` downstream, so we don't bother using `serde_with`
-    #[serde(default = "default_poll_secs")]
+    #[serde(
+        default = "default_poll_secs",
+        deserialize_with = "crate::common::sqs::deserialize_poll_secs"
+    )]
     #[derivative(Default(value = "default_poll_secs()"))]
     #[configurable(metadata(docs::type_unit = "seconds"))]
+    #[configurable(validation(range(max = 20)))]
     pub(super) poll_secs: u32,
 
     /// The visibility timeout to use for messages, in seconds.
@@ -182,8 +197,22 @@ pub(super) struct Config {
     #[serde(flatten)]
     pub(super) timeout: Option<AwsTimeout>,
 
+    /// Authentication configuration for SQS.
+    ///
+    /// If not specified, the main `auth` configuration will be used.
+    ///
+    /// This allows SQS to use different credentials than S3, enabling cross-account scenarios
+    /// where the S3 bucket and SQS queue are accessible via different AWS accounts.
+    pub(super) auth: Option<AwsAuthentication>,
+
     /// Configuration for deferring events to another queue based on their age.
     pub(super) deferred: Option<DeferredConfig>,
+}
+
+impl Config {
+    pub(super) fn endpoint_or(&self, fallback: Option<String>) -> Option<String> {
+        self.endpoint.clone().or(fallback)
+    }
 }
 
 pub(super) struct S3Options {
@@ -382,10 +411,9 @@ impl Ingestor {
     pub(super) async fn run(
         self,
         cx: SourceContext,
-        acknowledgements: SourceAcknowledgementsConfig,
         log_namespace: LogNamespace,
     ) -> Result<(), ()> {
-        let acknowledgements = cx.do_acknowledgements(acknowledgements);
+        let acknowledgements = cx.acknowledgements;
         let state = Arc::new(self.state);
         let mut handles = Vec::new();
         for _ in 0..state.client_concurrency {
@@ -1376,6 +1404,20 @@ fn test_s3_sns_testevent() {
 }
 
 #[test]
+fn sqs_endpoint_override() {
+    let config: Config = serde_yaml::from_str(indoc::indoc! {r#"
+        queue_url: "http://localhost:9324/queue/test"
+        endpoint: "http://localhost:9324"
+    "#})
+    .unwrap();
+    let shared = Some("http://localhost:9000".to_owned());
+    assert_eq!(
+        config.endpoint_or(shared).as_deref(),
+        Some("http://localhost:9324")
+    );
+}
+
+#[test]
 fn parse_sqs_config() {
     let config: Config = serde_yaml::from_str(
         r#"queue_url: "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
@@ -1387,6 +1429,9 @@ fn parse_sqs_config() {
         "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
     );
     assert!(config.deferred.is_none());
+    assert_eq!(config.endpoint_or(None), None);
+    let shared = Some("http://localhost:9000".to_owned());
+    assert_eq!(config.endpoint_or(shared.clone()), shared);
 
     let config: Config = serde_yaml::from_str(indoc::indoc! {r#"
         queue_url: "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
@@ -1421,4 +1466,131 @@ fn parse_sqs_config() {
           queue_url: "https://sqs.us-east-1.amazonaws.com/123456789012/MyDeferredQueue"
     "#});
     assert!(test.is_err());
+}
+
+#[test]
+fn parse_sqs_config_with_custom_auth() {
+    let config: Config = toml::from_str(
+        r#"
+            queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+            [auth]
+            access_key_id = "AKIAIOSFODNN7EXAMPLE"
+            secret_access_key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        config.queue_url,
+        "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+    );
+    assert!(config.auth.is_some());
+
+    // Verify the auth was parsed correctly
+    match config.auth.unwrap() {
+        AwsAuthentication::AccessKey {
+            access_key_id,
+            secret_access_key,
+            ..
+        } => {
+            assert_eq!(access_key_id.inner(), "AKIAIOSFODNN7EXAMPLE");
+            assert_eq!(
+                secret_access_key.inner(),
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+            );
+        }
+        _ => panic!("Expected AccessKey auth variant"),
+    }
+}
+
+#[test]
+fn parse_sqs_config_with_assume_role() {
+    let config: Config = toml::from_str(
+        r#"
+            queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+            [auth]
+            assume_role = "arn:aws:iam::123456789012:role/SQSRole"
+            external_id = "external123"
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        config.queue_url,
+        "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+    );
+    assert!(config.auth.is_some());
+
+    // Verify role assumption was parsed correctly
+    match config.auth.unwrap() {
+        AwsAuthentication::Role {
+            assume_role,
+            external_id,
+            ..
+        } => {
+            assert_eq!(assume_role, "arn:aws:iam::123456789012:role/SQSRole");
+            assert_eq!(external_id, Some("external123".to_string()));
+        }
+        _ => panic!("Expected Role auth variant"),
+    }
+}
+
+#[test]
+fn parse_sqs_config_without_auth_uses_default() {
+    let config: Config = toml::from_str(
+        r#"
+            queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        config.queue_url,
+        "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+    );
+    // Auth should be None, allowing fallback to main auth
+    assert!(config.auth.is_none());
+}
+
+#[test]
+fn parse_poll_secs() {
+    let config: Config = toml::from_str(
+        r#"
+            queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+        "#,
+    )
+    .unwrap();
+    assert_eq!(config.poll_secs, 15);
+
+    let config: Config = toml::from_str(
+        r#"
+            queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+            poll_secs = 0
+        "#,
+    )
+    .unwrap();
+    assert_eq!(config.poll_secs, 0);
+
+    let config: Config = toml::from_str(
+        r#"
+            queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+            poll_secs = 20
+        "#,
+    )
+    .unwrap();
+    assert_eq!(config.poll_secs, 20);
+
+    let err = toml::from_str::<Config>(
+        r#"
+            queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+            poll_secs = 21
+        "#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("an integer between 0 and 20"));
+
+    let err = toml::from_str::<Config>(
+        r#"
+            queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/MyQueue"
+            poll_secs = -1
+        "#,
+    );
+    assert!(err.is_err());
 }

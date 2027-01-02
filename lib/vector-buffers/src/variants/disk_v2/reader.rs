@@ -434,6 +434,7 @@ where
     data_file_record_count: u64,
     data_file_marked_record_count: u64,
     ready_to_read: bool,
+    input_exhausted: bool,
     record_acks: OrderedAcknowledgements<u64, u64>,
     data_file_acks: OrderedAcknowledgements<u64, ()>,
     finalizer: OrderedFinalizer<u64>,
@@ -461,6 +462,7 @@ where
             data_file_record_count: 0,
             data_file_marked_record_count: 0,
             ready_to_read: false,
+            input_exhausted: false,
             record_acks: OrderedAcknowledgements::from_acked(next_expected_record_id),
             data_file_acks: OrderedAcknowledgements::from_acked(0),
             finalizer,
@@ -471,7 +473,23 @@ where
     pub(super) fn ledger(&self) -> &Ledger<FS> {
         self.ledger.as_ref()
     }
+}
 
+impl<T, FS> Drop for BufferReader<T, FS>
+where
+    FS: Filesystem,
+{
+    fn drop(&mut self) {
+        self.ledger.mark_reader_closed();
+    }
+}
+
+impl<T, FS> BufferReader<T, FS>
+where
+    T: Bufferable,
+    FS: Filesystem,
+    FS::File: Unpin,
+{
     fn reset(&mut self) {
         debug_assert!(
             self.pending_read_token.is_none(),
@@ -480,6 +498,12 @@ where
         self.reader = None;
         self.bytes_read = 0;
         self.data_file_start_record_id = None;
+    }
+
+    /// Returns whether the writer has published the record, which adds its events and bytes to the
+    /// ledger before any reader is notified of it.
+    fn writer_published(&self, token: &ReadToken) -> bool {
+        token.record_id() < self.ledger.state().get_next_writer_record_id()
     }
 
     fn track_read(&mut self, record_id: u64, record_bytes: u64, event_count: NonZeroU64) {
@@ -617,8 +641,8 @@ where
 
         // Drive record acknowledgement first.
         //
-        // We only do this if we actually consume any acknowledgements, and immediately update the
-        // buffer and ledger to more quickly get those metrics into good shape.  We defer notifying
+        // We immediately update the buffer and ledger to more quickly get those metrics into good
+        // shape.  We defer notifying
         // writers until after, though, in case we also complete any data files, so that we can
         // coalesce the notifications together at the very end of the method.
         let mut had_eligible_records = false;
@@ -630,62 +654,65 @@ where
         let consumed_acks = self.ledger.consume_pending_acks();
         if consumed_acks > 0 {
             self.record_acks.add_acknowledgements(consumed_acks);
+        }
 
-            while let Some(EligibleMarker { len, data, .. }) =
-                self.record_acks.get_next_eligible_marker()
-            {
-                had_eligible_records = true;
+        // A gap marker for a dropped record is eligible without any acknowledgement, so this
+        // runs even when no acknowledgements arrived. Otherwise a gap right behind the last
+        // returned record would hold back the checkpoint until a later acknowledgement.
+        while let Some(EligibleMarker { len, data, .. }) =
+            self.record_acks.get_next_eligible_marker()
+        {
+            had_eligible_records = true;
 
-                match len {
-                    // Any marker with an assumed length implies a gap marker, which gets added
-                    // automatically and represents a portion of the record ID range that was
-                    // expected but missing. This is a long way of saying: we're missing records.
-                    //
-                    // We tally this up so that we can emit a single log event/set of metrics, as
-                    // there may be many gap markers and emitting for each of them could be very noisy.
-                    EligibleMarkerLength::Assumed(count) => {
-                        events_skipped = events_skipped
-                            .checked_add(count)
-                            .expect("skipping more than 2^64 events at a time is obviously a bug");
-                    }
-                    // We got a valid marker representing a known number of events.
-                    EligibleMarkerLength::Known(len) => {
-                        // We specifically pass the size of the record, in bytes, as the marker data.
-                        let record_bytes = data.expect("record bytes should always be known");
+            match len {
+                // Any marker with an assumed length implies a gap marker, which gets added
+                // automatically and represents a portion of the record ID range that was
+                // expected but missing. This is a long way of saying: we're missing records.
+                //
+                // We tally this up so that we can emit a single log event/set of metrics, as
+                // there may be many gap markers and emitting for each of them could be very noisy.
+                EligibleMarkerLength::Assumed(count) => {
+                    events_skipped = events_skipped
+                        .checked_add(count)
+                        .expect("skipping more than 2^64 events at a time is obviously a bug");
+                }
+                // We got a valid marker representing a known number of events.
+                EligibleMarkerLength::Known(len) => {
+                    // We specifically pass the size of the record, in bytes, as the marker data.
+                    let record_bytes = data.expect("record bytes should always be known");
 
-                        records_acknowledged = records_acknowledged.checked_add(1).expect(
-                            "acknowledging more than 2^64 records at a time is obviously a bug",
-                        );
-                        events_acknowledged = events_acknowledged.checked_add(len).expect(
-                            "acknowledging more than 2^64 events at a time is obviously a bug",
-                        );
-                        bytes_acknowledged = bytes_acknowledged.checked_add(record_bytes).expect(
-                            "acknowledging more than 2^64 bytes at a time is obviously a bug",
-                        );
-                    }
+                    records_acknowledged = records_acknowledged.checked_add(1).expect(
+                        "acknowledging more than 2^64 records at a time is obviously a bug",
+                    );
+                    events_acknowledged = events_acknowledged
+                        .checked_add(len)
+                        .expect("acknowledging more than 2^64 events at a time is obviously a bug");
+                    bytes_acknowledged = bytes_acknowledged
+                        .checked_add(record_bytes)
+                        .expect("acknowledging more than 2^64 bytes at a time is obviously a bug");
                 }
             }
+        }
 
-            // We successfully processed at least one record, so update our buffer and ledger accounting.
-            if had_eligible_records {
-                self.ledger
-                    .track_reads(events_acknowledged, bytes_acknowledged);
+        // We successfully processed at least one record, so update our buffer and ledger accounting.
+        if had_eligible_records {
+            self.ledger
+                .track_reads(events_acknowledged, bytes_acknowledged);
 
-                // We need to account for skipped events, too, so that our "last reader record ID"
-                // value stays correct as we process these gap markers.
-                let last_increment_amount = events_acknowledged + events_skipped;
-                self.ledger
-                    .state()
-                    .increment_last_reader_record_id(last_increment_amount);
+            // We need to account for skipped events, too, so that our "last reader record ID"
+            // value stays correct as we process these gap markers.
+            let last_increment_amount = events_acknowledged + events_skipped;
+            self.ledger
+                .state()
+                .increment_last_reader_record_id(last_increment_amount);
 
-                self.data_file_acks
-                    .add_acknowledgements(records_acknowledged);
-            }
+            self.data_file_acks
+                .add_acknowledgements(records_acknowledged);
+        }
 
-            // If any events were skipped, do our logging/metrics for that.
-            if events_skipped > 0 {
-                self.ledger.track_dropped_events(events_skipped);
-            }
+        // If any events were skipped, do our logging/metrics for that.
+        if events_skipped > 0 {
+            self.ledger.track_dropped_events(events_skipped);
         }
 
         // If we processed any eligible records, we may now also have eligible data files.
@@ -996,8 +1023,9 @@ where
 
     /// Reads a record.
     ///
-    /// If the writer is closed and there is no more data in the buffer, `None` is returned.
+    /// If the writer is closed and all readable records have been returned, `None` is returned.
     /// Otherwise, reads the next record or waits until the next record is available.
+    /// After EOF, call [`Self::finish`] to wait for acknowledgements and persist the reader checkpoint.
     ///
     /// # Errors
     ///
@@ -1008,6 +1036,10 @@ where
     // source lines count even when the feature is off, so the allow is unconditional.
     #[allow(clippy::too_many_lines)]
     pub async fn next(&mut self) -> Result<Option<T>, ReaderError<T>> {
+        if self.input_exhausted {
+            return Ok(None);
+        }
+
         let mut force_check_pending_data_files = false;
 
         let token = loop {
@@ -1020,8 +1052,27 @@ where
             // its ID to bound a preceding corrupt frame. The underlying file cursor has already
             // advanced, but the frame itself remains in `RecordReader::aligned_buf`, so retain its
             // token and deliver it through the normal read path once initialization is complete.
+            //
+            // A record read before the writer has published it is retained the same way, until
+            // the writer publishes it.
             if let Some(token) = self.pending_read_token.take() {
-                break token;
+                // Read the closure flag before the writer's progress, so that everything the
+                // writer published before closing is seen.
+                let writer_done = self.ledger.is_writer_done();
+                if !self.ready_to_read || self.writer_published(&token) {
+                    break token;
+                }
+                self.pending_read_token = Some(token);
+
+                // A closed writer publishes nothing more in this session, so the record is read
+                // again once the buffer is reopened.
+                if writer_done {
+                    self.input_exhausted = true;
+                    return Ok(None);
+                }
+
+                self.ledger.wait_for_writer().await;
+                continue;
             }
 
             // If the writer has marked themselves as done, and the buffer has been emptied, then
@@ -1034,9 +1085,13 @@ where
             // corrupted records, but hadn't yet had a "good" record that we could read, since the
             // "we skipped records due to corruption" logic requires performing valid read to
             // detect, and calculate a valid delta from.
-            if self.ledger.is_writer_done() {
+            // Read the closure flag before the file IDs so a concurrent final write or rollover
+            // cannot be mistaken for EOF. If closure happens later, its notification wakes us.
+            let writer_done = self.ledger.is_writer_done();
+            if writer_done {
                 let total_buffer_size = self.ledger.get_total_buffer_size();
                 if total_buffer_size == 0 {
+                    self.input_exhausted = self.ready_to_read;
                     return Ok(None);
                 }
             }
@@ -1076,6 +1131,14 @@ where
                 {
                     self.pending_read_token = Some(token);
                     return Ok(None);
+                }
+                // The bytes of a record can reach the data file before the writer publishes the
+                // record, as `tokio::fs::File` completes a queued write before the writer resumes
+                // from waiting on it. Returning the record then would let its acknowledgement
+                // subtract bytes the ledger has not yet counted, so wait for the writer.
+                Ok(Some(token)) if self.ready_to_read && !self.writer_published(&token) => {
+                    self.pending_read_token = Some(token);
+                    continue;
                 }
                 // We got a valid record within the startup replay window, or a normal runtime
                 // record, so keep the token.
@@ -1133,10 +1196,8 @@ where
             // make progress now.  If the wake-up was valid, due to writer progress, then, well...
             // we'd actually be able to read data.
             //
-            // The case of "the writer has closed/dropped/finished/etc" is handled at the top of the
-            // loop, because otherwise we could get stuck waiting for the writer after an empty
-            // `try_read_record` attempt when the writer is done and we're at the end of the file,
-            // etc.
+            // Once the writer is closed, EOF in its final file ends input even if records are
+            // awaiting acknowledgements. Downstream batchers need EOF to flush those records.
             if self.ready_to_read {
                 if reader_file_id != writer_file_id {
                     debug!(
@@ -1147,6 +1208,11 @@ where
                     self.roll_to_next_data_file();
                     force_check_pending_data_files = true;
                     continue;
+                }
+
+                if writer_done {
+                    self.input_exhausted = true;
+                    return Ok(None);
                 }
 
                 self.ledger.wait_for_writer().await;
@@ -1219,11 +1285,11 @@ where
         };
         self.track_read(record_id, record_bytes, record_events);
 
-        let (batch, receiver) = BatchNotifier::new_with_receiver();
-        record.add_batch_notifier(batch);
-        self.finalizer.add(record_events.get(), receiver);
-
         if self.ready_to_read {
+            let (batch, receiver) = BatchNotifier::new_with_receiver();
+            record.add_batch_notifier(batch);
+            self.finalizer.add(record_events.get(), receiver);
+
             trace!(
                 record_id,
                 record_events,
@@ -1234,6 +1300,63 @@ where
         }
 
         Ok(Some(record))
+    }
+
+    /// Waits for outstanding acknowledgements and persists the reader checkpoint after EOF.
+    ///
+    /// Drain [`Self::next`] first. Downstream consumers must finalize the returned records.
+    /// Cancellation leaves uncheckpointed records available for replay.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if input has not reached EOF or checkpoint persistence fails.
+    pub async fn finish(&mut self) -> io::Result<()> {
+        if !self.input_exhausted {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "cannot finish a disk buffer before input EOF",
+            ));
+        }
+
+        self.persist_checkpoint_when(|ledger| ledger.get_total_buffer_size() == 0)
+            .await
+    }
+
+    /// Waits for acknowledgements of the records already read and persists the reader checkpoint.
+    ///
+    /// Unlike [`Self::finish`], this does not require EOF, so a consumer that stops reading early
+    /// can persist its progress before the buffer is dropped. Acknowledgements only advance the
+    /// checkpoint while the reader is polled, so dropping it right after its last read would
+    /// replay records acknowledged since then.
+    ///
+    /// `unreturned_events` counts events at the end of the records already read that never reached
+    /// a consumer. Their acknowledgements are not awaited, and they are replayed when the buffer
+    /// is reopened as long as they are dropped after this reader. Do not read after closing.
+    /// Cancellation is safe; acknowledgements applied before cancellation remain applied.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if checkpoint persistence fails.
+    pub async fn close(&mut self, unreturned_events: u64) -> io::Result<()> {
+        let last_returned_record_id = self.last_reader_record_id.saturating_sub(unreturned_events);
+        self.persist_checkpoint_when(|ledger| {
+            ledger.state().get_last_reader_record_id() >= last_returned_record_id
+        })
+        .await
+    }
+
+    /// Applies acknowledgements as they arrive until `done` holds, then persists the checkpoint.
+    async fn persist_checkpoint_when(
+        &mut self,
+        done: impl Fn(&Ledger<FS>) -> bool,
+    ) -> io::Result<()> {
+        loop {
+            self.handle_pending_acknowledgements(true)?;
+            if done(&self.ledger) {
+                return self.ledger.flush_reader_file_checkpoint();
+            }
+            self.ledger.wait_for_writer().await;
+        }
     }
 }
 

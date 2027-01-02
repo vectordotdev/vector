@@ -1,23 +1,6 @@
 package metadata
 
 generated: components: sources: aws_sqs: configuration: {
-	acknowledgements: {
-		deprecated: true
-		description: """
-			Controls how acknowledgements are handled by this source.
-
-			This setting is **deprecated** in favor of enabling `acknowledgements` at the [global][global_acks] or sink level.
-
-			Enabling or disabling acknowledgements at the source level has **no effect** on acknowledgement behavior.
-
-			See [End-to-end Acknowledgements][e2e_acks] for more information on how event acknowledgement is handled.
-
-			[global_acks]: https://vector.dev/docs/reference/configuration/global-options/#acknowledgements
-			[e2e_acks]: https://vector.dev/docs/architecture/end-to-end-acknowledgements/
-			"""
-		required: false
-		type:     _schemaDefinitions["bool_or_struct::vector_core::config::SourceAcknowledgementsConfig"]
-	}
 	auth: {
 		description: "Configuration of the authentication strategy for interacting with AWS services."
 		required:    false
@@ -77,6 +60,12 @@ generated: components: sources: aws_sqs: configuration: {
 
 			Generally, this should not be changed unless instructed to do so, as if messages are available,
 			they are always consumed, regardless of the value of `poll_secs`.
+
+			Maps to the SQS `ReceiveMessage` `WaitTimeSeconds` parameter, which is
+			[capped at 20 seconds by AWS][aws_docs]. Values above 20 are rejected by AWS and result in
+			silent ingestion failure, so this field is constrained to the same range.
+
+			[aws_docs]: https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_ReceiveMessage.html
 			"""
 		required: false
 		type: uint: {

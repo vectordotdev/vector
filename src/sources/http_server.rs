@@ -18,7 +18,7 @@ use warp::http::HeaderMap;
 use crate::{
     codecs::{Decoder, DecodingConfig},
     common::http::{ErrorMessage, server_auth::HttpServerAuthConfig},
-    config::{Resource, SourceAcknowledgementsConfig, SourceConfig, SourceContext, SourceOutput},
+    config::{Resource, SourceConfig, SourceContext, SourceOutput},
     event::Event,
     http::KeepaliveConfig,
     serde::default_decoding,
@@ -82,6 +82,9 @@ pub struct SimpleHttpConfig {
     /// namespace) or under `http_server.<field>` in event metadata (Vector namespace).
     auth: Option<HttpServerAuthConfig>,
 
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cors: Option<crate::sources::util::http::cors::CorsConfig>,
+
     /// Whether or not to treat the configured `path` as an absolute path.
     ///
     /// If set to `true`, only requests using the exact URL path specified in `path` are accepted. Otherwise,
@@ -124,9 +127,6 @@ pub struct SimpleHttpConfig {
     framing: Option<FramingConfig>,
 
     decoding: Option<DeserializerConfig>,
-
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    acknowledgements: SourceAcknowledgementsConfig,
 
     /// The namespace to use for logs. This overrides the global setting.
     #[configurable(metadata(docs::hidden))]
@@ -215,6 +215,7 @@ impl Default for SimpleHttpConfig {
             query_parameters: Vec::new(),
             tls: None,
             auth: None,
+            cors: None,
             path: default_path(),
             path_key: default_path_key(),
             host_key: default_host_key(),
@@ -223,7 +224,6 @@ impl Default for SimpleHttpConfig {
             strict_path: true,
             framing: None,
             decoding: Some(default_decoding()),
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             log_namespace: None,
             keepalive: KeepaliveConfig::default(),
         }
@@ -311,7 +311,7 @@ impl SimpleHttpConfig {
     ///
     /// # Errors
     ///
-    /// Returns an error if the decoder, TLS, or authentication cannot be built, or if `tls_reloader`
+    /// Returns an error if the decoder, TLS, authentication, or CORS cannot be built, or if `tls_reloader`
     /// is set but TLS is disabled.
     pub fn build_with_tls_reloader(
         &self,
@@ -324,6 +324,12 @@ impl SimpleHttpConfig {
             .build()?
             .with_log_namespace(log_namespace);
 
+        let cors = self
+            .cors
+            .as_ref()
+            .map(|cors| cors.build(self.method.into()))
+            .transpose()?;
+
         let source = SimpleHttpSource {
             headers: build_param_matcher(&remove_duplicates(self.headers.clone(), "headers"))?,
             query_parameters: build_param_matcher(&remove_duplicates(
@@ -334,6 +340,7 @@ impl SimpleHttpConfig {
             host_key: self.host_key.clone(),
             decoder,
             log_namespace,
+            cors,
         };
         source.run(
             self.address,
@@ -345,7 +352,6 @@ impl SimpleHttpConfig {
             tls_reloader,
             self.auth.as_ref(),
             cx,
-            self.acknowledgements,
             self.keepalive.clone(),
         )
     }
@@ -390,9 +396,14 @@ struct SimpleHttpSource {
     host_key: OptionalValuePath,
     decoder: Decoder,
     log_namespace: LogNamespace,
+    cors: Option<std::sync::Arc<crate::sources::util::http::CorsPolicy>>,
 }
 
 impl HttpSource for SimpleHttpSource {
+    fn cors(&self) -> Option<std::sync::Arc<crate::sources::util::http::CorsPolicy>> {
+        self.cors.clone()
+    }
+
     fn log_namespace(&self) -> LogNamespace {
         self.log_namespace
     }
@@ -568,7 +579,8 @@ mod tests {
         let path = path.to_owned();
         let host_key = OptionalValuePath::from(owned_value_path!(host_key));
         let path_key = OptionalValuePath::from(owned_value_path!(path_key));
-        let context = SourceContext::new_test(sender, None);
+        let mut context = SourceContext::new_test(sender, None);
+        context.acknowledgements = acknowledgements;
         let method = match Method::from_str(method).unwrap() {
             Method::GET => HttpMethod::Get,
             _ => HttpMethod::Post,
@@ -582,6 +594,7 @@ mod tests {
                 response_code,
                 tls: None,
                 auth,
+                cors: None,
                 strict_path,
                 path_key,
                 host_key,
@@ -589,7 +602,6 @@ mod tests {
                 method,
                 framing,
                 decoding,
-                acknowledgements: acknowledgements.into(),
                 log_namespace: None,
                 keepalive: KeepaliveConfig::default(),
             }
@@ -1856,6 +1868,7 @@ mod tests {
         .with_log_namespace(LogNamespace::Vector);
 
         let source = super::SimpleHttpSource {
+            cors: None,
             headers: vec![],
             query_parameters: vec![],
             path_key: OptionalValuePath::none(),
@@ -1919,6 +1932,7 @@ mod tests {
         .with_log_namespace(LogNamespace::Vector);
 
         let source = super::SimpleHttpSource {
+            cors: None,
             headers: vec![],
             query_parameters: vec![],
             path_key: OptionalValuePath::none(),
@@ -1975,6 +1989,7 @@ mod tests {
         .with_log_namespace(LogNamespace::Vector);
 
         let source = super::SimpleHttpSource {
+            cors: None,
             headers: vec![],
             query_parameters: vec![],
             path_key: OptionalValuePath::none(),

@@ -31,7 +31,7 @@ releases: "0.33.0": {
 
 	changelog: [
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["exec source"]
 			description: """
 				The `exec` source now allows customization of the environment variables exposed to
@@ -41,10 +41,10 @@ releases: "0.33.0": {
 				- `environment` to set custom environment variables for the subprocess
 				"""
 			contributors: ["hhromic"]
-			pr_numbers: [18223]
+			pr_numbers:   [18223]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["socket source"]
 			description: """
 				The type definition for the `port` field included on events emitted from the
@@ -54,7 +54,7 @@ releases: "0.33.0": {
 			pr_numbers: [18180]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["elasticsearch sink"]
 			description: """
 				The `elasticsearch` sink now correctly ignores the `pipeline` configuration when it
@@ -64,17 +64,17 @@ releases: "0.33.0": {
 			pr_numbers: [18248]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["cli"]
 			description: """
 				Vector now has the ability to disable OpenSSL probing for remote certificates via
 				`--openssl-no-probe` (or `VECTOR_OPENSSL_NO_PROBE`).
 				"""
 			contributors: ["hhromic"]
-			pr_numbers: [18229]
+			pr_numbers:   [18229]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["kubernetes_logs source"]
 			description: """
 				Fix log event generation from the `kubernetes_logs` source when `log_namespacing` is
@@ -83,7 +83,7 @@ releases: "0.33.0": {
 			pr_numbers: [18244]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["dedupe transform"]
 			description: """
 				When `log_namespacing` is enabled, the `dedupe` transform can now access metadata
@@ -92,7 +92,7 @@ releases: "0.33.0": {
 			pr_numbers: [18241]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["sample transform"]
 			description: """
 				When `log_namespacing` is enabled, the `sample` transform now adds the `sample_rate`
@@ -101,7 +101,7 @@ releases: "0.33.0": {
 			pr_numbers: [18259]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["config"]
 			description: """
 				Vector now parses more configuration fields that represent "event paths" (like the
@@ -111,26 +111,26 @@ releases: "0.33.0": {
 			pr_numbers: [18188]
 		},
 		{
-			type: "feat"
+			type:   "feat"
 			scopes: ["aws_sns sink"]
 			description: """
 				A new `aws_sns` sink has been added to send events to AWS SNS.
 				"""
 			contributors: ["wochinge"]
-			pr_numbers: [18259]
+			pr_numbers:   [18259]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["http_server source"]
 			description: """
 				The `http_server` source can now have the response code it sends configured via the
 				new `response_code` configuration parameter.
 				"""
 			contributors: ["kunalmohan"]
-			pr_numbers: [18208]
+			pr_numbers:   [18208]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["route transform"]
 			description: """
 				The `route` transform can now have the `_unmatched` route disabled via the
@@ -138,10 +138,10 @@ releases: "0.33.0": {
 				emitted if this output is not consumed by any other components.
 				"""
 			contributors: ["hhromic"]
-			pr_numbers: [18309]
+			pr_numbers:   [18309]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["config"]
 			description: """
 				The default configuration language for Vector was updated from TOML to YAML. See the
@@ -154,7 +154,7 @@ releases: "0.33.0": {
 			pr_numbers: [18325, 18632, 18606, 18388, 18502, 18435, 18345, 18420, 18378]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["websocket sink"]
 			description: """
 				The `websocket` sink now accepts any data type that the configured codec accepts.
@@ -164,7 +164,7 @@ releases: "0.33.0": {
 			pr_numbers: [18295]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["remap transform"]
 			description: """
 				When `log_namespacing` is enabled, the `remap` transform now correctly handles
@@ -175,7 +175,7 @@ releases: "0.33.0": {
 			pr_numbers: [18372]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["codec"]
 			description: """
 				When `log_namespacing` is enabled, the `json` codec will now allow decoding of
@@ -185,7 +185,7 @@ releases: "0.33.0": {
 			pr_numbers: [18379]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["releasing", "arm"]
 			description: """
 				We now publish `armv7hl` RPM packages. These are the same as the `armv7` packages
@@ -200,10 +200,10 @@ releases: "0.33.0": {
 				for more details.
 				"""
 			pr_numbers: [18387]
-			breaking: true
+			breaking:   true
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["kubernetes_logs source"]
 			description: """
 				The `kubernetes_logs` source now has an `oldest_first` option to configure the
@@ -214,7 +214,7 @@ releases: "0.33.0": {
 			pr_numbers: [18376]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["aws provider"]
 			description: """
 				AWS components now support the [AWS FIPS
@@ -229,7 +229,7 @@ releases: "0.33.0": {
 			pr_numbers: [18390]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["codec"]
 			description: """
 				The `csv` codec now allows additional configuration options when encoding:
@@ -243,10 +243,10 @@ releases: "0.33.0": {
 				   Only applies when `double_quote` is false.
 				"""
 			contributors: ["scMarkus"]
-			pr_numbers: [18320]
+			pr_numbers:   [18320]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["codec"]
 			description: """
 				The `gelf` codec now defaults to framing using null byte (`\\0`) when encoding.
@@ -254,10 +254,10 @@ releases: "0.33.0": {
 				[expects the null byte](https://github.com/Graylog2/graylog2-server/issues/1240).
 				"""
 			contributors: ["MartinEmrich"]
-			pr_numbers: [18419]
+			pr_numbers:   [18419]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["releasing"]
 			description: """
 				The published Debian packages no longer contain a `conffiles` control file as it was
@@ -270,7 +270,7 @@ releases: "0.33.0": {
 			pr_numbers: [18455]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["observability"]
 			description: """
 				The `component_errors_total` metric is no longer incremented for HTTP client errors
@@ -279,7 +279,7 @@ releases: "0.33.0": {
 			pr_numbers: [18505]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["metrics"]
 			description: """
 				Vector avoids a panic that occurred when attempting to encode an empty sketch metric.
@@ -287,7 +287,7 @@ releases: "0.33.0": {
 			pr_numbers: [18530]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["new_relic sink"]
 			description: """
 				A few fix related fixes to the New Relic sink handling of metrics were made:
@@ -296,10 +296,10 @@ releases: "0.33.0": {
 				- The metric type is sent rather than New Relic always treating the metrics as gauges
 				"""
 			contributors: ["asllop"]
-			pr_numbers: [18151]
+			pr_numbers:   [18151]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["performance"]
 			description: """
 				Vector now defaults the worker thread concurrency to the detection provided by the
@@ -314,7 +314,7 @@ releases: "0.33.0": {
 			pr_numbers: [18541]
 		},
 		{
-			type: "chore"
+			type:   "chore"
 			scopes: ["datadog_logs sink"]
 			description: """
 				The `datadog_logs` `endpoint` configuration is now treated as the "base URL" where
@@ -326,10 +326,10 @@ releases: "0.33.0": {
 				details.
 				"""
 			pr_numbers: [18497]
-			breaking: true
+			breaking:   true
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["platform"]
 			description: """
 				The published Vector artifacts are now compiled with an allocator page size of 64 kb
@@ -340,7 +340,7 @@ releases: "0.33.0": {
 			pr_numbers: [18497]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["observability"]
 			description: """
 				Warnings about maximum allocation groups are now suppressed when the allocation
@@ -349,7 +349,7 @@ releases: "0.33.0": {
 			pr_numbers: [18589]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["gcp provider"]
 			description: """
 				GCP components will now automatically retry unauthorized responses. The expectation
@@ -358,7 +358,7 @@ releases: "0.33.0": {
 			pr_numbers: [18589]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["security"]
 			description: """
 				The deprecated legacy OpenSSL provider support now defaults to disabled. It can be
@@ -369,10 +369,10 @@ releases: "0.33.0": {
 				[upgrade guide](/highlights/2023-09-27-0-33-0-upgrade-guide#openssl-legacy-provider).
 				"""
 			pr_numbers: [18609]
-			breaking: true
+			breaking:   true
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["datadog_agent source", "datadog_metrics sink"]
 			description: """
 				The `datadog_metrics` sink now transmits the origin of the metric to Datadog for display
@@ -382,7 +382,7 @@ releases: "0.33.0": {
 			pr_numbers: [18405]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["codec"]
 			description: """
 				Vector's protobuf definition for events was updated to have a new field to store
@@ -393,7 +393,7 @@ releases: "0.33.0": {
 			pr_numbers: [18405]
 		},
 		{
-			type: "enhancement"
+			type:   "perf"
 			scopes: ["kafka sink"]
 			description: """
 				The `kafka` sink now builds requests concurrently which is expected to improve
@@ -402,7 +402,7 @@ releases: "0.33.0": {
 			pr_numbers: [18634]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["sinks"]
 			description: """
 				The following sinks now avoid ballooning in memory consumption in the pretense of
@@ -422,7 +422,7 @@ releases: "0.33.0": {
 			pr_numbers: [18634, 18637]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["journald source"]
 			description: """
 				The `journald` source now has an `extra_args` configuration option to allow
@@ -432,7 +432,7 @@ releases: "0.33.0": {
 			pr_numbers: [18568]
 		},
 		{
-			type: "fix"
+			type:   "fix"
 			scopes: ["concurrency"]
 			description: """
 				The `request.concurrency`  had a couple of tweaks to fix the documentation:
@@ -451,7 +451,7 @@ releases: "0.33.0": {
 			pr_numbers: [18568]
 		},
 		{
-			type: "enhancement"
+			type:   "enhancement"
 			scopes: ["vrl"]
 			description: """
 				VRL was updated to v0.7.0 which brings the following:

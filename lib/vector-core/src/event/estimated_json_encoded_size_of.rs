@@ -67,20 +67,10 @@ impl<T: EstimatedJsonEncodedSizeOf, const N: usize> EstimatedJsonEncodedSizeOf
     }
 }
 
+/// Delegates to VRL, which caches the size of each object it contains.
 impl EstimatedJsonEncodedSizeOf for Value {
     fn estimated_json_encoded_size_of(&self) -> JsonSize {
-        match self {
-            Value::Timestamp(v) => v.estimated_json_encoded_size_of(),
-            Value::Object(v) => v.estimated_json_encoded_size_of(),
-            Value::Array(v) => v.estimated_json_encoded_size_of(),
-            Value::Bytes(v) => v.estimated_json_encoded_size_of(),
-            Value::String(v) => v.estimated_json_encoded_size_of(),
-            Value::Regex(v) => v.as_str().estimated_json_encoded_size_of(),
-            Value::Integer(v) => v.estimated_json_encoded_size_of(),
-            Value::Float(v) => v.estimated_json_encoded_size_of(),
-            Value::Boolean(v) => v.estimated_json_encoded_size_of(),
-            Value::Null => NULL_SIZE,
-        }
+        JsonSize::new(self.estimated_json_encoded_size())
     }
 }
 
@@ -183,7 +173,7 @@ where
 
 impl EstimatedJsonEncodedSizeOf for ObjectMap {
     fn estimated_json_encoded_size_of(&self) -> JsonSize {
-        estimated_object_size(self.iter())
+        JsonSize::new(self.estimated_json_encoded_size())
     }
 }
 

@@ -26,6 +26,34 @@ impl InternalEvent for DatadogAgentJsonParseError<'_> {
 }
 
 #[derive(Debug, NamedInternalEvent)]
+pub(crate) struct DatadogAgentUnsupportedMetricTypeError<'a> {
+    pub metric_name: &'a str,
+    pub metric_type: i32,
+    pub point_count: usize,
+}
+
+impl InternalEvent for DatadogAgentUnsupportedMetricTypeError<'_> {
+    fn emit(self) {
+        error!(
+            message = "Dropped metric series with an unspecified or unknown type.",
+            metric_name = self.metric_name,
+            metric_type = self.metric_type,
+            point_count = self.point_count,
+            error_code = "unsupported_metric_type",
+            error_type = error_type::PARSER_FAILED,
+            stage = error_stage::PROCESSING,
+        );
+        counter!(
+            CounterName::ComponentErrorsTotal,
+            "error_type" => error_type::PARSER_FAILED,
+            "stage" => error_stage::PROCESSING,
+            "error_code" => "unsupported_metric_type",
+        )
+        .increment(1);
+    }
+}
+
+#[derive(Debug, NamedInternalEvent)]
 pub(crate) struct DatadogAgentUnsupportedTracePayloadError {
     pub error_code: &'static str,
 }

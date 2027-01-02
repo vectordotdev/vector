@@ -1,4 +1,3 @@
-use crate::config::SourceAcknowledgementsConfig;
 use crate::http::KeepaliveConfig;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -349,17 +348,17 @@ async fn source_with_sender(
             address: "{}"
             compression: none
             store_api_key: {}
-            acknowledgements: {}
             multiple_outputs: {}
             split_metric_namespace: {}
             trace_proto: v1v2
         "#},
-        address, store_api_key, acknowledgements, multiple_outputs, split_metric_namespace
+        address, store_api_key, multiple_outputs, split_metric_namespace
     ))
     .unwrap();
     let schema_definitions =
         HashMap::from([(Some(LOGS.to_owned()), test_logs_schema_definition())]);
-    let context = SourceContext::new_test(sender, Some(schema_definitions));
+    let mut context = SourceContext::new_test(sender, Some(schema_definitions));
+    context.acknowledgements = acknowledgements;
     tokio::spawn(async move {
         config.build(context).await.unwrap().await.unwrap();
     });
@@ -2348,7 +2347,6 @@ fn test_config_outputs_with_disabled_data_types() {
             store_api_key: true,
             framing: default_framing_message_based(),
             decoding: default_decoding(),
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             multiple_outputs,
             enabled_data_types: None,
             disable_logs: Some(disable_logs),
@@ -2889,7 +2887,6 @@ fn test_config_outputs() {
             store_api_key: true,
             framing: default_framing_message_based(),
             decoding,
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             multiple_outputs,
             enabled_data_types: None,
             disable_logs: None,
@@ -3774,6 +3771,97 @@ async fn decode_series_endpoint_v3() {
     .await;
 }
 
+fn unsupported_metric_type_errors() -> f64 {
+    Controller::get()
+        .unwrap()
+        .capture_metrics()
+        .iter()
+        .filter(|metric| {
+            metric.name() == "component_errors_total"
+                && metric.tag_matches("error_code", "unsupported_metric_type")
+        })
+        .map(|metric| match metric.value() {
+            MetricValue::Counter { value } => *value,
+            other => panic!("unexpected metric value {other:?}"),
+        })
+        .sum()
+}
+
+#[tokio::test]
+async fn decode_series_endpoint_v2_unsupported_type_emits_error() {
+    assert_source_error(&COMPONENT_ERROR_TAGS, async {
+        let (rx, _, _, addr, _guard) =
+            source(EventStatus::Delivered, false, true, false, true).await;
+
+        let series = |metric: &str, r#type: i32, point_count: i64| {
+            ddmetric_proto::metric_payload::MetricSeries {
+                metric: metric.to_string(),
+                r#type,
+                points: (0..point_count)
+                    .map(|offset| ddmetric_proto::metric_payload::MetricPoint {
+                        value: 1.0,
+                        timestamp: 1_542_182_950 + offset,
+                    })
+                    .collect(),
+                ..Default::default()
+            }
+        };
+        let payload = ddmetric_proto::MetricPayload {
+            series: vec![
+                // Multiple points, to check that errors are counted per series.
+                series("unspecified", 0, 3),
+                series("unknown", 99, 1),
+                series(
+                    "gauge",
+                    ddmetric_proto::metric_payload::MetricType::Gauge as i32,
+                    1,
+                ),
+            ],
+        };
+        let mut body = Vec::new();
+        payload.encode(&mut body).unwrap();
+
+        assert_eq!(
+            200,
+            send_with_path(addr, body, dd_api_key_headers(), DD_API_SERIES_V2_PATH).await
+        );
+
+        let events = crate::test_util::collect_ready(rx);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].as_metric().name(), "gauge");
+        assert_eq!(unsupported_metric_type_errors(), 2.0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn decode_series_endpoint_v3_unsupported_type_emits_error() {
+    assert_source_error(&COMPONENT_ERROR_TAGS, async {
+        let (rx, _, _, addr, _guard) =
+            source(EventStatus::Delivered, false, true, false, true).await;
+
+        let mut data = minimal_v3_metric_data();
+        // The low four bits hold the metric type, and 5 is not a known one.
+        data.types = vec![5 | 0x30];
+        let payload = ddmetric_v3_proto::Payload {
+            metadata: None,
+            metric_data: Some(data),
+        };
+        let mut body = Vec::new();
+        payload.encode(&mut body).unwrap();
+
+        assert_eq!(
+            200,
+            send_with_path(addr, body, dd_api_key_headers(), DD_API_SERIES_V3_PATH).await
+        );
+
+        let events = crate::test_util::collect_ready(rx);
+        assert_eq!(events, [] as [Event; 0]);
+        assert_eq!(unsupported_metric_type_errors(), 1.0);
+    })
+    .await;
+}
+
 #[test]
 fn test_output_schema_definition_json_vector_namespace() {
     let definition = serde_yaml::from_str::<DatadogAgentConfig>(indoc! { r#"
@@ -4253,7 +4341,6 @@ impl ValidatableComponent for DatadogAgentConfig {
             }
             .into(),
             decoding: BytesDeserializerConfig::new().into(),
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             multiple_outputs: false,
             enabled_data_types: None,
             disable_logs: None,

@@ -1,10 +1,7 @@
 use std::{net::SocketAddr, num::NonZeroUsize, time::Duration};
 
 use crate::{
-    config::{
-        DataType, GenerateConfig, Resource, SourceAcknowledgementsConfig, SourceConfig,
-        SourceContext, SourceOutput,
-    },
+    config::{DataType, GenerateConfig, Resource, SourceConfig, SourceContext, SourceOutput},
     http::KeepaliveConfig,
     sources::{
         Source,
@@ -188,9 +185,6 @@ pub struct OpentelemetryConfig {
 
     pub http: HttpConfig,
 
-    #[serde(default, deserialize_with = "crate::serde::bool_or_struct")]
-    pub acknowledgements: SourceAcknowledgementsConfig,
-
     /// Maximum number of requests processed concurrently across the HTTP and gRPC servers.
     ///
     /// Requests beyond this limit are rejected. When omitted, no request concurrency limit is enforced.
@@ -282,6 +276,9 @@ fn example_grpc_config() -> GrpcConfig {
 #[derive(Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct HttpConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cors: Option<crate::sources::util::http::cors::CorsConfig>,
+
     /// The socket address to listen for connections on.
     ///
     /// It _must_ include a port.
@@ -310,8 +307,20 @@ pub struct HttpConfig {
     pub headers: Vec<String>,
 }
 
+impl HttpConfig {
+    fn build_cors(
+        &self,
+    ) -> crate::Result<Option<std::sync::Arc<crate::sources::util::http::cors::CorsPolicy>>> {
+        self.cors
+            .as_ref()
+            .map(|cors| cors.build(http::Method::POST))
+            .transpose()
+    }
+}
+
 fn example_http_config() -> HttpConfig {
     HttpConfig {
+        cors: None,
         address: "0.0.0.0:4318".parse().unwrap(),
         tls: None,
         keepalive: KeepaliveConfig::default(),
@@ -324,7 +333,6 @@ impl GenerateConfig for OpentelemetryConfig {
         serde_json::to_value(Self {
             grpc: example_grpc_config(),
             http: example_http_config(),
-            acknowledgements: SourceAcknowledgementsConfig::default(),
             max_concurrent_requests: None,
             request_timeout_secs: None,
             log_namespace: None,
@@ -380,7 +388,7 @@ impl OpentelemetryConfig {
     ///
     /// # Errors
     ///
-    /// Returns an error if TLS, decoding, request limits, or header matching cannot be configured.
+    /// Returns an error if TLS, decoding, request limits, CORS, or header matching cannot be configured.
     /// Build the source serving runtime-swappable TLS acceptors for the gRPC and/or HTTP listeners.
     pub fn build_with_tls_reloaders(
         &self,
@@ -396,7 +404,7 @@ impl OpentelemetryConfig {
                 "DEPRECATED: `use_otlp_decoding` is deprecated. Use `decoding.codec: otlp` and `decoding.signal_types`, or omit both options for native conversion. See https://vector.dev/deprecations/#opentelemetry-use_otlp_decoding for migration instructions."
             );
         }
-        let acknowledgements = cx.do_acknowledgements(self.acknowledgements);
+        let acknowledgements = cx.acknowledgements;
         let events_received = register(EventsReceived);
         let request_control = RequestControl::new(
             self.max_concurrent_requests.map(NonZeroUsize::get),
@@ -493,6 +501,7 @@ impl OpentelemetryConfig {
             http_tls_settings,
             http_tls_reloader,
             filters,
+            self.http.build_cors()?,
             cx.shutdown,
             self.http.keepalive.clone(),
             request_control.http_layer(http_error_response),

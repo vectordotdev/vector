@@ -9,14 +9,14 @@ remap: {
 
 		principles: {
 			for k, v in remap.principles {
-				"\( k )": bool
+				"\(k)": bool
 			}
 		}
 
 		characteristics: remap.#Characteristics
 	}
 
-	features: [Name=string]: #Feature & {
+	features: [string]~(Name,_): #Feature & {
 		name: Name
 	}
 }

@@ -59,6 +59,20 @@ cargo install vdev
 You can also use `cargo vdev` from the Vector repository without installing vdev.
 
 
+## Building Linux musl releases
+
+Use a host matching the target architecture with Docker or Podman. The builder uses
+the repository Rust toolchain and release features inside Alpine.
+
+```sh
+cargo vdev build linux x86_64-unknown-linux-musl
+cargo vdev build linux aarch64-unknown-linux-musl --container-tool podman
+```
+
+The command checks static linking, runs `vector --version`, and exercises a stdin,
+remap, and console pipeline. It writes the verified binary to
+`target/<target>/release/vector` for packaging.
+
 ## Running Tests
 
 Unit tests can be run by calling `make test`.
@@ -71,6 +85,14 @@ Integration tests are not run by default when running `make test`. Instead, they
 
 For most development needs, use `cargo vdev integration run <test-name>`, which handles the full lifecycle (start, test, stop) automatically. You can find the list of available integration tests using `cargo vdev int show`.
 
+
+### Shared Compose files
+
+Integration and E2E Compose files can share local services with top-level `include` entries.
+vdev follows string paths and single-path objects recursively, including `project_directory`
+for bind-mount preparation. Include paths must be literal local paths: interpolation, remote
+includes, multi-file paths, and override merging are not supported. Duplicate service, volume,
+and network names are rejected. The selected Compose provider must also support `include`.
 
 ## Coverage publishing
 
